@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# 编译 macOS 版（Apple Silicon）
+# 用法: ./build.sh            默认 arm64
+#       ARCH=x86_64 ./build.sh  交叉编译 Intel 版
+set -euo pipefail
+cd "$(dirname "$0")"
+
+APP="MonitorInputMac.app"
+ARCH="${ARCH:-arm64}"
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp Info.plist "$APP/Contents/Info.plist"
+
+echo "==> 编译 ($ARCH)"
+swiftc -O \
+    -target "${ARCH}-apple-macos12.0" \
+    -o "$APP/Contents/MacOS/MonitorInputMac" \
+    Sources/main.swift \
+    -framework Cocoa -framework IOKit
+
+# 本地临时签名，避免 Gatekeeper 直接拒绝运行
+codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+
+echo "==> 完成: $APP"
+echo "    拖到「应用程序」文件夹即可，首次运行如被拦截："
+echo "    系统设置 → 隐私与安全性 → 仍要打开"

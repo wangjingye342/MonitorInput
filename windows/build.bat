@@ -1,0 +1,30 @@
+@echo off
+chcp 65001 >nul
+cd /d "%~dp0"
+
+echo [1/3] 编译图标资源...
+windres app.rc -O coff -o app.res
+if errorlevel 1 goto fail
+
+echo [2/3] 编译 C / C++ 源码...
+gcc -O2 -c tray.c  -o tray.o
+if errorlevel 1 goto fail
+g++ -O2 -c popup.cpp -o popup.o
+if errorlevel 1 goto fail
+
+echo [3/3] 链接...
+g++ -O2 -s -mwindows -o MonitorInput.exe tray.o popup.o app.res ^
+    -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus
+if errorlevel 1 goto fail
+
+del /q tray.o popup.o app.res 2>nul
+echo.
+echo 编译完成: MonitorInput.exe
+pause
+exit /b 0
+
+:fail
+echo.
+echo 编译失败。请确认已安装 MinGW-w64 (gcc / g++ / windres) 并加入 PATH。
+pause
+exit /b 1
