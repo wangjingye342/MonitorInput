@@ -6,6 +6,19 @@
 
 原理是显示器通用的 **DDC/CI** 协议（VCP 代码 `0x60` = Input Source）——显示器在出厂时就支持这条指令，只是没人把它做成一个按钮。
 
+## 下载
+
+到 [Releases](https://github.com/wangjingye342/MonitorInput/releases/latest) 取现成产物，不用编译：
+
+| 文件 | 平台 |
+|---|---|
+| `MonitorInput.exe` | Windows 10/11 x64，双击即用 |
+| `MonitorInputMac-arm64.zip` | macOS 12+ / Apple Silicon（M1–M4），解压后拖进「应用程序」 |
+
+macOS 首次打开会被 Gatekeeper 拦（未签名），去 **系统设置 → 隐私与安全性 → 仍要打开** 即可，只需一次。
+
+---
+
 | 平台 | 形态 | 体积 | 依赖 |
 |---|---|---|---|
 | Windows 10/11 | 任务栏托盘 | ~72 KB | 无（系统自带 GDI+） |
@@ -31,6 +44,8 @@ MonitorInput.exe --set 11    :: 切到 HDMI 1
 ```
 
 ## macOS
+
+不想装 Xcode 就直接用 [Releases](https://github.com/wangjingye342/MonitorInput/releases/latest) 里的 `MonitorInputMac-arm64.zip`。自己编译的话：
 
 ```bash
 cd macos && ./build.sh        # 需要 Xcode 命令行工具
