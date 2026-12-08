@@ -178,6 +178,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             p.widthAnchor.constraint(equalToConstant: 240).isActive = true
             p.onSelect = { idx in
                 Store.setSelfPort(idx == 0 ? 0 : inputs[idx - 1].code, i)
+                Link.selfPort = Store.effectiveSelfPort(i)
+                self.selfPortLabel?.stringValue = self.selfPortText()
                 self.onChanged()
             }
             addRow(stack, "显示器 \(i + 1) 本机端口", p)

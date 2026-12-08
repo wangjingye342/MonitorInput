@@ -89,10 +89,11 @@ final class DDCDisplay {
         self.name = name
     }
 
+    /// VESA DDC/CI 发送校验和：0x6E(目标写地址) ^ 0x51(主机源地址) ^ 报文体各字节
     private func checksum(_ bytes: [UInt8], _ count: Int) -> UInt8 {
-        var c: UInt8 = 0
+        var c: UInt8 = 0x6E ^ UInt8(DDC_OFFSET)
         for i in 0..<count { c ^= bytes[i] }
-        return c ^ 0x6E
+        return c
     }
 
     /// 读取指定 VCP 代码的当前值
@@ -106,6 +107,8 @@ final class DDCDisplay {
         req[2] = vcp
         req[3] = checksum(req, 3)
 
+        var lastNonZeroReply: [UInt8]? = nil
+
         for attempt in 0..<3 {
             if attempt > 0 { usleep(40_000) }
 
@@ -114,23 +117,39 @@ final class DDCDisplay {
             usleep(50_000)
 
             var reply = [UInt8](repeating: 0, count: 16)
-            let r = IOAVServiceReadI2C(service, DDC_CHIP, DDC_OFFSET, &reply, 16)
+            var r = IOAVServiceReadI2C(service, DDC_CHIP, 0x00, &reply, 16)
+            if r != kIOReturnSuccess {
+                r = IOAVServiceReadI2C(service, DDC_CHIP, DDC_OFFSET, &reply, 16)
+            }
             guard r == kIOReturnSuccess else { continue }
 
-            // 回复报文：6E 88 02 <vcp> <type> <maxHi> <maxLo> <curHi> <curLo> <chk>
-            // 前面可能夹带无效字节，所以按特征位定位。
-            // 光比对 6E 88 02 不够 —— 缓冲区里凑巧出现这三个字节就会解出垃圾
-            // （实测读出过 0x1200 这种根本不是输入源的值），所以还要核对 vcp 本身。
-            guard let i = reply.firstIndex(of: 0x6E),
-                  i + 8 < reply.count,
-                  reply[i + 1] == 0x88,
-                  reply[i + 2] == 0x02,
-                  reply[i + 3] == vcp else { continue }
+            if reply.contains(where: { $0 != 0 }) { lastNonZeroReply = reply }
 
-            let v = UInt16(reply[i + 7]) << 8 | UInt16(reply[i + 8])
-            // 输入源代码最大也就 0xFF，超了就是解错了
-            if vcp == VCP_INPUT && v > 0xFF { continue }
-            return v
+            // 标准 VESA DDC/CI VCP Feature Reply（11 字节）：
+            // [0] 0x6E  [1] 0x88  [2] 0x02  [3] result(0=OK)  [4] vcp
+            // [5] type  [6] maxHi [7] maxLo [8] curHi         [9] curLo  [10] chk
+            // 之前漏掉了 [3] 的 result 字节，误把 [3] 当 vcp、把 [7][8](maxLo/curHi) 当当前值，
+            // 导致既解出 0x1200 垃圾值，又在加上 reply[i+3]==vcp 后恒返回 nil。
+            for i in 0...(reply.count - 11) {
+                guard reply[i] == 0x6E,
+                      reply[i + 1] == 0x88,
+                      reply[i + 2] == 0x02,
+                      reply[i + 3] == 0x00,
+                      reply[i + 4] == vcp else { continue }
+
+                let curHi = reply[i + 8]
+                let curLo = reply[i + 9]
+                if vcp == VCP_INPUT {
+                    // 部分显示器 VCP 0x60 高字节会带保留位（如 0x010F），低字节才是 MCCS 输入源代码
+                    guard curLo != 0 else { continue }
+                    return UInt16(curLo)
+                }
+                return UInt16(curHi) << 8 | UInt16(curLo)
+            }
+        }
+        if let raw = lastNonZeroReply {
+            let hex = raw.prefix(12).map { String(format: "%02X", $0) }.joined(separator: " ")
+            Log.w("DDC 读 0x\(String(format: "%02X", vcp)) 解析失败，原始报文: [\(hex)]")
         }
         return nil
     }
@@ -271,13 +290,29 @@ enum Store {
         else { ud.set(t, forKey: monKey(index) + ".name") }
     }
 
-    /// 本机接在这块屏的哪一路。0 = 没指定
+    /// 本机接在这块屏的哪一路（用户手动指定）。0 = 自动识别
     static func selfPort(_ index: Int) -> UInt16 {
         let v = ud.integer(forKey: monKey(index) + ".self")
         return (v > 0 && v <= 0xFF) ? UInt16(v) : 0
     }
     static func setSelfPort(_ v: UInt16, _ index: Int) {
         ud.set(Int(v), forKey: monKey(index) + ".self")
+    }
+
+    /// DDC 自动识别到的本机端口（持久保存，重启后即使屏幕在对端也能画出实心点）
+    static func detectedSelfPort(_ index: Int) -> UInt16 {
+        let v = ud.integer(forKey: monKey(index) + ".detectedSelf")
+        return (v > 0 && v <= 0xFF) ? UInt16(v) : 0
+    }
+    static func setDetectedSelfPort(_ v: UInt16, _ index: Int) {
+        guard v > 0 && v <= 0xFF else { return }
+        ud.set(Int(v), forKey: monKey(index) + ".detectedSelf")
+    }
+
+    /// 生效的本机端口：手动指定优先，其次自动识别记录
+    static func effectiveSelfPort(_ index: Int) -> UInt16 {
+        let manual = selfPort(index)
+        return manual != 0 ? manual : detectedSelfPort(index)
     }
 
     /// "0F" -> "USB-C|USB-C"
@@ -525,18 +560,44 @@ enum Link {
 
     /// 收到对端的 SWITCH 请求（在收包线程上调，切回主线程再动硬件）
     static var onSwitchRequest: ((UInt16) -> Void)?
+    /// 收到对端 HELLO 更新了配对信息或对端端口（主线程回调）
+    static var onPeerUpdated: (() -> Void)?
 
     /// 本机版本号，带在 HELLO 里。对面在日志里能直接看出装的是哪一版，
     /// 排查"功能没生效"时先排除掉"版本不对"这一条。
     static var version = ""
 
-    /// 对端插在哪一路（HELLO 报文里带过来的），面板上画空心点用
-    static var peerPort: UInt16 = 0
+    private static let stateLock = NSLock()
+    private static var _selfPort: UInt16 = 0
+    private static var _lastSent = ""
+    private static var _lastRecv = ""
+    private static var _lastPeerVersion = ""
+    private static var lastHelloReply: TimeInterval = 0
+
+    /// 对端插在哪一路（HELLO 报文里带过来的），持久保存以便重启后也能画空心点
+    static var peerPort: UInt16 {
+        get {
+            let v = UserDefaults.standard.integer(forKey: "PeerPort")
+            return (v > 0 && v <= 0xFF) ? UInt16(v) : 0
+        }
+        set {
+            UserDefaults.standard.set(Int(newValue), forKey: "PeerPort")
+        }
+    }
 
     /// 最近一条发出去 / 收到的报文，设置窗口的「诊断」里会显示
-    static var lastSent = ""
-    static var lastRecv = ""
-    static var lastPeerVersion = ""
+    static var lastSent: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _lastSent }
+        set { stateLock.lock(); defer { stateLock.unlock() }; _lastSent = newValue }
+    }
+    static var lastRecv: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _lastRecv }
+        set { stateLock.lock(); defer { stateLock.unlock() }; _lastRecv = newValue }
+    }
+    static var lastPeerVersion: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _lastPeerVersion }
+        set { stateLock.lock(); defer { stateLock.unlock() }; _lastPeerVersion = newValue }
+    }
 
     /// 本机在局域网里的地址（挑第一个像样的 IPv4），取不到返回空串
     static func localAddress() -> String {
@@ -567,7 +628,10 @@ enum Link {
     // MARK: 配对（被动）
 
     /// 本机接在这块屏的哪一路，回 HELLO 时带上，Windows 就能在滑块上打空心点
-    static var selfPort: UInt16 = 0
+    static var selfPort: UInt16 {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _selfPort }
+        set { stateLock.lock(); defer { stateLock.unlock() }; _selfPort = newValue }
+    }
 
     /// 配对到的对端地址。存 UserDefaults，跨启动也能记住，顺便避开跨线程读写 String。
     static var peerIp: String {
@@ -615,6 +679,7 @@ enum Link {
                     }
                 }
                 if n <= 0 { continue }
+                guard Store.linkEnabled else { continue }
                 guard let text = String(bytes: buf[0..<n], encoding: .utf8) else { continue }
 
                 var a = from.sin_addr
@@ -631,13 +696,11 @@ enum Link {
                 if text.hasPrefix("MONITORINPUT/1 HELLO") {
                     // HELLO <端口> [版本]
                     let parts = text.split(separator: " ")
-                    if parts.count >= 3, let p = UInt16(parts[2], radix: 16) { peerPort = p }
+                    if parts.count >= 3, let p = UInt16(parts[2], radix: 16), p != 0 { peerPort = p }
                     if parts.count >= 4 { lastPeerVersion = String(parts[3]) }
-                }
-
-                if text.hasPrefix("MONITORINPUT/1 HELLO") {
                     if peerIp != ip { peerIp = ip }
                     replyHello(to: from, fd: fd)
+                    DispatchQueue.main.async { Link.onPeerUpdated?() }
                 } else if text.hasPrefix("MONITORINPUT/1 RESTORE") {
                     // Windows 切走时也会喊一声。顺手记下它的地址，下次就能单播
                     if peerIp != ip { peerIp = ip }
@@ -649,8 +712,6 @@ enum Link {
                         DispatchQueue.main.async { Link.onSwitchRequest?(code) }
                     }
                 }
-                // RESTORE 是 Windows 发给我们的（它切走时挂起了屏），
-                // Mac 这边没有要恢复的东西，忽略即可。
             }
         }
     }
@@ -673,8 +734,11 @@ enum Link {
         return false
     }
 
-    /// 单播回一条 HELLO，直接回到发送方的地址，比广播可靠
+    /// 单播回一条 HELLO，直接回到发送方的地址，比广播可靠（2 秒内只回一次防刷屏）
     private static func replyHello(to peer: sockaddr_in, fd: Int32) {
+        let now = CACurrentMediaTime()
+        if now - lastHelloReply < 2.0 { return }
+        lastHelloReply = now
         let msg = String(format: "MONITORINPUT/1 HELLO %02X %@", Int(selfPort),
                          version.isEmpty ? "?" : version)
         guard let data = msg.data(using: .utf8) else { return }
@@ -741,20 +805,22 @@ enum Autostart {
 // 这是纯软件手段，和「换一根纯充电线」互为补充。
 
 enum DisplayMirror {
-    static func activeDisplays() -> [CGDirectDisplayID] {
+    /// 必须用 CGGetOnlineDisplayList：外接屏进入镜像后会从 CGGetActiveDisplayList 里消失，
+    /// 用 Active 列表会导致还原扩展桌面时找不到外接屏而永远无法取消镜像。
+    static func onlineDisplays() -> [CGDirectDisplayID] {
         var count: UInt32 = 0
-        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
         return Array(ids.prefix(Int(count)))
     }
 
     static var builtin: CGDirectDisplayID? {
-        activeDisplays().first { CGDisplayIsBuiltin($0) != 0 }
+        onlineDisplays().first { CGDisplayIsBuiltin($0) != 0 }
     }
 
     static var external: CGDirectDisplayID? {
-        activeDisplays().first { CGDisplayIsBuiltin($0) == 0 }
+        onlineDisplays().first { CGDisplayIsBuiltin($0) == 0 }
     }
 
     /// 外接屏当前是否处于镜像状态
@@ -936,10 +1002,15 @@ final class PanelView: NSView {
         syncIndicator(animated: false)
     }
 
+    deinit {
+        animTimer?.invalidate()
+    }
+
     required init?(coder: NSCoder) { fatalError() }
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     // MARK: 布局
 
@@ -1046,10 +1117,21 @@ final class PanelView: NSView {
     // MARK: 外部更新
 
     func apply(currentCode: UInt16?, label: String, animated: Bool) {
+        // 用户已经点了某个输入源，正在走落点动画/待提交，别让后台 DDC 轮询把选择覆盖掉
+        guard pendingInput == nil else { return }
         model.currentCode = currentCode
         model.currentLabel = label
         syncIndicator(animated: animated)
         needsDisplay = true
+    }
+
+    func flushPendingInput() {
+        animTimer?.invalidate()
+        animTimer = nil
+        if let code = pendingInput {
+            pendingInput = nil
+            onPickInput?(code)
+        }
     }
 
     func refresh(model newModel: PanelModel) {
@@ -1171,12 +1253,12 @@ final class PanelView: NSView {
 
         // 右上角小圆点：实心 = 本机接的那一路，空心 = 配对的那台电脑接的那一路。
         // 颜色跟背景反着来 —— 选中段是橙底，点就得是深色，不然糊在一起看不见。
-        let dot: CGFloat = 5
+        let dot: CGFloat = 5.5
         for (i, f) in frames.enumerated() {
             let selected = (i == model.selectedSeg)
             let code = model.inputs[i].code
             let dx = f.maxX - 13
-            let dy = f.minY + 8
+            let dy = f.minY + 7.5
             let rect = NSRect(x: dx, y: dy, width: dot, height: dot)
 
             if let selfCode = model.selfCode, code == selfCode {
@@ -1185,7 +1267,7 @@ final class PanelView: NSView {
             }
             if let peer = model.peerCode, code == peer, peer != model.selfCode {
                 let p = NSBezierPath(ovalIn: rect)
-                p.lineWidth = 1
+                p.lineWidth = 1.25
                 (selected ? theme.onAccent : theme.textSecondary).setStroke()
                 p.stroke()
             }
@@ -1250,7 +1332,7 @@ final class PanelView: NSView {
         super.updateTrackingAreas()
         if let t = trackingArea { removeTrackingArea(t) }
         let t = NSTrackingArea(rect: bounds,
-                               options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                               options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                owner: self, userInfo: nil)
         addTrackingArea(t)
         trackingArea = t
@@ -1298,6 +1380,8 @@ final class PanelView: NSView {
     private func pickSegment(_ i: Int) {
         guard i < model.inputs.count else { return }
         let code = model.inputs[i].code
+        let frames = segFrames()
+        guard i < frames.count else { return }
 
         // 点的是当前输入，直接提交
         if let cur = model.currentCode, cur == code {
@@ -1305,13 +1389,17 @@ final class PanelView: NSView {
             return
         }
 
-        // 先把滑块滑过去，到位后再提交，点击才有落点感
+        let hadSelection = (model.selectedSeg != nil)
         model.currentCode = code
         model.currentLabel = model.inputs[i].title
-        let frames = segFrames()
-        guard i < frames.count else { return }
         pendingInput = code
-        animateIndicator(to: frames[i].minX, duration: 0.17)
+        if !hadSelection {
+            // 之前处于「不在这一路」时 indX=0，直接落位到目标段，避免从面板左边缘飞过去
+            indX = frames[i].minX
+            animateIndicator(to: frames[i].minX, duration: 0.08)
+        } else {
+            animateIndicator(to: frames[i].minX, duration: 0.14)
+        }
         needsDisplay = true
     }
 
@@ -1349,9 +1437,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panelView: PanelView?
     private var lastKnownInput: UInt16?
     private var refreshing = false
-    /// 是我们自己把外接屏镜像掉的（DDC 读不到时）。恢复后要还原，别动用户手动设的。
+    /// 是我们自己把外接屏镜像掉的（仅用户主动切走且开了 collapseDesktop 时）。
     private var autoMirrored = false
-    /// 连续几次读不到 DDC，用来消抖
+    /// 区分程序自己改镜像与用户在系统设置里手动改布局
+    private var applyingMirror = false
+    private var closingPanel = false
+    /// 连续几次读不到 DDC，用来消抖与状态文案判断
     private var darkTicks = 0
     private var tickTimer: Timer?
 
@@ -1421,11 +1512,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         Autostart.repair()
         displays = DisplayScanner.scan()
-        Log.w("启动 v\(Link.version)，扫到 \(displays.count) 块外接屏")
+        Link.selfPort = Store.effectiveSelfPort(currentIndex)
+        Log.w("启动 v\(Link.version)，扫到 \(displays.count) 块外接屏，本机端口 0x\(String(format: "%02X", Int(Link.selfPort)))")
         for (i, d) in displays.enumerated() { Log.w("  显示器 \(i + 1)：\(d.name)") }
 
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.applyingMirror else { return }
+            if self.autoMirrored {
+                self.autoMirrored = false
+                Log.w("检测到用户手动调整了显示布局，停止自动还原/镜像")
+            }
+        }
+
         Link.onSwitchRequest = { [weak self] code in self?.applyRemoteSwitch(code) }
+        Link.onPeerUpdated = { [weak self] in
+            guard let self, let v = self.panelView else { return }
+            v.model.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
+            v.needsDisplay = true
+        }
         Link.startListening()
+        if Store.linkEnabled {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) {
+                Link.pair()
+            }
+        }
         startTicking()
     }
 
@@ -1444,12 +1558,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func buildModel() -> PanelModel {
         var m = PanelModel()
         // 输入源列表来自配置，和有没有扫到显示器无关。
-        // 之前扫不到屏就把 inputs 清空，结果整个滑块都不画 —— 显示器接在
-        // Windows 那一路时，Mac 面板上根本没东西可点。
         m.inputs = Config.inputs
         m.monitors = displays.map { $0.name }
         m.monIndex = currentIndex
-        m.selfCode = Link.selfPort != 0 ? Link.selfPort : nil
+        let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
+        m.selfCode = selfP != 0 ? selfP : nil
         m.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
 
         m.currentCode = lastKnownInput
@@ -1469,6 +1582,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 每次都重扫：显示器可能刚被切到本机这一路，也可能是刚被切走。
         // 拿着启动时那批 IOAVService 不放，就会出现"明明连着却一直未响应"。
         displays = DisplayScanner.scan()
+        Link.selfPort = Store.effectiveSelfPort(currentIndex)
 
         let theme = Theme.make(dark: isDark())
         let model = buildModel()
@@ -1535,46 +1649,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func closePanel() {
+        guard !closingPanel else { return }
+        closingPanel = true
+        let view = panelView
         panel?.delegate = nil
         panel?.orderOut(nil)
         panel?.close()
         panel = nil
         panelView = nil
+        closingPanel = false
+        // 如果用户在落点动画结束前就点了别处导致失焦，照样把这次点击提交出去，不丢操作
+        view?.flushPendingInput()
     }
 
     private func refreshCurrentInput() {
         guard !refreshing, let d = current else { return }
         refreshing = true
+        let idx = currentIndex
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let code = d.currentInput
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.refreshing = false
-                if let c = code { self.lastKnownInput = c; Link.selfPort = self.effectiveSelfPort(c) }
+                if let c = code {
+                    self.lastKnownInput = c
+                    self.darkTicks = 0
+                    Store.setDetectedSelfPort(c, idx)
+                    Link.selfPort = Store.effectiveSelfPort(idx)
+                } else {
+                    self.lastKnownInput = nil
+                }
                 Log.w("读当前输入 -> \(code.map { String(format: "0x%02X", Int($0)) } ?? "无响应")"
                       + "（显示器 \(self.displays.count) 块）")
-                // 读不到分两种：压根没有外接屏，和"屏在，但不在本机这一路"。
-                // 后者多半是被切到另一台电脑了，提示得说清楚，不然看着像坏了。
                 let fallback = self.displays.isEmpty ? "未检测到外接显示器" : "不在这一路"
-                self.panelView?.apply(currentCode: code,
-                                      label: code.map { self.title(for: $0) } ?? fallback,
-                                      animated: true)
+                if let v = self.panelView {
+                    v.model.selfCode = Link.selfPort != 0 ? Link.selfPort : nil
+                    v.model.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
+                    v.apply(currentCode: code,
+                            label: code.map { self.title(for: $0) } ?? fallback,
+                            animated: true)
+                }
             }
         }
     }
 
     // MARK: 动作
 
-    /// 设置里手动指定过就用指定的，没指定就用读回来的当前输入
-    private func effectiveSelfPort(_ read: UInt16) -> UInt16 {
-        let manual = Store.selfPort(currentIndex)
-        return manual != 0 ? manual : read
-    }
-
     private func commitInput(_ code: UInt16) {
-        lastKnownInput = code
-        Link.selfPort = effectiveSelfPort(code)
+        // 注意：绝不能把目标端口 code 写成 Link.selfPort —— 切到 Windows 的 DP 时
+        // code 是对端端口而不是本机端口。
         closePanel()
+
+        let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
+        let switchingAway = (selfP == 0 || code != selfP)
 
         // 在主线程上先把显示器取好：displays 只在主线程动，
         // 后台线程里读会有并发访问数组的问题
@@ -1593,10 +1720,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 Link.requestSwitch(code: code)
             }
 
-            // 切走之后要把桌面收拢回内建屏 —— 见 watchAndCollapse。
-            // 放在这里而不是等 tick：tick 是 4 秒一轮、还要连续两轮才动手，
-            // 用户体感就是"切走了但屏幕没关"。
-            self.watchAndCollapse(target)
+            // 仅在用户主动切走（非切回本机）且手动开启了 collapseDesktop 时做一次性收拢
+            if switchingAway {
+                self.watchAndCollapse(target)
+            }
 
             // 切完再通知，不是切之前。先喊一声的话 Windows 会在显示器还没
             // 切到 DP 的时候就去恢复，那时 DP 那头根本没信号，恢复出来是黑屏。
@@ -1614,11 +1741,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// 每 4 秒看一眼：现在显示器到底在哪一路。
-    ///
-    /// 除了更新面板，还负责一件事 —— USB-C 的 DP Alt Mode 不会因为显示器换了输入
-    /// 就断开，macOS 于是一直把那块屏当成可用的，桌面继续扩过去，看起来就像
-    /// "Mac 这边没把屏幕关掉"。所以只要"外接屏在、但 DDC 读不到"，就镜像回内建屏。
+    /// 每 4 秒读一次 DDC，只用来更新当前输入与本机端口（以及在画面切回本机时还原自动镜像）。
+    /// 绝不在这里主动镜像用户的外接屏。
     private func startTicking() {
         tickTimer?.invalidate()
         tickTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
@@ -1627,9 +1751,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func tick() {
-        if displays.isEmpty { displays = DisplayScanner.scan() }
+        if displays.isEmpty || autoMirrored { displays = DisplayScanner.scan() }
         guard let d = current, !refreshing else { return }
         refreshing = true
+        let idx = currentIndex
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let code = d.currentInput
@@ -1638,10 +1763,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.refreshing = false
                 if let c = code {
                     self.lastKnownInput = c
-                    Link.selfPort = self.effectiveSelfPort(c)
+                    Store.setDetectedSelfPort(c, idx)
+                    Link.selfPort = Store.effectiveSelfPort(idx)
+                } else {
+                    self.lastKnownInput = nil
                 }
                 self.syncMirror(ddcOK: code != nil)
                 if let v = self.panelView {
+                    v.model.selfCode = Link.selfPort != 0 ? Link.selfPort : nil
+                    v.model.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
                     v.apply(currentCode: code,
                             label: code.map { self.title(for: $0) } ?? "不在这一路",
                             animated: false)
@@ -1650,45 +1780,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// 外接屏在，但 DDC 读不到 = 它现在可能显示的是另一台设备的画面。
-    ///
-    /// 注意：DDC 读不到 **不等于** 画面不在本机这一路 —— 通道抖动、显示器省电、
-    /// IOAVService 句柄失效都会读不到。所以这个动作只在用户明确打开开关时才做，
-    /// 关着的时候这里只负责把以前镜像过的还原回去，绝不去动用户的布局。
+    private func setMirror(_ on: Bool) -> Bool {
+        applyingMirror = true
+        let ok = DisplayMirror.set(on)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.applyingMirror = false
+        }
+        return ok
+    }
+
+    /// 轮询阶段只负责「把之前因用户切换而自动镜像的屏还原回来」，绝不主动触发镜像。
+    /// 这样 DDC 偶发抖动、显示器休眠或句柄失效都永远不会破坏用户的扩展桌面。
     private func syncMirror(ddcOK: Bool) {
         if ddcOK { darkTicks = 0 } else { darkTicks += 1 }
-        let hasExt = DisplayMirror.external != nil
-        guard hasExt else { return }
+        guard autoMirrored, DisplayMirror.external != nil else { return }
 
-        guard Store.collapseDesktop else {
-            if autoMirrored {
-                DisplayMirror.set(false)
+        if !Store.collapseDesktop || ddcOK {
+            if setMirror(false) {
                 autoMirrored = false
-                darkTicks = 0
-                Log.w("自动收拢已关闭，还原扩展桌面")
+                Log.w(Store.collapseDesktop ? "DDC 恢复正常，已还原扩展桌面" : "自动收拢已关闭，还原扩展桌面")
             }
-            return
-        }
-
-        if !ddcOK && darkTicks >= 2 && !DisplayMirror.isMirrored {
-            if DisplayMirror.set(true) {
-                autoMirrored = true
-                Log.w("DDC 读不到，已镜像外接屏（桌面不再扩到那块看不见的屏上）")
-            }
-        } else if ddcOK && autoMirrored {
-            DisplayMirror.set(false)
-            autoMirrored = false
-            Log.w("DDC 恢复正常，已还原扩展桌面")
         }
     }
 
-    /// 切完之后盯住 DDC，一旦读不到就把桌面收拢回内建屏。
-    ///
-    /// 只在用户打开了「切走后收拢桌面」时才跑。
+    /// 切完之后盯住 DDC，一旦读不到就把桌面收拢回内建屏（一次性，不重试）。
+    /// 只在用户主动点击切换且打开了「切走后收拢桌面」时才跑。
     private func watchAndCollapse(_ target: DDCDisplay?) {
         guard Store.collapseDesktop else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            // 对端代切要等它按下去，最多给 10 秒
             let deadline = Date().addingTimeInterval(10)
             while Date() < deadline {
                 if target?.currentInput == nil {
@@ -1700,11 +1819,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// 收拢桌面（幂等，已经在镜像里就不动）
+    /// 收拢桌面（幂等，已经在镜像里就不动，失败不重试）
     private func mirrorNow() {
         guard Store.collapseDesktop else { return }
         guard DisplayMirror.external != nil, !DisplayMirror.isMirrored else { return }
-        if DisplayMirror.set(true) {
+        if setMirror(true) {
             autoMirrored = true
             darkTicks = 2
             Log.w("画面已不在本机这一路，桌面收拢回内建屏")
@@ -1732,10 +1851,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard index >= 0, index < displays.count else { return }
         selIndex = index
         lastKnownInput = nil
+        Link.selfPort = Store.effectiveSelfPort(index)
         // 面板留在原地，只把内容换成新显示器
         guard let view = panelView else { return }
         var m = view.model
         m.monIndex = index
+        m.selfCode = Link.selfPort != 0 ? Link.selfPort : nil
         m.currentCode = nil
         m.currentLabel = "读取中…"
         view.refresh(model: m)
@@ -1763,8 +1884,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             c.inputList = { Config.inputs }
             c.onChanged = { [weak self] in
                 guard let self else { return }
-                // 改完名字要重新扫一遍，显示名是从 Store 里取的
+                // 改完名字或本机端口要重新扫一遍并同步 Link.selfPort
                 self.displays = DisplayScanner.scan()
+                Link.selfPort = Store.effectiveSelfPort(self.currentIndex)
+                self.syncMirror(ddcOK: self.lastKnownInput != nil)
                 self.panelView?.refresh(model: self.buildModel())
             }
             c.onAbout = { [weak self] in self?.showAbout() }
