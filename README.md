@@ -13,9 +13,15 @@
 | 文件 | 平台 |
 |---|---|
 | `MonitorInput.exe` | Windows 10/11 x64，双击即用 |
-| `MonitorInputMac-arm64.zip` | macOS 12+ / Apple Silicon（M1–M4），解压后拖进「应用程序」 |
+| `MonitorInputMac-arm64.dmg` | macOS 12+ / Apple Silicon（M1–M4），**推荐**：打开后把图标拖进 Applications |
+| `MonitorInputMac-arm64.zip` | 同上，解压后拖进「应用程序」（备用，DMG 打不开时用） |
 
-macOS 首次打开会被 Gatekeeper 拦（未签名），去 **系统设置 → 隐私与安全性 → 仍要打开** 即可，只需一次。
+macOS 首次打开会被 Gatekeeper 拦（未签名），去 **系统设置 → 隐私与安全性 → 仍要打开** 即可，只需一次。若提示「已损坏」，终端跑一行：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/MonitorInputMac.app
+```
+
 
 ---
 
@@ -70,10 +76,12 @@ MonitorInput.exe --set 11    :: 切到 HDMI 1
 
 ## macOS
 
-不想装 Xcode 就直接用 [Releases](https://github.com/wangjingye342/MonitorInput/releases/latest) 里的 `MonitorInputMac-arm64.zip`。自己编译的话：
+不想装 Xcode 就直接用 [Releases](https://github.com/wangjingye342/MonitorInput/releases/latest) 里的 `MonitorInputMac-arm64.dmg`（或 `.zip`）。自己编译的话：
 
 ```bash
-cd macos && ./build.sh        # 需要 Xcode 命令行工具
+cd macos
+./build.sh        # 需要 Xcode 命令行工具，产出 MonitorInputMac.app
+./make-dmg.sh     # 可选，打成 DMG（仅 macOS 可用）
 ```
 
 产物 `MonitorInputMac.app` 拖进「应用程序」即可。菜单栏出现 ⇄ 图标，点开就是同样的输入源列表：

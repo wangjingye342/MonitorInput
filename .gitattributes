@@ -10,3 +10,4 @@
 *.png  binary
 *.exe  binary
 *.zip  binary
+*.dmg  binary
