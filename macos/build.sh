@@ -26,6 +26,7 @@ swiftc -O \
     -o "$APP/Contents/MacOS/MonitorInput" \
     Sources/main.swift \
     Sources/Settings.swift \
+    Sources/Update.swift \
     -framework Cocoa -framework IOKit
 
 # 本地临时签名，避免 Gatekeeper 直接拒绝运行

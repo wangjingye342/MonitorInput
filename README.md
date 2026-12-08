@@ -13,7 +13,7 @@
 | 文件 | 平台 |
 |---|---|
 | `MonitorInput.exe` | Windows 10/11 x64，双击即用 |
-| `MonitorInput.dmg` | macOS 12+ / Apple Silicon（M1–M4）：打开后把图标拖进 Applications |
+| `MonitorInput-<版本>.dmg` | macOS 12+ / Apple Silicon（M1–M4）：打开后把图标拖进 Applications |
 
 两端产物同名，都叫 **MonitorInput**，只是扩展名不同。以后每个版本也都叫这个名字，更新时直接覆盖旧的就行。
 
@@ -103,6 +103,22 @@ Windows 收到后先看端口是不是自己的：是就按快照恢复（含两
     -Protocol UDP -LocalPort 47823 -Action Allow
   ```
 
+#### 远程代切（`SWITCH`）
+
+DDC 有个死结：**你只能控制"当前正显示的那一路"**。显示器接在 DP 上时，Mac 那侧
+USB-C 的 DDC 通道是断的 —— 它想让显示器切到 USB-C，指令根本送不进去。
+
+所以加了一条代切报文：
+
+```
+MONITORINPUT/1 SWITCH <目标输入源代码>        UDP 47823
+```
+
+- Mac 点 USB-C → 本机写 DDC 失败 → 发 `SWITCH 0F` → Windows 收到后代为切换，
+  切完自己那一路没信号了，顺手把屏从桌面摘掉
+- 反过来也成立：Windows 够不着显示器时（屏在 Mac 那路），会发 `SWITCH` 让 Mac 代切
+- 两边都加了个 5 秒冷却，防止"你托我、我托你"互相推
+
 #### 只发 `255.255.255.255` 是发不出去的
 
 这一条坑了很久：`sendto(255.255.255.255)` 没有明确出口，走的是**默认路由**。
@@ -146,6 +162,17 @@ Windows 会在显示器还没切到 DP 的时候就去恢复——那时 DP 那�
 面板里的「检查更新」会打开下载页。
 
 **macOS**：双击 `MonitorInput.dmg`，把 `MonitorInput.app` 拖进「应用程序」，系统问「已存在，是否替换」时选**替换**即可。开机自启项如果因为换过应用名字而指向旧路径，启动时会自动修好。
+
+> 每次都要去「隐私与安全性 → 仍要打开」点一下？这是 Gatekeeper 对"浏览器下载的东西"的
+> 隔离标记（`com.apple.quarantine`）。应用是 ad-hoc 签名的，每次编译 cdhash 都变，
+> 所以这个拦截永远绕不过去。
+>
+> 解决办法是用**应用内的「设置 → 检查更新」**：文件由应用自己通过 URLSession 下载，
+> 不带隔离标记，装出来就不用再授权。手动下载的 dmg 想省事也可以跑一句：
+>
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/MonitorInput.app
+> ```
 
 > 从 v1.3 及更早版本升级的话，旧的应用叫 `MonitorInputMac.app`，装完新的之后把旧的删掉就行（`MonitorInput.app` 不会自动顶替它）。
 

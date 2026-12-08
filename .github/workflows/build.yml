@@ -54,16 +54,30 @@ jobs:
             || { echo "::error::不是 arm64"; exit 1; }
           hdiutil detach "$MNT" -quiet
 
+      # 打 tag 时把产物改成带版本号的名字：下载下来一眼能看出是哪个版本，
+      # 同目录里堆几个也不会互相覆盖。zip 是给"应用内更新"用的（见 macos/Sources/Update.swift）。
+      - name: Name assets with version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          cd macos
+          cp MonitorInput.dmg "MonitorInput-${VER}.dmg"
+          ditto -c -k --sequesterRsrc --keepParent MonitorInput.app "MonitorInput-${VER}.zip"
+          ls -lh "MonitorInput-${VER}.dmg" "MonitorInput-${VER}.zip"
+          echo "VER=${VER}" >> "$GITHUB_ENV"
+
       - uses: actions/upload-artifact@v4
         with:
           name: MonitorInput-macos-arm64
-          path: macos/MonitorInput.dmg
+          path: macos/MonitorInput*.dmg
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: macos/MonitorInput.dmg
+          files: |
+            macos/MonitorInput-${{ env.VER }}.dmg
+            macos/MonitorInput-${{ env.VER }}.zip
 
   windows:
     name: Windows (x64)
@@ -87,13 +101,21 @@ jobs:
           chmod +x build.sh
           ./build.sh
 
+      - name: Name assets with version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          cp windows/MonitorInput.exe "windows/MonitorInput-${VER}.exe"
+          ls -lh "windows/MonitorInput-${VER}.exe"
+          echo "VER=${VER}" >> "$GITHUB_ENV"
+
       - uses: actions/upload-artifact@v4
         with:
           name: MonitorInput-win64
-          path: windows/MonitorInput.exe
+          path: windows/MonitorInput*.exe
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: windows/MonitorInput.exe
+          files: windows/MonitorInput-${{ env.VER }}.exe

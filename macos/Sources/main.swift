@@ -407,6 +407,19 @@ enum Link {
         send(String(format: "MONITORINPUT/1 HELLO %02X", Int(selfPort)))
     }
 
+    /// 请对端把显示器切到 code。
+    ///
+    /// 用在"自己够不着"的时候：显示器正接在 Windows 的 DP 上，本机 USB-C 这一路
+    /// 的 DDC 是断的，写不进去。这时候只能托 Windows 代劳 —— 它一按，显示器
+    /// 就切过来了，本机的画面自然就出来。
+    static func requestSwitch(code: UInt16) {
+        guard Store.linkEnabled else { return }
+        send(String(format: "MONITORINPUT/1 SWITCH %02X", Int(code)))
+    }
+
+    /// 收到对端的 SWITCH 请求（在收包线程上调，切回主线程再动硬件）
+    static var onSwitchRequest: ((UInt16) -> Void)?
+
     /// 本机在局域网里的地址（挑第一个像样的 IPv4），取不到返回空串
     static func localAddress() -> String {
         var out = ""
@@ -500,6 +513,13 @@ enum Link {
                 } else if text.hasPrefix("MONITORINPUT/1 RESTORE") {
                     // Windows 切走时也会喊一声。顺手记下它的地址，下次就能单播
                     if peerIp != ip { peerIp = ip }
+                } else if text.hasPrefix("MONITORINPUT/1 SWITCH") {
+                    // 对端够不着显示器，托我们切
+                    if peerIp != ip { peerIp = ip }
+                    let hex = text.split(separator: " ").last.map(String.init) ?? ""
+                    if let code = UInt16(hex, radix: 16) {
+                        DispatchQueue.main.async { Link.onSwitchRequest?(code) }
+                    }
                 }
                 // RESTORE 是 Windows 发给我们的（它切走时挂起了屏），
                 // Mac 这边没有要恢复的东西，忽略即可。
@@ -1216,6 +1236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         Autostart.repair()
         displays = DisplayScanner.scan()
+        Link.onSwitchRequest = { [weak self] code in self?.applyRemoteSwitch(code) }
         Link.startListening()
     }
 
@@ -1251,7 +1272,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showPanel() {
-        if displays.isEmpty { displays = DisplayScanner.scan() }
+        // 每次都重扫：显示器可能刚被切到本机这一路，也可能是刚被切走。
+        // 拿着启动时那批 IOAVService 不放，就会出现"明明连着却一直未响应"。
+        displays = DisplayScanner.scan()
 
         let theme = Theme.make(dark: isDark())
         let model = buildModel()
@@ -1334,8 +1357,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self else { return }
                 self.refreshing = false
                 if let c = code { self.lastKnownInput = c; Link.selfPort = self.effectiveSelfPort(c) }
+                // 读不到分两种：压根没有外接屏，和"屏在，但不在本机这一路"。
+                // 后者多半是被切到另一台电脑了，提示得说清楚，不然看着像坏了。
+                let fallback = self.displays.isEmpty ? "未检测到外接显示器" : "不在这一路"
                 self.panelView?.apply(currentCode: code,
-                                      label: code.map { self.title(for: $0) } ?? "未响应",
+                                      label: code.map { self.title(for: $0) } ?? fallback,
                                       animated: true)
             }
         }
@@ -1353,15 +1379,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastKnownInput = code
         Link.selfPort = effectiveSelfPort(code)
         closePanel()
-        guard let d = current else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            d.setInput(code)
+
+        // 在主线程上先把显示器取好：displays 只在主线程动，
+        // 后台线程里读会有并发访问数组的问题
+        let target = current
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            // 先自己试。显示器就在本机这一路时能直接写进去，最快。
+            let ok = target?.setInput(code) ?? false
+            if !ok {
+                // 写不进去 = 显示器现在接在别的设备上（本机 USB-C 这路 DDC 断了）。
+                // 托对端代切，它一按显示器就转过来了。
+                Link.requestSwitch(code: code)
+            }
+
             // 切完再通知，不是切之前。先喊一声的话 Windows 会在显示器还没
             // 切到 DP 的时候就去恢复，那时 DP 那头根本没信号，恢复出来是黑屏。
             // 多发几次：对面恢复成功后会忽略重复，没成功还能再赶上一次。
             for i in 0..<4 {
                 Thread.sleep(forTimeInterval: i == 0 ? 0.8 : 1.2)
                 Link.announceRestore(code: code)
+            }
+
+            // 显示器转过来了就重新扫一遍，让面板显示真正的当前输入
+            DispatchQueue.main.async {
+                self.displays = DisplayScanner.scan()
+                self.refreshCurrentInput()
+            }
+        }
+    }
+
+    /// 对端托我们切（Windows 那一路的 DDC 断了的时候）
+    private func applyRemoteSwitch(_ code: UInt16) {
+        guard let d = current else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            d.setInput(code)
+            Thread.sleep(forTimeInterval: 1.0)
+            DispatchQueue.main.async {
+                self.displays = DisplayScanner.scan()
+                self.refreshCurrentInput()
             }
         }
     }

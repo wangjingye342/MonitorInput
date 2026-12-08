@@ -24,6 +24,9 @@ BOOL Link_SendHello(void);
 // 广播一条 RESTORE（Mac 端切换前用）
 BOOL Link_SendRestore(unsigned int targetPort);
 
+// 广播一条 SWITCH：请对端把显示器切到 targetPort（自己够不着的时候用）
+BOOL Link_SendSwitch(unsigned int targetPort);
+
 // 已配对设备的 IP（未配对返回空串）
 const char *Link_PeerIp(void);
 void Link_SetPeerIp(const char *ip);

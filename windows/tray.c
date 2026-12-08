@@ -129,6 +129,10 @@ static int   g_prevMon = -1;
 static WCHAR g_prevDev[64] = L"";
 static int   g_darkTicks = 0;      // 连续几次读不到（判断"用户按显示器按键切走了"）
 
+// 刚收到过对方的 SWITCH 的时间。用来防"两边互相推"：
+// 我托你切、你托我切，谁也切不动，就在那儿来回发报文。
+static ULONGLONG g_lastPeerSwitch = 0;
+
 static WCHAR g_exePath[MAX_PATH];
 
 // ---------------- 可选调试日志（同目录放一个 debug.on 文件即开启） ----------------
@@ -456,6 +460,14 @@ static DWORD WINAPI workerProc(LPVOID unused) {
                 didSwitch = TRUE;
             } else {
                 dbglog("切换请求 -> 0x%02lX 失败: 显示器 %d 无可用 DDC 句柄", want, g_monSel);
+                // 本机够不着（显示器现在接在别的设备上），托对端代切。
+                // 但要是刚刚就是对方托我们切的，就别再推回去，否则两边打乒乓。
+                DWORD selfNow = selfPortFor(g_monSel);
+                BOOL justAsked = (GetTickCount64() - g_lastPeerSwitch) < 5000;
+                if (g_linkOn && !justAsked && Link_PeerIp()[0] && want != selfNow) {
+                    if (Link_SendSwitch(want))
+                        dbglog("本机够不着，已托对端切到 0x%02lX", want);
+                }
             }
         }
 
@@ -1198,7 +1210,28 @@ static void onLinkEvent(const char *verb, const char *fromIp, unsigned int port)
         return;
     }
 
-    if (!Disp_Pending()) return;      // 本机没挂起任何屏，不用理会
+    if (!Disp_Pending() && !(verb && !strcmp(verb, "SWITCH"))) return;   // 本机没挂起任何屏，不用理会
+
+    DWORD selfNow = selfPortFor(g_monSel);
+
+    // ---- 对面够不着显示器，托我们切一下 ----
+    // 显示器接在 DP（本机）上时，Mac 那一路的 DDC 是断的，它想切到 USB-C
+    // 只能由本机代劳。切完本机这一路就没信号了，走 worker 里的 askedAway 逻辑自动摘屏。
+    if (verb && !strcmp(verb, "SWITCH")) {
+        g_lastPeerSwitch = GetTickCount64();
+        if (!port) return;
+        if (selfNow && port == selfNow) {
+            // 让切回本机这一路 = 把屏要回来，等同 RESTORE
+            if (!Disp_Pending()) return;
+        } else {
+            InterlockedExchange(&g_pending, (LONG)port);
+            SetEvent(g_evtWork);
+            dbglog("联动：对方够不着显示器，托本机切到 0x%02X", port);
+            return;
+        }
+    }
+
+    if (!Disp_Pending()) return;
 
     // 报文里的目标端口不是本机端口，说明对方切到别的设备去了，别把屏恢复出来
     if (port && g_hiddenSelfPort && (DWORD)port != g_hiddenSelfPort) {
@@ -1427,7 +1460,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
 
     setRow(&rows[n++], SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
     setRow(&rows[n++], SR_ROW, SID_UPDATE, 0, L"检查更新", L"GitHub");
-    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.1");
+    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.2");
 
     *pn = n;
 }

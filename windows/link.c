@@ -96,6 +96,16 @@ BOOL Link_SendRestore(unsigned int targetPort) {
     return TRUE;
 }
 
+// 请对端把显示器切到 targetPort。
+// 用在"自己够不着"的时候：显示器接在 DP（本机）上，Mac 那边的 DDC 通道是断的，
+// 它想切到 USB-C 只能托本机代劳。反过来也一样。
+BOOL Link_SendSwitch(unsigned int targetPort) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "MONITORINPUT/1 SWITCH %02X", targetPort & 0xFF);
+    broadcast(msg);
+    return TRUE;
+}
+
 void Link_SetSelfPort(unsigned int port) { g_selfPort = port & 0xFF; }
 
 // 把算出来的广播目标拼成一行文本，供调试日志用。
@@ -270,6 +280,11 @@ static DWORD WINAPI linkThread(LPVOID param) {
             char *sp = strrchr(buf, ' ');
             if (sp && sp[1]) port = (unsigned int)strtoul(sp + 1, NULL, 16);
             if (g_cb) g_cb("RESTORE", fromIp, port);
+        } else if (strncmp(buf, "MONITORINPUT/1 SWITCH", 21) == 0) {
+            unsigned int port = 0;
+            char *sp = strrchr(buf, ' ');
+            if (sp && sp[1]) port = (unsigned int)strtoul(sp + 1, NULL, 16);
+            if (g_cb) g_cb("SWITCH", fromIp, port);
         } else if (strncmp(buf, "MONITORINPUT/1 HELLO", 20) == 0) {
             unsigned int port = 0;
             char *sp = strrchr(buf, ' ');

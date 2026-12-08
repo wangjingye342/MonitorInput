@@ -276,6 +276,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         // ---- 底部按钮 ----
         let about = NSButton(title: "关于", target: self, action: #selector(doAbout))
         about.bezelStyle = .rounded
+        let upd = NSButton(title: "检查更新", target: self, action: #selector(doUpdate))
+        upd.bezelStyle = .rounded
         let cfg = NSButton(title: "打开配置目录", target: self, action: #selector(openConfigDir))
         cfg.bezelStyle = .rounded
         let done = NSButton(title: "完成", target: self, action: #selector(doClose))
@@ -284,7 +286,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let buttons = NSStackView(views: [about, cfg, spacer, done])
+        let buttons = NSStackView(views: [about, upd, cfg, spacer, done])
         buttons.orientation = .horizontal
         buttons.spacing = 8
         buttons.alignment = .centerY
@@ -399,6 +401,48 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     @objc private func doAbout() {
         onAbout()
+    }
+
+    /// 在应用内下载并替换自己。走这条路装出来的新版本不带 quarantine 标记，
+    /// 不会再被 Gatekeeper 拦一次。
+    @objc private func doUpdate() {
+        NSApp.activate(ignoringOtherApps: true)
+        Update.check { [weak self] info in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let info else {
+                    let a = NSAlert()
+                    a.messageText = "已是最新版本"
+                    a.informativeText = "当前 \(Update.currentVersion)"
+                    a.addButton(withTitle: "好")
+                    a.runModal()
+                    return
+                }
+
+                let a = NSAlert()
+                a.messageText = "发现新版本 \(info.version)"
+                a.informativeText = "当前 \(Update.currentVersion)。\n\n"
+                    + "下载完会自动替换并重启，不用再去隐私设置里授权。"
+                a.addButton(withTitle: "下载并安装")
+                a.addButton(withTitle: "以后再说")
+                guard a.runModal() == .alertFirstButtonReturn else { return }
+
+                Update.install(info) { result in
+                    DispatchQueue.main.async {
+                        switch result {
+                        case .success:
+                            NSApp.terminate(nil)
+                        case .failure(let msg):
+                            let e = NSAlert()
+                            e.messageText = "更新失败"
+                            e.informativeText = msg
+                            e.addButton(withTitle: "好")
+                            e.runModal()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @objc private func openConfigDir() {
