@@ -132,13 +132,28 @@ enum Update {
 
         // 真正替换的动作交给一个脚本：它得等本进程退出，才能把 .app 挪走
         let script = work.appendingPathComponent("install.sh")
+        // 先复制成 .new 再换名 —— 不能像以前那样先 rm 旧的再 cp：
+        // cp 中途失败（磁盘满、没权限）就两头都没有，用户手上什么都没了。
         let text = """
         #!/bin/sh
         PID=\(ProcessInfo.processInfo.processIdentifier)
         while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
-        rm -rf "\(dest)"
-        cp -R "\(newApp.path)" "\(dest)"
-        /usr/bin/xattr -dr com.apple.quarantine "\(dest)" 2>/dev/null
+        NEW="\(dest).new"
+        rm -rf "$NEW"
+        if ! /usr/bin/ditto "\(newApp.path)" "$NEW"; then
+            rm -rf "$NEW"
+            /usr/bin/open "\(dest)"
+            exit 1
+        fi
+        /usr/bin/xattr -dr com.apple.quarantine "$NEW" 2>/dev/null
+        rm -rf "\(dest).old"
+        mv "\(dest)" "\(dest).old" 2>/dev/null
+        if ! mv "$NEW" "\(dest)"; then
+            mv "\(dest).old" "\(dest)" 2>/dev/null
+            /usr/bin/open "\(dest)"
+            exit 1
+        fi
+        rm -rf "\(dest).old"
         /usr/bin/open "\(dest)"
         cd /tmp && rm -rf "\(work.path)"
         rm -f "$0"

@@ -1356,6 +1356,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return displays[currentIndex]
     }
 
+    /// 把自己身上的 quarantine 标记摘掉。
+    ///
+    /// 从浏览器 / DMG 装进来的 .app 带 com.apple.quarantine，Gatekeeper 每次启动
+    /// 都要用户去「隐私与安全性 → 仍要打开」点一次 —— 这就是"每次更新都要重新授权"。
+    /// 应用是 ad-hoc 签名的，cdhash 每版都变，靠签名绕不过去，只能把标记本身删掉。
+    /// 删自己 bundle 的扩展属性不需要任何授权。
+    private func stripQuarantine() {
+        DispatchQueue.global(qos: .utility).async {
+            let path = Bundle.main.bundlePath
+            let probe = Process()
+            probe.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            probe.arguments = ["-p", "com.apple.quarantine", path]
+            let pipe = Pipe()
+            probe.standardOutput = pipe
+            probe.standardError = Pipe()
+            guard (try? probe.run()) != nil else { return }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            probe.waitUntilExit()
+            guard !data.isEmpty else { return }   // 没标记，正常
+
+            let strip = Process()
+            strip.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            strip.arguments = ["-dr", "com.apple.quarantine", path]
+            strip.standardError = Pipe()
+            guard (try? strip.run()) != nil else { return }
+            strip.waitUntilExit()
+            Log.w("已摘掉 quarantine 标记，以后启动不会再被 Gatekeeper 拦")
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
@@ -1373,6 +1403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         Log.rotateIfNeeded()
         Link.version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
+        stripQuarantine()
 
         Autostart.repair()
         displays = DisplayScanner.scan()
