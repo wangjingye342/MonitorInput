@@ -1,30 +1,76 @@
-// Settings.swift — 设置窗口
+// Settings.swift — 现代 macOS 分页卡片式设置窗口
 //
-// 结构、分区、文案都要和 Windows 版逐条对齐：两端打开设置看到的是同一套东西，
-// 顺序也一样。改一边就得改另一边，别让它俩长歪。
-//
-// 分区：
-//   显示器与输入源   显示器改名 / 本机端口 / 输入源改名 / 圆点说明
-//   局域网联动       启用联动 / 配对的电脑 / 本机地址
-//   其它             开机自启 / 编辑配置文件 / 检查更新 / 关于
-//   诊断             本机与对端版本 / 最近日志 / 打开日志
-//
-// 用系统控件而不是自绘：设置页里全是输入框和下拉，自绘等于重新实现一遍
-// 文本编辑、焦点、输入法、无障碍，收益为零。
+// 三个标签页，结构清晰、无冗长滚动：
+//   1. 显示器       显示器改名 / 本机端口 / 切走收拢桌面（含即时切换） / 输入源命名
+//   2. 局域网联动   启用联动 / 配对状态与搜索 / 本机地址与端口
+//   3. 通用与诊断   开机自启 / 配置文件 / 检查更新与关于 / 运行日志
 
 import Cocoa
 
-// MARK: - 翻过来的容器
-//
-// NSView 默认 isFlipped = false，坐标原点在左下角。把 NSStackView 直接当
-// documentView 时，内容不足一屏就会被摆到底部，上面空一大块、下面挤出去。
-// 包一层 flipped 的容器，原点回到左上角，跟网页里的文档流一个感觉。
+// MARK: - 通用 UI 组件
 
 final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
-// MARK: - 带闭包回调的控件
+/// 分组圆角卡片容器（贴近 macOS 系统设置风格）
+final class CardView: NSView {
+    private let stack = NSStackView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.borderWidth = 1
+
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor)
+        ])
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        layer?.backgroundColor = (dark
+            ? NSColor(white: 1.0, alpha: 0.045)
+            : NSColor(white: 0.0, alpha: 0.028)).cgColor
+        layer?.borderColor = (dark
+            ? NSColor(white: 1.0, alpha: 0.09)
+            : NSColor(white: 0.0, alpha: 0.08)).cgColor
+    }
+
+    func addRow(_ row: NSView, divider: Bool = true) {
+        if divider && !stack.arrangedSubviews.isEmpty {
+            let sep = NSBox()
+            sep.boxType = .separator
+            sep.translatesAutoresizingMaskIntoConstraints = false
+            stack.addArrangedSubview(sep)
+            NSLayoutConstraint.activate([
+                sep.leadingAnchor.constraint(equalTo: stack.leadingAnchor, constant: 14),
+                sep.trailingAnchor.constraint(equalTo: stack.trailingAnchor, constant: -14)
+            ])
+        }
+        row.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(row)
+        row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+}
 
 final class ClosureField: NSTextField, NSTextFieldDelegate {
     var onCommit: ((String) -> Void)?
@@ -34,7 +80,7 @@ final class ClosureField: NSTextField, NSTextFieldDelegate {
         delegate = self
         isBezeled = true
         bezelStyle = .roundedBezel
-        font = NSFont.systemFont(ofSize: 12)
+        font = NSFont.systemFont(ofSize: 12.5)
         usesSingleLineMode = true
         setContentHuggingPriority(.defaultLow, for: .horizontal)
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -50,14 +96,13 @@ final class ClosureField: NSTextField, NSTextFieldDelegate {
     }
 }
 
-final class ClosureSwitch: NSButton {
+/// 原生 macOS 拨动开关（NSSwitch）
+final class ClosureToggle: NSSwitch {
     var onToggle: ((Bool) -> Void)?
 
-    init(title: String, on: Bool) {
+    init(on: Bool) {
         super.init(frame: .zero)
-        setButtonType(.switch)
-        self.title = title
-        font = NSFont.systemFont(ofSize: 12)
+        controlSize = .small
         state = on ? .on : .off
         target = self
         action = #selector(fired)
@@ -73,7 +118,8 @@ final class ClosurePopUp: NSPopUpButton {
 
     init(items: [String], selected: Int) {
         super.init(frame: .zero, pullsDown: false)
-        font = NSFont.systemFont(ofSize: 12)
+        font = NSFont.systemFont(ofSize: 12.5)
+        controlSize = .regular
         addItems(withTitles: items)
         if selected >= 0 && selected < numberOfItems { selectItem(at: selected) }
         target = self
@@ -85,48 +131,74 @@ final class ClosurePopUp: NSPopUpButton {
     @objc private func fired() { onSelect?(indexOfSelectedItem) }
 }
 
+/// 状态小圆点（绿 = 正常/已连接，琥珀 = 镜像中，灰 = 未连接）
+final class StatusDotView: NSView {
+    var color: NSColor { didSet { needsDisplay = true } }
+
+    init(color: NSColor) {
+        self.color = color
+        super.init(frame: NSRect(x: 0, y: 0, width: 8, height: 8))
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 8),
+            heightAnchor.constraint(equalToConstant: 8)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        color.setFill()
+        NSBezierPath(ovalIn: bounds).fill()
+    }
+}
+
 // MARK: - 设置窗口
 
 final class SettingsWindowController: NSObject, NSWindowDelegate {
 
-    /// 现在扫到几块屏
     var displayCount: () -> Int = { 0 }
-    /// 当前的输入源表（已合并过改名）
     var inputList: () -> [InputSource] = { [] }
-    /// 改完通知外面刷面板
     var onChanged: () -> Void = {}
-    /// 关于交给 AppDelegate 做
+    var onToggleMirrorNow: (() -> Void)?
     var onAbout: () -> Void = {}
 
     private var window: NSWindow?
+    private var tabControl: NSSegmentedControl?
+    private var contentHolder: NSView?
+    private var selectedTab: Int = 0
+
+    // 动态刷新引用
+    private var peerDot: StatusDotView?
     private var peerLabel: NSTextField?
+    private var peerDetailLabel: NSTextField?
+    private var mirrorStatusLabel: NSTextField?
+    private var mirrorBtn: NSButton?
     private var pairTimer: Timer?
     private var diagView: NSTextView?
     private var verLabel: NSTextField?
-    private var selfPortLabel: NSTextField?
-
-    private let padX: CGFloat = 22
-    private let padY: CGFloat = 20
 
     func show() {
         if let w = window {
+            refreshDynamicLabels()
             NSApp.activate(ignoringOtherApps: true)
             w.makeKeyAndOrderFront(nil)
             return
         }
 
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 680),
-                         styleMask: [.titled, .closable, .resizable],
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 500),
+                         styleMask: [.titled, .closable],
                          backing: .buffered,
                          defer: false)
         w.title = "MonitorInput 设置"
+        w.titlebarAppearsTransparent = false
         w.isReleasedWhenClosed = false
         w.delegate = self
-        w.contentView = buildContent()
+        w.contentView = buildRoot()
         w.center()
-        w.minSize = NSSize(width: 500, height: 420)
         window = w
 
+        switchTab(selectedTab)
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
     }
@@ -137,75 +209,233 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window = nil
     }
 
-    // MARK: 组装
+    func refreshDynamicLabels() {
+        updateMirrorUI()
+        updatePeerUI()
+        verLabel?.stringValue = diagSummaryText()
+        diagView?.string = Log.tail(32)
+    }
 
-    private func buildContent() -> NSView {
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 9
-        stack.translatesAutoresizingMaskIntoConstraints = false
+    // MARK: 根布局与顶部分段导航
 
-        let n = displayCount()
+    private func buildRoot() -> NSView {
+        let root = NSView()
+
+        let seg = NSSegmentedControl(labels: ["显示器", "局域网联动", "通用与诊断"],
+                                     trackingMode: .selectOne,
+                                     target: self,
+                                     action: #selector(tabChanged(_:)))
+        seg.segmentStyle = .rounded
+        seg.selectedSegment = selectedTab
+        seg.translatesAutoresizingMaskIntoConstraints = false
+        if let img0 = NSImage(systemSymbolName: "display", accessibilityDescription: nil) {
+            seg.setImage(img0, forSegment: 0)
+            seg.setImageScaling(.scaleProportionallyDown, forSegment: 0)
+        }
+        if let img1 = NSImage(systemSymbolName: "network", accessibilityDescription: nil) {
+            seg.setImage(img1, forSegment: 1)
+            seg.setImageScaling(.scaleProportionallyDown, forSegment: 1)
+        }
+        if let img2 = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil) {
+            seg.setImage(img2, forSegment: 2)
+            seg.setImageScaling(.scaleProportionallyDown, forSegment: 2)
+        }
+        tabControl = seg
+
+        let topBar = NSView()
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        topBar.addSubview(seg)
+
+        let topSep = NSBox()
+        topSep.boxType = .separator
+        topSep.translatesAutoresizingMaskIntoConstraints = false
+
+        let holder = NSView()
+        holder.translatesAutoresizingMaskIntoConstraints = false
+        contentHolder = holder
+
+        root.addSubview(topBar)
+        root.addSubview(topSep)
+        root.addSubview(holder)
+
+        NSLayoutConstraint.activate([
+            topBar.topAnchor.constraint(equalTo: root.topAnchor),
+            topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            topBar.heightAnchor.constraint(equalToConstant: 48),
+
+            seg.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
+            seg.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            seg.widthAnchor.constraint(equalToConstant: 360),
+
+            topSep.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            topSep.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            topSep.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+
+            holder.topAnchor.constraint(equalTo: topSep.bottomAnchor),
+            holder.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            holder.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            holder.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+        ])
+
+        return root
+    }
+
+    @objc private func tabChanged(_ sender: NSSegmentedControl) {
+        switchTab(sender.selectedSegment)
+    }
+
+    private func switchTab(_ index: Int) {
+        selectedTab = index
+        tabControl?.selectedSegment = index
+        guard let holder = contentHolder else { return }
+        holder.subviews.forEach { $0.removeFromSuperview() }
+
+        let page: NSView
+        switch index {
+        case 0:  page = buildDisplayTab()
+        case 1:  page = buildLinkTab()
+        default: page = buildGeneralTab()
+        }
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let doc = FlippedView()
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        page.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(page)
+        scroll.documentView = doc
+
+        holder.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: holder.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+
+            doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            doc.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+            doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+
+            page.topAnchor.constraint(equalTo: doc.topAnchor, constant: 18),
+            page.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 22),
+            page.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -22),
+            doc.bottomAnchor.constraint(equalTo: page.bottomAnchor, constant: 20)
+        ])
+    }
+
+    // MARK: Tab 1 — 显示器与输入源
+
+    private func buildDisplayTab() -> NSView {
+        let stack = makePageStack()
+        let n = max(displayCount(), 0)
         let inputs = inputList()
 
-        // ================= 显示器与输入源 =================
-        addSection(stack, "显示器与输入源")
+        // ---- 卡片 1：桌面收拢（外接屏切走后的处理） ----
+        addSectionHeader(stack, "切走后的外接屏行为")
+        let mirrorCard = CardView()
 
+        let collapseToggle = ClosureToggle(on: Store.collapseDesktop)
+        collapseToggle.onToggle = { [weak self] on in
+            Store.collapseDesktop = on
+            self?.onChanged()
+            self?.updateMirrorUI()
+        }
+        mirrorCard.addRow(makeSettingRow(
+            title: "切走后自动收拢桌面到内建屏",
+            subtitle: "切换到 DP 等其它设备时，临时将外接屏镜像到笔记本屏幕，避免窗口和光标跑到看不见的屏幕上；切回 Mac 时自动恢复扩展。",
+            control: collapseToggle
+        ))
+
+        let statusLbl = NSTextField(labelWithString: "")
+        statusLbl.font = NSFont.systemFont(ofSize: 12)
+        statusLbl.textColor = .secondaryLabelColor
+        mirrorStatusLabel = statusLbl
+
+        let actionBtn = NSButton(title: "", target: self, action: #selector(doToggleMirror))
+        actionBtn.bezelStyle = .rounded
+        actionBtn.controlSize = .small
+        mirrorBtn = actionBtn
+
+        let mirrorActionBox = NSStackView(views: [statusLbl, actionBtn])
+        mirrorActionBox.orientation = .horizontal
+        mirrorActionBox.spacing = 10
+        mirrorActionBox.alignment = .centerY
+        mirrorCard.addRow(makeSettingRow(title: "当前外接屏状态", control: mirrorActionBox))
+        addFullWidth(stack, mirrorCard)
+        updateMirrorUI()
+
+        // ---- 卡片 2：显示器与本机端口 ----
+        addSectionHeader(stack, "显示器与本机端口")
+        let monCard = CardView()
         if n == 0 {
-            addNote(stack, "没有检测到外接显示器。")
+            monCard.addRow(makeInfoRow("当前未检测到外接显示器（切回 Mac 后会自动识别）。"))
         } else {
             for i in 0..<n {
-                let f = ClosureField(frame: .zero)
-                f.stringValue = Store.displayName(i)
-                f.placeholderString = "显示器 \(i + 1)"
-                f.onCommit = { v in
+                let nameField = ClosureField(frame: .zero)
+                nameField.stringValue = Store.displayName(i)
+                nameField.placeholderString = "显示器 \(i + 1)"
+                nameField.translatesAutoresizingMaskIntoConstraints = false
+                nameField.widthAnchor.constraint(equalToConstant: 210).isActive = true
+                nameField.onCommit = { [weak self] v in
                     Store.setDisplayName(v, i)
-                    self.onChanged()
+                    self?.onChanged()
                 }
-                addRow(stack, "显示器 \(i + 1)", f)
+                monCard.addRow(makeSettingRow(title: n > 1 ? "显示器 \(i + 1) 名称" : "显示器名称", control: nameField))
+
+                var titles = ["自动识别"]
+                for s in inputs {
+                    titles.append("\(s.title)（\(String(format: "0x%02X", Int(s.code)))）")
+                }
+                let manual = Store.selfPort(i)
+                var sel = 0
+                if manual != 0, let idx = inputs.firstIndex(where: { $0.code == manual }) { sel = idx + 1 }
+                let pop = ClosurePopUp(items: titles, selected: sel)
+                pop.translatesAutoresizingMaskIntoConstraints = false
+                pop.widthAnchor.constraint(equalToConstant: 210).isActive = true
+                pop.onSelect = { [weak self] idx in
+                    Store.setSelfPort(idx == 0 ? 0 : inputs[idx - 1].code, i)
+                    Link.selfPort = Store.effectiveSelfPort(i)
+                    self?.onChanged()
+                }
+                let detectedHint = manual == 0 ? "当前识别：\(selfPortText())" : "已手动固定本机所接端口"
+                monCard.addRow(makeSettingRow(
+                    title: n > 1 ? "显示器 \(i + 1) 本机端口" : "本机连接端口",
+                    subtitle: detectedHint,
+                    control: pop
+                ))
             }
         }
+        addFullWidth(stack, monCard)
 
-        for i in 0..<n {
-            var titles = ["自动识别"]
-            for s in inputs { titles.append("\(s.title)（\(String(format: "0x%02X", Int(s.code)))）") }
-            let cur = Store.selfPort(i)
-            var sel = 0
-            if cur != 0, let idx = inputs.firstIndex(where: { $0.code == cur }) { sel = idx + 1 }
-            let p = ClosurePopUp(items: titles, selected: sel)
-            p.translatesAutoresizingMaskIntoConstraints = false
-            p.widthAnchor.constraint(equalToConstant: 240).isActive = true
-            p.onSelect = { idx in
-                Store.setSelfPort(idx == 0 ? 0 : inputs[idx - 1].code, i)
-                Link.selfPort = Store.effectiveSelfPort(i)
-                self.selfPortLabel?.stringValue = self.selfPortText()
-                self.onChanged()
-            }
-            addRow(stack, "显示器 \(i + 1) 本机端口", p)
-        }
-
-        // 重命名输入源：先选哪一路，再改名字（和 Windows 的流程一致）
+        // ---- 卡片 3：输入源命名 ----
         if !inputs.isEmpty {
+            addSectionHeader(stack, "输入源名称")
+            let inputCard = CardView()
+
             let pick = ClosurePopUp(items: inputs.map {
                 "\($0.title)（\(String(format: "0x%02X", Int($0.code)))）"
             }, selected: 0)
             pick.translatesAutoresizingMaskIntoConstraints = false
-            pick.widthAnchor.constraint(equalToConstant: 170).isActive = true
+            pick.widthAnchor.constraint(equalToConstant: 210).isActive = true
 
             let nameField = ClosureField(frame: .zero)
-            nameField.placeholderString = "全名"
+            nameField.placeholderString = "完整名称（如 DisplayPort）"
             nameField.stringValue = inputs[0].title
             nameField.translatesAutoresizingMaskIntoConstraints = false
+            nameField.widthAnchor.constraint(equalToConstant: 210).isActive = true
 
             let shortField = ClosureField(frame: .zero)
-            shortField.placeholderString = "短名"
+            shortField.placeholderString = "短名（如 DP）"
             shortField.stringValue = inputs[0].short
             shortField.translatesAutoresizingMaskIntoConstraints = false
-            shortField.widthAnchor.constraint(equalToConstant: 72).isActive = true
+            shortField.widthAnchor.constraint(equalToConstant: 110).isActive = true
 
             var selCode = inputs[0].code
-
             pick.onSelect = { idx in
                 guard idx >= 0, idx < inputs.count else { return }
                 selCode = inputs[idx].code
@@ -213,115 +443,141 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 nameField.stringValue = src?.title ?? ""
                 shortField.stringValue = src?.short ?? ""
             }
-            nameField.onCommit = { v in
+            nameField.onCommit = { [weak self] v in
                 Store.setInput(selCode, title: v, short: shortField.stringValue)
-                self.onChanged()
+                self?.onChanged()
             }
-            shortField.onCommit = { v in
+            shortField.onCommit = { [weak self] v in
                 Store.setInput(selCode, title: nameField.stringValue, short: v)
-                self.onChanged()
+                self?.onChanged()
             }
 
-            let r = NSStackView(views: [pick, nameField, shortField])
-            r.orientation = .horizontal
-            r.spacing = 8
-            r.alignment = .centerY
-            r.distribution = .fill
-            addRow(stack, "重命名输入源", r)
+            inputCard.addRow(makeSettingRow(title: "选择端口", control: pick))
+            inputCard.addRow(makeSettingRow(title: "显示全名", subtitle: "显示在面板顶部状态栏", control: nameField))
+            inputCard.addRow(makeSettingRow(title: "滑块短名", subtitle: "建议 5 字以内", control: shortField))
+            addFullWidth(stack, inputCard)
         }
 
-        let legend = NSTextField(labelWithString: "实心 = 本机　空心 = 另一台")
-        legend.font = NSFont.systemFont(ofSize: 12)
-        legend.textColor = .secondaryLabelColor
-        addRow(stack, "滑块上的圆点", legend)
+        return stack
+    }
 
-        // 和 Windows 那行「本机端口」对齐：一眼看出这台机器现在站在哪个输入口上
-        let selfLabel = NSTextField(labelWithString: selfPortText())
-        selfLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        selfLabel.textColor = .secondaryLabelColor
-        selfPortLabel = selfLabel
-        addRow(stack, "本机端口", selfLabel)
+    // MARK: Tab 2 — 局域网联动
 
-        // 默认关：这个动作会改用户的显示器布局，必须用户自己点开
-        let collapse = ClosureSwitch(title: "切走后把桌面收拢到内建屏", on: Store.collapseDesktop)
-        collapse.onToggle = { on in
-            Store.collapseDesktop = on
-            self.onChanged()
-        }
-        addArranged(stack, collapse)
+    private func buildLinkTab() -> NSView {
+        let stack = makePageStack()
 
-        addNote(stack, "打开后，切到别的设备时会把外接屏镜像到内建屏，窗口不会跑到"
-                     + "看不见的地方。默认关闭 —— 它只应该在点了切换之后发生一次，"
-                     + "不应该因为读不到显示器就反复动你的布局。")
+        addSectionHeader(stack, "多设备互切与恢复")
+        let card = CardView()
 
-        // ================= 局域网联动 =================
-        addSection(stack, "局域网联动")
-
-        let enable = ClosureSwitch(title: "启用联动", on: Store.linkEnabled)
-        enable.onToggle = { on in
+        let enableToggle = ClosureToggle(on: Store.linkEnabled)
+        enableToggle.onToggle = { [weak self] on in
             Store.linkEnabled = on
+            self?.updatePeerUI()
+            self?.onChanged()
         }
-        addArranged(stack, enable)
+        card.addRow(makeSettingRow(
+            title: "启用局域网联动",
+            subtitle: "显示器在 Windows 那一路时，Mac 可通过局域网委托 Windows 代切输入源，切回时自动恢复画面。",
+            control: enableToggle
+        ))
 
-        let peer = NSTextField(labelWithString: Link.peerIp.isEmpty ? "还没有配对" : Link.peerIp)
-        peer.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        peer.textColor = Link.peerIp.isEmpty ? .secondaryLabelColor : .labelColor
-        peerLabel = peer
+        let dot = StatusDotView(color: .systemGray)
+        peerDot = dot
+
+        let pLbl = NSTextField(labelWithString: "")
+        pLbl.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .medium)
+        peerLabel = pLbl
 
         let pairBtn = NSButton(title: "搜索另一台电脑", target: self, action: #selector(doPair))
         pairBtn.bezelStyle = .rounded
         pairBtn.controlSize = .small
 
-        let peerRow = NSStackView(views: [peer, pairBtn])
-        peerRow.orientation = .horizontal
-        peerRow.spacing = 10
-        peerRow.alignment = .centerY
-        addRow(stack, "配对的电脑", peerRow)
+        let peerRight = NSStackView(views: [dot, pLbl, pairBtn])
+        peerRight.orientation = .horizontal
+        peerRight.spacing = 8
+        peerRight.alignment = .centerY
 
-        let addr = NSTextField(labelWithString: "\(Link.localAddress()):\(Store.linkPort)")
-        addr.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        addr.textColor = .secondaryLabelColor
-        addRow(stack, "本机地址", addr)
+        let detail = NSTextField(labelWithString: "")
+        detail.font = NSFont.systemFont(ofSize: 11)
+        detail.textColor = .secondaryLabelColor
+        peerDetailLabel = detail
 
-        addNote(stack, "两台电脑都开着 MonitorInput，点「搜索另一台电脑」，对面会自动应答，"
-                     + "哪边点都行。「本机地址」应该和对面的地址在同一网段（前三段一样）。")
+        card.addRow(makeSettingRow(title: "配对的电脑", subtitleView: detail, control: peerRight))
 
-        // ================= 其它 =================
-        addSection(stack, "其它")
+        let addrLbl = NSTextField(labelWithString: "\(Link.localAddress()):\(Link.port)")
+        addrLbl.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        addrLbl.textColor = .secondaryLabelColor
+        addrLbl.isSelectable = true
+        card.addRow(makeSettingRow(
+            title: "本机地址与端口",
+            subtitle: "两台电脑需处于同一局域网（IP 前三段一致），滑块上实心点 = 本机、空心点 = 对端。",
+            control: addrLbl
+        ))
 
-        let auto = ClosureSwitch(title: "开机自动启动", on: Autostart.isEnabled)
-        auto.onToggle = { on in
+        addFullWidth(stack, card)
+        updatePeerUI()
+
+        return stack
+    }
+
+    // MARK: Tab 3 — 通用与诊断
+
+    private func buildGeneralTab() -> NSView {
+        let stack = makePageStack()
+
+        addSectionHeader(stack, "应用与更新")
+        let genCard = CardView()
+
+        let autoToggle = ClosureToggle(on: Autostart.isEnabled)
+        autoToggle.onToggle = { [weak self] on in
             Autostart.set(on)
-            self.onChanged()
+            self?.onChanged()
         }
-        addArranged(stack, auto)
+        genCard.addRow(makeSettingRow(title: "开机自动启动", control: autoToggle))
 
-        let cfg = NSButton(title: "打开配置目录", target: self, action: #selector(openConfigDir))
-        cfg.bezelStyle = .rounded
-        cfg.controlSize = .small
-        addRow(stack, "编辑配置文件", cfg)
+        let cfgBtn = NSButton(title: "打开配置目录", target: self, action: #selector(openConfigDir))
+        cfgBtn.bezelStyle = .rounded
+        cfgBtn.controlSize = .small
+        genCard.addRow(makeSettingRow(
+            title: "配置文件",
+            subtitle: "~/Library/Application Support/MonitorInput",
+            control: cfgBtn
+        ))
 
-        let upd = NSButton(title: "检查更新", target: self, action: #selector(doUpdate))
-        upd.bezelStyle = .rounded
-        upd.controlSize = .small
-        addRow(stack, "检查更新", upd)
+        let updBtn = NSButton(title: "检查更新", target: self, action: #selector(doUpdate))
+        updBtn.bezelStyle = .rounded
+        updBtn.controlSize = .small
+        let aboutBtn = NSButton(title: "关于", target: self, action: #selector(doAbout))
+        aboutBtn.bezelStyle = .rounded
+        aboutBtn.controlSize = .small
+        let verRight = NSStackView(views: [updBtn, aboutBtn])
+        verRight.orientation = .horizontal
+        verRight.spacing = 8
+        genCard.addRow(makeSettingRow(title: "当前版本 v\(Link.version)", control: verRight))
 
-        let about = NSButton(title: "关于", target: self, action: #selector(doAbout))
-        about.bezelStyle = .rounded
-        about.controlSize = .small
-        addRow(stack, "关于", about)
+        addFullWidth(stack, genCard)
 
-        // ================= 诊断 =================
-        addSection(stack, "诊断")
+        // ---- 诊断日志 ----
+        addSectionHeader(stack, "诊断与日志")
+        let diagCard = CardView()
 
-        let verRow = NSTextField(labelWithString: versionText())
-        verRow.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        verRow.textColor = .secondaryLabelColor
-        addArranged(stack, verRow)
-        verLabel = verRow
+        let summary = NSTextField(labelWithString: diagSummaryText())
+        summary.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        summary.textColor = .secondaryLabelColor
+        verLabel = summary
 
-        // 必须给个初始 frame 并打开纵向自适应，否则 documentView 是零尺寸、文字不显示
-        let diag = NSTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 132))
+        let refreshBtn = NSButton(title: "刷新", target: self, action: #selector(doRefreshDiag))
+        refreshBtn.bezelStyle = .rounded
+        refreshBtn.controlSize = .small
+        let openLogBtn = NSButton(title: "打开日志文件", target: self, action: #selector(openLogFile))
+        openLogBtn.bezelStyle = .rounded
+        openLogBtn.controlSize = .small
+        let diagBtns = NSStackView(views: [refreshBtn, openLogBtn])
+        diagBtns.orientation = .horizontal
+        diagBtns.spacing = 6
+        diagCard.addRow(makeSettingRow(title: "状态", subtitleView: summary, control: diagBtns))
+
+        let diag = NSTextView(frame: NSRect(x: 0, y: 0, width: 460, height: 150))
         diag.minSize = NSSize(width: 0, height: 0)
         diag.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
                               height: CGFloat.greatestFiniteMagnitude)
@@ -333,136 +589,210 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         diag.isEditable = false
         diag.isSelectable = true
         diag.drawsBackground = false
-        diag.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
+        diag.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
         diag.textColor = .secondaryLabelColor
-        diag.string = Log.tail(24)
-        diag.textContainerInset = NSSize(width: 4, height: 4)
+        diag.string = Log.tail(32)
+        diag.textContainerInset = NSSize(width: 8, height: 6)
         diagView = diag
 
         let diagScroll = NSScrollView()
         diagScroll.hasVerticalScroller = true
         diagScroll.drawsBackground = false
-        diagScroll.borderType = .bezelBorder
+        diagScroll.borderType = .noBorder
         diagScroll.documentView = diag
         diagScroll.translatesAutoresizingMaskIntoConstraints = false
-        diagScroll.heightAnchor.constraint(equalToConstant: 132).isActive = true
-        addArranged(stack, diagScroll)
+        diagScroll.heightAnchor.constraint(equalToConstant: 150).isActive = true
 
-        let refresh = NSButton(title: "刷新", target: self, action: #selector(doRefreshDiag))
-        refresh.bezelStyle = .rounded
-        refresh.controlSize = .small
-        let openLog = NSButton(title: "打开日志文件", target: self, action: #selector(openLogFile))
-        openLog.bezelStyle = .rounded
-        openLog.controlSize = .small
-
-        let diagBar = NSStackView(views: [refresh, openLog])
-        diagBar.orientation = .horizontal
-        diagBar.spacing = 8
-        diagBar.alignment = .centerY
-        addArranged(stack, diagBar)
-
-        // 底部：完成
-        let done = NSButton(title: "完成", target: self, action: #selector(doClose))
-        done.bezelStyle = .rounded
-        done.keyEquivalent = "\r"
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let bottom = NSStackView(views: [spacer, done])
-        bottom.orientation = .horizontal
-        bottom.spacing = 8
-        bottom.alignment = .centerY
-        addArranged(stack, bottom)
-
-        // 外面再包一层 flipped 的容器当 documentView，否则内容会被摆到底部
-        let doc = FlippedView()
-        doc.translatesAutoresizingMaskIntoConstraints = false
-        doc.addSubview(stack)
-
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.drawsBackground = false
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.documentView = doc
-
-        let root = NSView()
-        root.addSubview(scroll)
-
+        let logWrap = NSView()
+        logWrap.addSubview(diagScroll)
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: root.topAnchor),
-            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-
-            // 文档宽度跟可视区一致（不需要横向滚动），高度由内容撑开
-            doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
-            doc.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
-            doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-
-            stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: padY),
-            stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: padX),
-            stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -padX),
-            doc.bottomAnchor.constraint(equalTo: stack.bottomAnchor, constant: padY)
+            diagScroll.topAnchor.constraint(equalTo: logWrap.topAnchor, constant: 4),
+            diagScroll.bottomAnchor.constraint(equalTo: logWrap.bottomAnchor, constant: -4),
+            diagScroll.leadingAnchor.constraint(equalTo: logWrap.leadingAnchor, constant: 8),
+            diagScroll.trailingAnchor.constraint(equalTo: logWrap.trailingAnchor, constant: -8)
         ])
-        return root
+        diagCard.addRow(logWrap)
+
+        addFullWidth(stack, diagCard)
+        return stack
     }
 
-    private func versionText() -> String {
-        "本机 v\(Link.version)　对端 "
-            + (Link.lastPeerVersion.isEmpty ? "未报版本" : "v" + Link.lastPeerVersion)
+    // MARK: 布局辅助
+
+    private func makePageStack() -> NSStackView {
+        let s = NSStackView()
+        s.orientation = .vertical
+        s.alignment = .leading
+        s.spacing = 8
+        return s
     }
 
-    private func addSection(_ stack: NSStackView, _ title: String) {
+    private func addSectionHeader(_ stack: NSStackView, _ title: String) {
         let l = NSTextField(labelWithString: title)
-        l.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        l.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         l.textColor = .secondaryLabelColor
         if !stack.arrangedSubviews.isEmpty {
-            stack.setCustomSpacing(18, after: stack.arrangedSubviews.last!)
+            stack.setCustomSpacing(16, after: stack.arrangedSubviews.last!)
         }
-        addArranged(stack, l)
-    }
-
-    private func addNote(_ stack: NSStackView, _ text: String) {
-        let l = NSTextField(wrappingLabelWithString: text)
-        l.font = NSFont.systemFont(ofSize: 11)
-        l.textColor = .tertiaryLabelColor
-        l.isSelectable = false
+        let wrap = NSView()
         l.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(l)
-        l.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        l.preferredMaxLayoutWidth = 520
+        wrap.addSubview(l)
+        NSLayoutConstraint.activate([
+            l.topAnchor.constraint(equalTo: wrap.topAnchor),
+            l.bottomAnchor.constraint(equalTo: wrap.bottomAnchor),
+            l.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 4),
+            l.trailingAnchor.constraint(equalTo: wrap.trailingAnchor)
+        ])
+        addFullWidth(stack, wrap)
     }
 
-    private func addRow(_ stack: NSStackView, _ title: String, _ control: NSView) {
-        let t = NSTextField(labelWithString: title)
-        t.font = NSFont.systemFont(ofSize: 12)
-        t.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        t.translatesAutoresizingMaskIntoConstraints = false
-        t.widthAnchor.constraint(equalToConstant: 132).isActive = true
-
-        let r = NSStackView(views: [t, control])
-        r.orientation = .horizontal
-        r.spacing = 10
-        r.alignment = .centerY
-        r.distribution = .fill
-        addArranged(stack, r)
-    }
-
-    /// 加进来并钉成和 stack 同宽（竖向 stack 用 .leading 对齐时子视图不会自动撑满）
-    private func addArranged(_ stack: NSStackView, _ v: NSView) {
+    private func addFullWidth(_ stack: NSStackView, _ v: NSView) {
         v.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(v)
         v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
+    private func makeInfoRow(_ text: String) -> NSView {
+        let l = NSTextField(wrappingLabelWithString: text)
+        l.font = NSFont.systemFont(ofSize: 12)
+        l.textColor = .secondaryLabelColor
+        l.translatesAutoresizingMaskIntoConstraints = false
+        let wrap = NSView()
+        wrap.addSubview(l)
+        NSLayoutConstraint.activate([
+            l.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 12),
+            l.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -12),
+            l.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 14),
+            l.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -14)
+        ])
+        return wrap
+    }
+
+    private func makeSettingRow(title: String, subtitle: String? = nil,
+                                subtitleView: NSView? = nil, control: NSView) -> NSView {
+        let titleLbl = NSTextField(labelWithString: title)
+        titleLbl.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+        titleLbl.textColor = .labelColor
+
+        let leftStack = NSStackView()
+        leftStack.orientation = .vertical
+        leftStack.alignment = .leading
+        leftStack.spacing = 2
+        leftStack.translatesAutoresizingMaskIntoConstraints = false
+        leftStack.addArrangedSubview(titleLbl)
+
+        if let sub = subtitle, !sub.isEmpty {
+            let subLbl = NSTextField(wrappingLabelWithString: sub)
+            subLbl.font = NSFont.systemFont(ofSize: 11)
+            subLbl.textColor = .secondaryLabelColor
+            subLbl.preferredMaxLayoutWidth = 280
+            leftStack.addArrangedSubview(subLbl)
+        } else if let sv = subtitleView {
+            leftStack.addArrangedSubview(sv)
+        }
+
+        control.translatesAutoresizingMaskIntoConstraints = false
+        control.setContentHuggingPriority(.required, for: .horizontal)
+        control.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let row = NSView()
+        row.addSubview(leftStack)
+        row.addSubview(control)
+
+        NSLayoutConstraint.activate([
+            leftStack.topAnchor.constraint(equalTo: row.topAnchor, constant: 10),
+            leftStack.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -10),
+            leftStack.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 14),
+            leftStack.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -14),
+
+            control.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -14),
+            control.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            control.topAnchor.constraint(greaterThanOrEqualTo: row.topAnchor, constant: 8),
+            control.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor, constant: -8)
+        ])
+        return row
+    }
+
+    // MARK: 动态状态更新
+
+    private func updateMirrorUI() {
+        let hasPair = (DisplayMirror.external != nil && DisplayMirror.builtin != nil)
+        let mirrored = DisplayMirror.isMirrored
+        if !hasPair {
+            mirrorStatusLabel?.stringValue = "未检测到外接屏"
+            mirrorBtn?.title = "收拢外接屏"
+            mirrorBtn?.isEnabled = false
+        } else if mirrored {
+            mirrorStatusLabel?.stringValue = "已镜像到内建屏"
+            mirrorBtn?.title = "恢复扩展桌面"
+            mirrorBtn?.isEnabled = true
+        } else {
+            mirrorStatusLabel?.stringValue = "扩展桌面"
+            mirrorBtn?.title = "立即收拢"
+            mirrorBtn?.isEnabled = true
+        }
+    }
+
+    private func updatePeerUI() {
+        if !Store.linkEnabled {
+            peerDot?.color = .systemGray
+            peerLabel?.stringValue = "已关闭"
+            peerLabel?.textColor = .secondaryLabelColor
+            peerDetailLabel?.stringValue = "开启后可与 Windows 互切"
+            return
+        }
+        if Link.peerIp.isEmpty {
+            peerDot?.color = .systemGray
+            peerLabel?.stringValue = "尚未配对"
+            peerLabel?.textColor = .secondaryLabelColor
+            peerDetailLabel?.stringValue = "点击右侧按钮自动发现同网段设备"
+        } else {
+            peerDot?.color = .systemGreen
+            peerLabel?.stringValue = Link.peerIp
+            peerLabel?.textColor = .labelColor
+            var parts: [String] = []
+            if Link.peerPort != 0 {
+                let name = Config.inputs.first { $0.code == Link.peerPort }?.short
+                    ?? String(format: "0x%02X", Int(Link.peerPort))
+                parts.append("对端端口 \(name)")
+            }
+            if !Link.lastPeerVersion.isEmpty {
+                parts.append("v\(Link.lastPeerVersion)")
+            }
+            peerDetailLabel?.stringValue = parts.isEmpty ? "已配对" : parts.joined(separator: " · ")
+        }
+    }
+
+    private func diagSummaryText() -> String {
+        "本机 v\(Link.version)（\(selfPortText())）· 对端 "
+            + (Link.lastPeerVersion.isEmpty ? "未报版本" : "v" + Link.lastPeerVersion)
+    }
+
+    private func selfPortText() -> String {
+        let p = Link.selfPort
+        guard p != 0 else { return "未识别" }
+        if let name = Config.inputs.first(where: { $0.code == p })?.title {
+            return "\(name) (\(String(format: "0x%02X", Int(p))))"
+        }
+        return String(format: "0x%02X", Int(p))
+    }
+
     // MARK: 动作
+
+    @objc private func doToggleMirror() {
+        onToggleMirrorNow?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.updateMirrorUI()
+        }
+    }
 
     @objc private func doPair() {
         guard Store.linkEnabled else {
-            peerLabel?.stringValue = "联动已关闭"
+            updatePeerUI()
             return
         }
         Link.pair()
+        peerDot?.color = .systemOrange
         peerLabel?.textColor = .secondaryLabelColor
         peerLabel?.stringValue = "正在搜索…"
 
@@ -472,13 +802,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             guard let self else { t.invalidate(); return }
             ticks += 1
             if !Link.peerIp.isEmpty {
-                self.peerLabel?.stringValue = Link.peerIp
-                self.peerLabel?.textColor = .labelColor
+                self.updatePeerUI()
                 t.invalidate()
                 return
             }
             if ticks >= 14 {
-                self.peerLabel?.stringValue = "没找到，检查对面是否也开着"
+                self.peerDot?.color = .systemGray
+                self.peerLabel?.stringValue = "未找到对端"
+                self.peerDetailLabel?.stringValue = "请确认另一台电脑已打开 MonitorInput 且在同一网段"
                 t.invalidate()
             }
         }
@@ -488,13 +819,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         onAbout()
     }
 
-    /// 在应用内下载并替换自己。走这条路装出来的新版本不带 quarantine 标记，
-    /// 不会再被 Gatekeeper 拦一次。
     @objc private func doUpdate() {
         NSApp.activate(ignoringOtherApps: true)
         Update.check { [weak self] info in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard self != nil else { return }
                 guard let info else {
                     let a = NSAlert()
                     a.messageText = "已是最新版本"
@@ -531,19 +860,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func doRefreshDiag() {
-        diagView?.string = Log.tail(24)
-        verLabel?.stringValue = versionText()
-        selfPortLabel?.stringValue = selfPortText()
-    }
-
-    /// 本机端口：和 Windows 设置里那行同名同义
-    private func selfPortText() -> String {
-        let p = Link.selfPort
-        guard p != 0 else { return "未识别" }
-        if let name = Config.inputs.first(where: { $0.code == p })?.title {
-            return String(format: "0x%02X  ", Int(p)) + name
-        }
-        return String(format: "0x%02X", Int(p))
+        refreshDynamicLabels()
     }
 
     @objc private func openLogFile() {
@@ -554,9 +871,5 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let dir = ("~/Library/Application Support/MonitorInput" as NSString).expandingTildeInPath
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(URL(fileURLWithPath: dir))
-    }
-
-    @objc private func doClose() {
-        window?.close()
     }
 }

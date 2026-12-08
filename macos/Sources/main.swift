@@ -347,13 +347,11 @@ enum Store {
 
     /// 切走之后把桌面收拢回内建屏。
     ///
-    /// 默认**关**。这个动作会直接改用户的显示器布局，不该在用户没同意的时候自动做 ——
-    /// 之前一版把它写成了「DDC 读不到就镜像」的常驻状态机，DDC 抖动一下就把屏
-    /// 镜像掉，用户在系统设置里改回扩展也会被 4 秒后又镜像回去，等于改不动。
-    /// 现在改成用户自己开，开了才动。
+    /// 默认开，但只在「用户主动点击切到其它端口」时执行一次（不再由后台轮询误触），
+    /// 且会在切回 Mac 时自动还原扩展桌面；若用户在系统设置里手动改过布局则立刻退让。
     static var collapseDesktop: Bool {
         get {
-            if ud.object(forKey: "CollapseDesktop") == nil { return false }
+            if ud.object(forKey: "CollapseDesktop") == nil { return true }
             return ud.bool(forKey: "CollapseDesktop")
         }
         set { ud.set(newValue, forKey: "CollapseDesktop") }
@@ -829,13 +827,20 @@ enum DisplayMirror {
         return CGDisplayIsInMirrorSet(ext) != 0
     }
 
-    /// on = true  → 外接屏镜像到内建屏（不再扩展）
+    /// on = true  → 外接屏临时镜像到内建屏（不再扩展，窗口与光标全部收拢回笔记本屏幕）
     /// on = false → 恢复扩展桌面
     @discardableResult
     static func set(_ on: Bool) -> Bool {
-        guard let ext = external, let host = builtin else { return false }
+        guard let ext = external, let host = builtin else {
+            Log.w("镜像切换跳过：未同时检测到内建屏与外接屏")
+            return false
+        }
         var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else { return false }
+        let beginErr = CGBeginDisplayConfiguration(&config)
+        guard beginErr == .success, let cfg = config else {
+            Log.w("CGBeginDisplayConfiguration 失败: \(beginErr.rawValue)")
+            return false
+        }
 
         let err = on
             ? CGConfigureDisplayMirrorOfDisplay(cfg, ext, host)
@@ -843,9 +848,15 @@ enum DisplayMirror {
 
         guard err == .success else {
             CGCancelDisplayConfiguration(cfg)
+            Log.w("CGConfigureDisplayMirrorOfDisplay(\(on)) 失败: \(err.rawValue)")
             return false
         }
-        return CGCompleteDisplayConfiguration(cfg, .permanently) == .success
+        let done = CGCompleteDisplayConfiguration(cfg, .forSession)
+        if done != .success {
+            Log.w("CGCompleteDisplayConfiguration 失败: \(done.rawValue)")
+            return false
+        }
+        return true
     }
 }
 
@@ -857,13 +868,16 @@ struct Theme {
     /// 强调色与 Windows 版保持一致（琥珀），也和应用图标同色
     static let accentRGB: (CGFloat, CGFloat, CGFloat) = (1.0, 0.69, 0.125)
 
-    var bgTop: NSColor
-    var bgBottom: NSColor
+    var bgTint: NSColor
     var border: NSColor
+    var divider: NSColor
     var textPrimary: NSColor
     var textSecondary: NSColor
+    var textTertiary: NSColor
     var track: NSColor
     var hover: NSColor
+    var pillBg: NSColor
+    var pillActiveBg: NSColor
     var accent: NSColor
     var onAccent: NSColor
     var switchOff: NSColor
@@ -871,32 +885,40 @@ struct Theme {
     static func make(dark: Bool) -> Theme {
         let (ar, ag, ab) = Theme.accentRGB
         if dark {
+            let accent = NSColor(srgbRed: ar, green: ag, blue: ab, alpha: 1)
             return Theme(
                 dark: true,
-                bgTop: NSColor(srgbRed: 0.106, green: 0.118, blue: 0.141, alpha: 1),
-                bgBottom: NSColor(srgbRed: 0.075, green: 0.082, blue: 0.098, alpha: 1),
-                border: NSColor(white: 1.0, alpha: 0.09),
-                textPrimary: NSColor(srgbRed: 0.93, green: 0.94, blue: 0.95, alpha: 1),
-                textSecondary: NSColor(srgbRed: 0.56, green: 0.58, blue: 0.63, alpha: 1),
-                track: NSColor(white: 1.0, alpha: 0.065),
-                hover: NSColor(white: 1.0, alpha: 0.055),
-                accent: NSColor(srgbRed: ar, green: ag, blue: ab, alpha: 1),
-                onAccent: NSColor(srgbRed: 0.13, green: 0.09, blue: 0.02, alpha: 1),
-                switchOff: NSColor(white: 1.0, alpha: 0.16)
+                bgTint: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.13, alpha: 0.35),
+                border: NSColor(white: 1.0, alpha: 0.14),
+                divider: NSColor(white: 1.0, alpha: 0.08),
+                textPrimary: NSColor(white: 0.96, alpha: 1),
+                textSecondary: NSColor(white: 0.66, alpha: 1),
+                textTertiary: NSColor(white: 0.48, alpha: 1),
+                track: NSColor(white: 1.0, alpha: 0.075),
+                hover: NSColor(white: 1.0, alpha: 0.085),
+                pillBg: NSColor(white: 1.0, alpha: 0.08),
+                pillActiveBg: accent.withAlphaComponent(0.18),
+                accent: accent,
+                onAccent: NSColor(srgbRed: 0.12, green: 0.08, blue: 0.02, alpha: 1),
+                switchOff: NSColor(white: 1.0, alpha: 0.18)
             )
         } else {
+            let accent = NSColor(srgbRed: 0.95, green: 0.62, blue: 0.08, alpha: 1)
             return Theme(
                 dark: false,
-                bgTop: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1),
-                bgBottom: NSColor(srgbRed: 0.955, green: 0.960, blue: 0.968, alpha: 1),
-                border: NSColor(white: 0.0, alpha: 0.10),
-                textPrimary: NSColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 1),
-                textSecondary: NSColor(srgbRed: 0.42, green: 0.45, blue: 0.49, alpha: 1),
+                bgTint: NSColor(white: 1.0, alpha: 0.30),
+                border: NSColor(white: 0.0, alpha: 0.11),
+                divider: NSColor(white: 0.0, alpha: 0.075),
+                textPrimary: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.13, alpha: 1),
+                textSecondary: NSColor(srgbRed: 0.38, green: 0.41, blue: 0.46, alpha: 1),
+                textTertiary: NSColor(srgbRed: 0.54, green: 0.57, blue: 0.62, alpha: 1),
                 track: NSColor(white: 0.0, alpha: 0.055),
-                hover: NSColor(white: 0.0, alpha: 0.045),
-                accent: NSColor(srgbRed: 0.96, green: 0.64, blue: 0.09, alpha: 1),
-                onAccent: NSColor(srgbRed: 0.13, green: 0.09, blue: 0.02, alpha: 1),
-                switchOff: NSColor(white: 0.0, alpha: 0.14)
+                hover: NSColor(white: 0.0, alpha: 0.06),
+                pillBg: NSColor(white: 0.0, alpha: 0.055),
+                pillActiveBg: accent.withAlphaComponent(0.16),
+                accent: accent,
+                onAccent: NSColor(srgbRed: 0.14, green: 0.09, blue: 0.02, alpha: 1),
+                switchOff: NSColor(white: 0.0, alpha: 0.16)
             )
         }
     }
@@ -905,14 +927,16 @@ struct Theme {
 // MARK: - 布局常量
 
 enum L {
-    static let width: CGFloat = 300
+    static let width: CGFloat = 312
     static let pad: CGFloat = 14
-    static let headerH: CGFloat = 40
+    static let headerH: CGFloat = 32
     static let monH: CGFloat = 28
-    static let segH: CGFloat = 58
-    static let rowH: CGFloat = 34
-    static let radius: CGFloat = 13
-    static let gap: CGFloat = 12
+    static let segH: CGFloat = 54
+    static let legendH: CGFloat = 18
+    static let mirrorH: CGFloat = 40
+    static let footerH: CGFloat = 34
+    static let radius: CGFloat = 14
+    static let gap: CGFloat = 10
     static let segGap: CGFloat = 4
 }
 
@@ -928,8 +952,19 @@ struct PanelModel {
     var selfCode: UInt16?
     /// 配对的那台电脑插在哪一路（空心点）
     var peerCode: UInt16?
+    /// 配对对端 IP（用于简洁状态提示）
+    var peerIp: String = ""
+    /// 是否同时存在内建屏与外接屏（可收拢/扩展）
+    var canMirror: Bool = false
+    /// 外接屏当前是否已镜像到内建屏
+    var isMirrored: Bool = false
 
     var hasDisplay: Bool { !inputs.isEmpty }
+
+    var headerTitle: String {
+        if monitors.indices.contains(monIndex) { return monitors[monIndex] }
+        return "显示器输入"
+    }
 
     var selectedSeg: Int? {
         guard let c = currentCode else { return nil }
@@ -937,24 +972,33 @@ struct PanelModel {
     }
 
     static func height(for m: PanelModel) -> CGFloat {
-        var h = L.pad + L.headerH + L.gap + 1 + L.gap
+        var h = L.pad + L.headerH + L.gap
         if m.monitors.count > 1 { h += L.monH + L.gap }
-        if m.hasDisplay { h += L.segH + L.gap + 1 + L.gap }
-        h += L.rowH * CGFloat(RowKind.allCases.count)
-        h += L.pad
+        if m.hasDisplay {
+            h += L.segH + 6 + L.legendH + L.gap
+        }
+        if m.canMirror {
+            h += 1 + L.gap + L.mirrorH + L.gap
+        }
+        h += 1 + 8 + L.footerH + 10
         return h
     }
 }
 
 enum RowKind: Int, CaseIterable {
-    // 和 Windows 面板保持一致：只留「设置…」和「退出」。
-    // 开机自启、镜像这些都在设置窗口里，主面板不该挤。
     case settings, quit
 
     var title: String {
         switch self {
         case .settings: return "设置…"
         case .quit:     return "退出"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .settings: return "gearshape"
+        case .quit:     return "power"
         }
     }
 }
@@ -968,20 +1012,24 @@ final class PanelView: NSView {
 
     var onPickInput: ((UInt16) -> Void)?
     var onPickMonitor: ((Int) -> Void)?
+    var onToggleMirror: (() -> Void)?
     var onRow: ((RowKind) -> Void)?
 
     // 命中区域
     private var headerRect: NSRect = .zero
-    private var div1Rect: NSRect = .zero
     private var monRect: NSRect = .zero
     private var segRect: NSRect = .zero
-    private var div2Rect: NSRect = .zero
-    private var rowRects: [NSRect] = []
+    private var legendRect: NSRect = .zero
+    private var divMirrorRect: NSRect = .zero
+    private var mirrorRowRect: NSRect = .zero
+    private var divFooterRect: NSRect = .zero
+    private var footerRects: [NSRect] = []
 
     // 交互状态
-    private var hoverRow: Int = -1
+    private var hoverFooter: Int = -1
     private var hoverMon: Int = -1
     private var hoverSeg: Int = -1
+    private var hoverMirror: Bool = false
     private var trackingArea: NSTrackingArea?
 
     // 指示器动画
@@ -1022,9 +1070,6 @@ final class PanelView: NSView {
         headerRect = NSRect(x: L.pad, y: y, width: contentW, height: L.headerH)
         y += L.headerH + L.gap
 
-        div1Rect = NSRect(x: L.pad, y: y, width: contentW, height: 1)
-        y += 1 + L.gap
-
         if model.monitors.count > 1 {
             monRect = NSRect(x: L.pad, y: y, width: contentW, height: L.monH)
             y += L.monH + L.gap
@@ -1034,20 +1079,32 @@ final class PanelView: NSView {
 
         if model.hasDisplay {
             segRect = NSRect(x: L.pad, y: y, width: contentW, height: L.segH)
-            y += L.segH + L.gap
-            div2Rect = NSRect(x: L.pad, y: y, width: contentW, height: 1)
-            y += 1 + L.gap
+            y += L.segH + 6
+            legendRect = NSRect(x: L.pad + 2, y: y, width: contentW - 4, height: L.legendH)
+            y += L.legendH + L.gap
         } else {
-            // 没有显示器时滑块整块不占位，否则底部行会溢出面板
             segRect = .zero
-            div2Rect = .zero
+            legendRect = .zero
         }
 
-        rowRects = RowKind.allCases.map { _ in
-            let r = NSRect(x: L.pad - 5, y: y, width: contentW + 10, height: L.rowH)
-            y += L.rowH
-            return r
+        if model.canMirror {
+            divMirrorRect = NSRect(x: L.pad, y: y, width: contentW, height: 1)
+            y += 1 + L.gap
+            mirrorRowRect = NSRect(x: L.pad - 4, y: y, width: contentW + 8, height: L.mirrorH)
+            y += L.mirrorH + L.gap
+        } else {
+            divMirrorRect = .zero
+            mirrorRowRect = .zero
         }
+
+        divFooterRect = NSRect(x: L.pad, y: y, width: contentW, height: 1)
+        y += 1 + 8
+
+        let halfW = (contentW - 8) / 2
+        footerRects = [
+            NSRect(x: L.pad, y: y, width: halfW, height: L.footerH),
+            NSRect(x: L.pad + halfW + 8, y: y, width: halfW, height: L.footerH)
+        ]
     }
 
     private func segFrames() -> [NSRect] {
@@ -1083,7 +1140,7 @@ final class PanelView: NSView {
         }
         let target = segFrames()[idx].minX
         if animated {
-            animateIndicator(to: target, duration: 0.28)
+            animateIndicator(to: target, duration: 0.24)
         } else {
             indX = target
             indTo = target
@@ -1117,7 +1174,6 @@ final class PanelView: NSView {
     // MARK: 外部更新
 
     func apply(currentCode: UInt16?, label: String, animated: Bool) {
-        // 用户已经点了某个输入源，正在走落点动画/待提交，别让后台 DDC 轮询把选择覆盖掉
         guard pendingInput == nil else { return }
         model.currentCode = currentCode
         model.currentLabel = label
@@ -1146,24 +1202,27 @@ final class PanelView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let bounds = self.bounds
 
-        // 圆角底 + 竖向渐变
+        // 轻柔半透明叠色 + 细边高光（配合底层 NSVisualEffectView 毛玻璃）
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
                                 xRadius: L.radius, yRadius: L.radius)
-        if let g = NSGradient(starting: theme.bgTop, ending: theme.bgBottom) {
-            g.draw(in: path, angle: -90)
-        }
+        theme.bgTint.setFill()
+        path.fill()
         theme.border.setStroke()
         path.lineWidth = 1
         path.stroke()
 
         drawHeader()
-        fill(div1Rect, theme.border)
         if model.monitors.count > 1 { drawMonitorRow() }
         if model.hasDisplay {
             drawSegments()
-            fill(div2Rect, theme.border)
+            drawLegend()
         }
-        drawRows()
+        if model.canMirror {
+            fill(divMirrorRect, theme.divider)
+            drawMirrorRow()
+        }
+        fill(divFooterRect, theme.divider)
+        drawFooter()
     }
 
     private func fill(_ r: NSRect, _ color: NSColor) {
@@ -1173,32 +1232,39 @@ final class PanelView: NSView {
     }
 
     private func drawHeader() {
-        text("当前输入", in: NSRect(x: headerRect.minX, y: headerRect.minY,
-                                  width: headerRect.width * 0.5, height: headerRect.height),
-             size: 12, weight: .regular, color: theme.textSecondary)
+        // 左侧标题（显示器名）
+        text(model.headerTitle,
+             in: NSRect(x: headerRect.minX, y: headerRect.minY,
+                        width: headerRect.width * 0.52, height: headerRect.height),
+             size: 13.5, weight: .semibold, color: theme.textPrimary)
 
+        // 右侧状态胶囊（● USB-C 或 不在这一路）
         let ok = model.currentCode != nil
         let value = model.currentLabel
-        let color = ok ? theme.textPrimary : theme.textSecondary
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let textW = (value as NSString).size(withAttributes: [.font: font]).width
         let dotSize: CGFloat = 6
-        let rightEdge = headerRect.maxX
+        let padH: CGFloat = 9
+        let pillH: CGFloat = 24
+        let pillW = padH * 2 + textW + (ok ? dotSize + 6 : 0)
+        let pillRect = NSRect(x: headerRect.maxX - pillW,
+                              y: headerRect.midY - pillH / 2,
+                              width: pillW, height: pillH)
 
-        let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-        let textW = (value as NSString).size(withAttributes: attrs).width
+        (ok ? theme.pillActiveBg : theme.pillBg).setFill()
+        NSBezierPath(roundedRect: pillRect, xRadius: pillH / 2, yRadius: pillH / 2).fill()
 
-        let totalW = textW + (ok ? dotSize + 6 : 0)
-        let startX = rightEdge - totalW
-
+        var tx = pillRect.minX + padH
         if ok {
-            let dotRect = NSRect(x: startX, y: headerRect.midY - dotSize / 2 + 1,
-                                 width: dotSize, height: dotSize)
+            let dotRect = NSRect(x: tx, y: pillRect.midY - dotSize / 2, width: dotSize, height: dotSize)
             theme.accent.setFill()
             NSBezierPath(ovalIn: dotRect).fill()
+            tx += dotSize + 6
         }
-        text(value, in: NSRect(x: startX + (ok ? dotSize + 6 : 0), y: headerRect.minY,
-                               width: textW + 2, height: headerRect.height),
-             size: 13, weight: .semibold, color: color)
+        text(value,
+             in: NSRect(x: tx, y: pillRect.minY, width: textW + 2, height: pillRect.height),
+             size: 11.5, weight: .semibold,
+             color: ok ? theme.accent : theme.textSecondary)
     }
 
     private func drawMonitorRow() {
@@ -1212,7 +1278,7 @@ final class PanelView: NSView {
             let hovered = (i == hoverMon)
 
             if selected {
-                theme.accent.withAlphaComponent(theme.dark ? 0.20 : 0.18).setFill()
+                theme.pillActiveBg.setFill()
                 NSBezierPath(roundedRect: f, xRadius: 6, yRadius: 6).fill()
             } else if hovered {
                 theme.hover.setFill()
@@ -1225,40 +1291,49 @@ final class PanelView: NSView {
     }
 
     private func drawSegments() {
-        // 底槽
-        let track = NSBezierPath(roundedRect: segRect, xRadius: 10, yRadius: 10)
+        let track = NSBezierPath(roundedRect: segRect, xRadius: 11, yRadius: 11)
         theme.track.setFill()
         track.fill()
 
         let frames = segFrames()
         guard !frames.isEmpty else { return }
 
-        // 选中块（带滑动动画）
+        // 悬停提示（非选中段）
+        if hoverSeg >= 0, hoverSeg < frames.count, hoverSeg != model.selectedSeg {
+            let f = frames[hoverSeg]
+            theme.hover.setFill()
+            NSBezierPath(roundedRect: f, xRadius: 8, yRadius: 8).fill()
+        }
+
+        // 选中高亮块（带柔和阴影和滑动动画）
         if let idx = model.selectedSeg, idx < frames.count {
             let f = frames[idx]
             let r = NSRect(x: indX, y: f.minY, width: f.width, height: f.height)
+            NSGraphicsContext.saveGraphicsState()
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(theme.dark ? 0.30 : 0.16)
+            shadow.shadowOffset = NSSize(width: 0, height: -1)
+            shadow.shadowBlurRadius = 4
+            shadow.set()
             theme.accent.setFill()
-            NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7).fill()
-        } else if hoverSeg >= 0, hoverSeg < frames.count {
-            let f = frames[hoverSeg]
-            theme.hover.setFill()
-            NSBezierPath(roundedRect: f, xRadius: 7, yRadius: 7).fill()
+            NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8).fill()
+            NSGraphicsContext.restoreGraphicsState()
         }
 
         for (i, f) in frames.enumerated() {
             let selected = (i == model.selectedSeg)
             text(model.inputs[i].short, in: f, size: 12, weight: selected ? .semibold : .medium,
-                 color: selected ? theme.onAccent : theme.textSecondary, align: .center)
+                 color: selected ? theme.onAccent : theme.textPrimary.withAlphaComponent(0.82),
+                 align: .center)
         }
 
-        // 右上角小圆点：实心 = 本机接的那一路，空心 = 配对的那台电脑接的那一路。
-        // 颜色跟背景反着来 —— 选中段是橙底，点就得是深色，不然糊在一起看不见。
+        // 右上角小圆点：实心 = 本机，空心 = 对端
         let dot: CGFloat = 5.5
         for (i, f) in frames.enumerated() {
             let selected = (i == model.selectedSeg)
             let code = model.inputs[i].code
-            let dx = f.maxX - 13
-            let dy = f.minY + 7.5
+            let dx = f.maxX - 11.5
+            let dy = f.minY + 6.5
             let rect = NSRect(x: dx, y: dy, width: dot, height: dot)
 
             if let selfCode = model.selfCode, code == selfCode {
@@ -1274,29 +1349,97 @@ final class PanelView: NSView {
         }
     }
 
-    private func drawRows() {
+    private func drawLegend() {
+        let dotSize: CGFloat = 5
+        var x = legendRect.minX
+        let cy = legendRect.midY
+
+        // 实心 = 本机
+        theme.accent.setFill()
+        NSBezierPath(ovalIn: NSRect(x: x, y: cy - dotSize / 2, width: dotSize, height: dotSize)).fill()
+        x += dotSize + 5
+        text("本机", in: NSRect(x: x, y: legendRect.minY, width: 32, height: legendRect.height),
+             size: 10.5, weight: .regular, color: theme.textTertiary)
+        x += 34
+
+        // 空心 = 对端
+        let ring = NSBezierPath(ovalIn: NSRect(x: x, y: cy - dotSize / 2, width: dotSize, height: dotSize))
+        ring.lineWidth = 1.1
+        theme.textTertiary.setStroke()
+        ring.stroke()
+        x += dotSize + 5
+        text("对端", in: NSRect(x: x, y: legendRect.minY, width: 32, height: legendRect.height),
+             size: 10.5, weight: .regular, color: theme.textTertiary)
+
+        // 右侧显示配对状态
+        let status = model.peerIp.isEmpty ? "未配对" : "已联机 · \(model.peerIp)"
+        text(status,
+             in: NSRect(x: x + 32, y: legendRect.minY, width: legendRect.maxX - (x + 32), height: legendRect.height),
+             size: 10.5, weight: .regular, color: theme.textTertiary, align: .right)
+    }
+
+    private func drawMirrorRow() {
+        let r = mirrorRowRect
+        if hoverMirror {
+            theme.hover.setFill()
+            NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8).fill()
+        }
+
+        let sw = switchRect(in: r)
+        let titleRect = NSRect(x: r.minX + 8, y: r.minY + 3, width: sw.minX - r.minX - 16, height: 18)
+        let subRect = NSRect(x: r.minX + 8, y: r.minY + 20, width: sw.minX - r.minX - 16, height: 15)
+
+        text("收拢外接屏", in: titleRect, size: 12.5, weight: .medium, color: theme.textPrimary)
+        text(model.isMirrored ? "已镜像到内建屏，窗口不再跑偏" : "当前为扩展桌面",
+             in: subRect, size: 10.5, weight: .regular,
+             color: model.isMirrored ? theme.accent : theme.textTertiary)
+
+        drawSwitch(model.isMirrored, in: sw)
+    }
+
+    private func drawFooter() {
         for kind in RowKind.allCases {
             let i = kind.rawValue
-            guard i < rowRects.count else { continue }
-            let r = rowRects[i]
-            let hovered = (i == hoverRow)
+            guard i < footerRects.count else { continue }
+            let r = footerRects[i]
+            let hovered = (i == hoverFooter)
 
             if hovered {
                 theme.hover.setFill()
-                NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7).fill()
+                NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8).fill()
             }
 
-            let textRect = NSRect(x: r.minX + 10, y: r.minY, width: r.width - 60, height: r.height)
-            text(kind.title, in: textRect, size: 12.5, weight: .regular,
-                 color: kind == .quit ? theme.textSecondary : theme.textPrimary)
+            let fg = kind == .quit ? theme.textSecondary : theme.textPrimary
+            let iconSize: CGFloat = 13
+            let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            let tw = (kind.title as NSString).size(withAttributes: [.font: font]).width
+            let totalW = iconSize + 5 + tw
+            let startX = r.midX - totalW / 2
 
-            // 这两行都没有开关，只是可点的文字
+            if let sym = NSImage(systemSymbolName: kind.symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 12, weight: .medium)) {
+                let tinted = tint(image: sym, color: fg)
+                tinted.draw(in: NSRect(x: startX, y: r.midY - iconSize / 2, width: iconSize, height: iconSize))
+            }
+            text(kind.title,
+                 in: NSRect(x: startX + iconSize + 5, y: r.minY, width: tw + 2, height: r.height),
+                 size: 12, weight: .medium, color: fg)
         }
+    }
+
+    private func tint(image: NSImage, color: NSColor) -> NSImage {
+        let out = image.copy() as! NSImage
+        out.lockFocus()
+        color.set()
+        NSRect(origin: .zero, size: out.size).fill(using: .sourceAtop)
+        out.unlockFocus()
+        out.isTemplate = false
+        return out
     }
 
     private func switchRect(in row: NSRect) -> NSRect {
         let w: CGFloat = 34, h: CGFloat = 20
-        return NSRect(x: row.maxX - w - 10, y: row.midY - h / 2, width: w, height: h)
+        return NSRect(x: row.maxX - w - 8, y: row.midY - h / 2, width: w, height: h)
     }
 
     private func drawSwitch(_ on: Bool, in r: NSRect) {
@@ -1340,20 +1483,22 @@ final class PanelView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        let row = rowRects.firstIndex { $0.contains(p) } ?? -1
+        let ftr = footerRects.firstIndex { $0.contains(p) } ?? -1
         let mon = monFrames().firstIndex { $0.contains(p) } ?? -1
         let seg = segFrames().firstIndex { $0.contains(p) } ?? -1
-        if row != hoverRow || mon != hoverMon || seg != hoverSeg {
-            hoverRow = row
+        let mir = model.canMirror && mirrorRowRect.contains(p)
+        if ftr != hoverFooter || mon != hoverMon || seg != hoverSeg || mir != hoverMirror {
+            hoverFooter = ftr
             hoverMon = mon
             hoverSeg = seg
+            hoverMirror = mir
             needsDisplay = true
         }
     }
 
     override func mouseExited(with event: NSEvent) {
-        if hoverRow != -1 || hoverMon != -1 || hoverSeg != -1 {
-            hoverRow = -1; hoverMon = -1; hoverSeg = -1
+        if hoverFooter != -1 || hoverMon != -1 || hoverSeg != -1 || hoverMirror {
+            hoverFooter = -1; hoverMon = -1; hoverSeg = -1; hoverMirror = false
             needsDisplay = true
         }
     }
@@ -1371,7 +1516,12 @@ final class PanelView: NSView {
             return
         }
 
-        if let i = rowRects.firstIndex(where: { $0.contains(p) }) {
+        if model.canMirror && mirrorRowRect.contains(p) {
+            onToggleMirror?()
+            return
+        }
+
+        if let i = footerRects.firstIndex(where: { $0.contains(p) }) {
             onRow?(RowKind.allCases[i])
             return
         }
@@ -1383,7 +1533,6 @@ final class PanelView: NSView {
         let frames = segFrames()
         guard i < frames.count else { return }
 
-        // 点的是当前输入，直接提交
         if let cur = model.currentCode, cur == code {
             onPickInput?(code)
             return
@@ -1394,7 +1543,6 @@ final class PanelView: NSView {
         model.currentLabel = model.inputs[i].title
         pendingInput = code
         if !hadSelection {
-            // 之前处于「不在这一路」时 indX=0，直接落位到目标段，避免从面板左边缘飞过去
             indX = frames[i].minX
             animateIndicator(to: frames[i].minX, duration: 0.08)
         } else {
@@ -1461,12 +1609,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return displays[currentIndex]
     }
 
-    /// 把自己身上的 quarantine 标记摘掉。
-    ///
-    /// 从浏览器 / DMG 装进来的 .app 带 com.apple.quarantine，Gatekeeper 每次启动
-    /// 都要用户去「隐私与安全性 → 仍要打开」点一次 —— 这就是"每次更新都要重新授权"。
-    /// 应用是 ad-hoc 签名的，cdhash 每版都变，靠签名绕不过去，只能把标记本身删掉。
-    /// 删自己 bundle 的扩展属性不需要任何授权。
     private func stripQuarantine() {
         DispatchQueue.global(qos: .utility).async {
             let path = Bundle.main.bundlePath
@@ -1479,7 +1621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard (try? probe.run()) != nil else { return }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             probe.waitUntilExit()
-            guard !data.isEmpty else { return }   // 没标记，正常
+            guard !data.isEmpty else { return }
 
             let strip = Process()
             strip.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
@@ -1521,7 +1663,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self, !self.applyingMirror else { return }
+            guard let self else { return }
+            self.settingsWC?.refreshDynamicLabels()
+            if let v = self.panelView {
+                v.model.canMirror = (DisplayMirror.external != nil && DisplayMirror.builtin != nil)
+                v.model.isMirrored = DisplayMirror.isMirrored
+                v.needsDisplay = true
+            }
+            guard !self.applyingMirror else { return }
             if self.autoMirrored {
                 self.autoMirrored = false
                 Log.w("检测到用户手动调整了显示布局，停止自动还原/镜像")
@@ -1530,9 +1679,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         Link.onSwitchRequest = { [weak self] code in self?.applyRemoteSwitch(code) }
         Link.onPeerUpdated = { [weak self] in
-            guard let self, let v = self.panelView else { return }
-            v.model.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
-            v.needsDisplay = true
+            guard let self else { return }
+            self.settingsWC?.refreshDynamicLabels()
+            if let v = self.panelView {
+                v.model.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
+                v.model.peerIp = Link.peerIp
+                v.needsDisplay = true
+            }
         }
         Link.startListening()
         if Store.linkEnabled {
@@ -1557,20 +1710,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func buildModel() -> PanelModel {
         var m = PanelModel()
-        // 输入源列表来自配置，和有没有扫到显示器无关。
         m.inputs = Config.inputs
         m.monitors = displays.map { $0.name }
         m.monIndex = currentIndex
         let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
         m.selfCode = selfP != 0 ? selfP : nil
         m.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
+        m.peerIp = Store.linkEnabled ? Link.peerIp : ""
+        m.canMirror = (DisplayMirror.external != nil && DisplayMirror.builtin != nil)
+        m.isMirrored = DisplayMirror.isMirrored
 
         m.currentCode = lastKnownInput
         if let c = lastKnownInput {
             m.currentLabel = title(for: c)
         } else if displays.isEmpty || darkTicks >= 1 {
-            // 屏在，但 DDC 连续读不到 —— 画面已经不在本机这一路。
-            // 一直挂「读取中…」会让人以为程序卡死了。
             m.currentLabel = "不在这一路"
         } else {
             m.currentLabel = "读取中…"
@@ -1579,25 +1732,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showPanel() {
-        // 每次都重扫：显示器可能刚被切到本机这一路，也可能是刚被切走。
-        // 拿着启动时那批 IOAVService 不放，就会出现"明明连着却一直未响应"。
         displays = DisplayScanner.scan()
         Link.selfPort = Store.effectiveSelfPort(currentIndex)
 
         let theme = Theme.make(dark: isDark())
         let model = buildModel()
         let h = PanelModel.height(for: model)
+        let size = NSSize(width: L.width, height: h)
 
         let view = PanelView(model: model, theme: theme)
         view.onPickInput = { [weak self] code in self?.commitInput(code) }
         view.onPickMonitor = { [weak self] i in self?.selectMonitor(i) }
+        view.onToggleMirror = { [weak self] in self?.toggleMirrorManual() }
         view.onRow = { [weak self] kind in self?.handleRow(kind) }
 
-        let p = PopupPanel(contentRect: NSRect(x: 0, y: 0, width: L.width, height: h),
+        // 原生毛玻璃底层容器
+        let effect = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+        effect.material = .popover
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = L.radius
+        effect.layer?.masksToBounds = true
+        view.frame = effect.bounds
+        view.autoresizingMask = [.width, .height]
+        effect.addSubview(view)
+
+        let p = PopupPanel(contentRect: NSRect(origin: .zero, size: size),
                            styleMask: [.borderless],
                            backing: .buffered,
                            defer: false)
-        p.contentView = view
+        p.contentView = effect
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
@@ -1607,9 +1772,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.animationBehavior = .none
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.delegate = self
-        p.setFrame(NSRect(origin: panelOrigin(for: NSSize(width: L.width, height: h)),
-                          size: NSSize(width: L.width, height: h)),
-                   display: false)
+        p.setFrame(NSRect(origin: panelOrigin(for: size), size: size), display: false)
 
         panel = p
         panelView = view
@@ -1642,7 +1805,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let vf = screen.visibleFrame
             x = min(max(x, vf.minX + 6), vf.maxX - size.width - 6)
             if y < vf.minY + 6 {
-                y = rectOnScreen.maxY + 6      // 下方放不下就翻到上方
+                y = rectOnScreen.maxY + 6
             }
         }
         return NSPoint(x: x, y: y)
@@ -1658,7 +1821,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel = nil
         panelView = nil
         closingPanel = false
-        // 如果用户在落点动画结束前就点了别处导致失焦，照样把这次点击提交出去，不丢操作
         view?.flushPendingInput()
     }
 
@@ -1685,6 +1847,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if let v = self.panelView {
                     v.model.selfCode = Link.selfPort != 0 ? Link.selfPort : nil
                     v.model.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
+                    v.model.isMirrored = DisplayMirror.isMirrored
                     v.apply(currentCode: code,
                             label: code.map { self.title(for: $0) } ?? fallback,
                             animated: true)
@@ -1695,45 +1858,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: 动作
 
+    private func toggleMirrorManual() {
+        let targetOn = !DisplayMirror.isMirrored
+        if setMirror(targetOn) {
+            autoMirrored = targetOn
+            Log.w(targetOn ? "手动收拢外接屏到内建屏" : "手动恢复扩展桌面")
+            if let v = panelView {
+                v.model.isMirrored = targetOn
+                v.needsDisplay = true
+            }
+            settingsWC?.refreshDynamicLabels()
+        }
+    }
+
     private func commitInput(_ code: UInt16) {
-        // 注意：绝不能把目标端口 code 写成 Link.selfPort —— 切到 Windows 的 DP 时
-        // code 是对端端口而不是本机端口。
         closePanel()
 
         let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
         let switchingAway = (selfP == 0 || code != selfP)
 
-        // 在主线程上先把显示器取好：displays 只在主线程动，
-        // 后台线程里读会有并发访问数组的问题
+        // 用户主动切回 Mac 自己的端口时，若外接屏正处于镜像态则立刻还原扩展桌面
+        if !switchingAway && DisplayMirror.isMirrored {
+            if setMirror(false) {
+                autoMirrored = false
+                Log.w("切回本机端口，立即还原扩展桌面")
+            }
+        }
+
         let target = current
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let hex = String(format: "0x%02X", Int(code))
 
-            // 先自己试。显示器就在本机这一路时能直接写进去，最快。
-            // 判定不能看 IOAVServiceWriteI2C 的返回值 —— 见 DDCDisplay.switchInput。
             let r = target?.switchInput(code) ?? .unreachable
             Log.w("切换 -> \(hex)：\(r == .done ? "本机切成功" : "本机够不着")")
             if r == .unreachable {
-                // 显示器现在接在别的设备上（本机这路 DDC 断了）。
-                // 托对端代切，它一按显示器就转过来了。
                 Link.requestSwitch(code: code)
             }
 
-            // 仅在用户主动切走（非切回本机）且手动开启了 collapseDesktop 时做一次性收拢
+            // 仅在用户主动切走（非切回本机）且开启了 collapseDesktop 时执行一次性收拢
             if switchingAway {
-                self.watchAndCollapse(target)
+                self.watchAndCollapse(target, selfPort: selfP)
             }
 
-            // 切完再通知，不是切之前。先喊一声的话 Windows 会在显示器还没
-            // 切到 DP 的时候就去恢复，那时 DP 那头根本没信号，恢复出来是黑屏。
-            // 多发几次：对面恢复成功后会忽略重复，没成功还能再赶上一次。
             for i in 0..<4 {
                 Thread.sleep(forTimeInterval: i == 0 ? 0.8 : 1.2)
                 Link.announceRestore(code: code)
             }
 
-            // 显示器转过来了就重新扫一遍，让面板显示真正的当前输入
             DispatchQueue.main.async {
                 self.displays = DisplayScanner.scan()
                 self.refreshCurrentInput()
@@ -1741,8 +1913,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// 每 4 秒读一次 DDC，只用来更新当前输入与本机端口（以及在画面切回本机时还原自动镜像）。
-    /// 绝不在这里主动镜像用户的外接屏。
     private func startTicking() {
         tickTimer?.invalidate()
         tickTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
@@ -1768,10 +1938,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 } else {
                     self.lastKnownInput = nil
                 }
-                self.syncMirror(ddcOK: code != nil)
+                self.syncMirror(ddcOK: code != nil, currentCode: code)
                 if let v = self.panelView {
                     v.model.selfCode = Link.selfPort != 0 ? Link.selfPort : nil
                     v.model.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
+                    v.model.isMirrored = DisplayMirror.isMirrored
                     v.apply(currentCode: code,
                             label: code.map { self.title(for: $0) } ?? "不在这一路",
                             animated: false)
@@ -1789,28 +1960,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return ok
     }
 
-    /// 轮询阶段只负责「把之前因用户切换而自动镜像的屏还原回来」，绝不主动触发镜像。
-    /// 这样 DDC 偶发抖动、显示器休眠或句柄失效都永远不会破坏用户的扩展桌面。
-    private func syncMirror(ddcOK: Bool) {
+    /// 轮询阶段只负责「把之前收拢的屏在画面切回本机时还原回来」，绝不主动触发镜像。
+    private func syncMirror(ddcOK: Bool, currentCode: UInt16?) {
         if ddcOK { darkTicks = 0 } else { darkTicks += 1 }
         guard autoMirrored, DisplayMirror.external != nil else { return }
 
-        if !Store.collapseDesktop || ddcOK {
+        let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
+        let isOnMac = ddcOK && (selfP == 0 || currentCode == selfP)
+
+        if !Store.collapseDesktop || isOnMac {
             if setMirror(false) {
                 autoMirrored = false
-                Log.w(Store.collapseDesktop ? "DDC 恢复正常，已还原扩展桌面" : "自动收拢已关闭，还原扩展桌面")
+                Log.w(Store.collapseDesktop ? "画面已回到本机，自动还原扩展桌面" : "自动收拢已关闭，还原扩展桌面")
             }
         }
     }
 
-    /// 切完之后盯住 DDC，一旦读不到就把桌面收拢回内建屏（一次性，不重试）。
-    /// 只在用户主动点击切换且打开了「切走后收拢桌面」时才跑。
-    private func watchAndCollapse(_ target: DDCDisplay?) {
+    /// 切完之后盯住 DDC，一旦读不到或已切到非本机端口，就把桌面收拢回内建屏（一次性，不重试）。
+    private func watchAndCollapse(_ target: DDCDisplay?, selfPort: UInt16) {
         guard Store.collapseDesktop else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let deadline = Date().addingTimeInterval(10)
             while Date() < deadline {
-                if target?.currentInput == nil {
+                let cur = target?.currentInput
+                if cur == nil || (selfPort != 0 && cur != selfPort) {
                     DispatchQueue.main.async { self?.mirrorNow() }
                     return
                 }
@@ -1826,19 +1999,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if setMirror(true) {
             autoMirrored = true
             darkTicks = 2
-            Log.w("画面已不在本机这一路，桌面收拢回内建屏")
+            Log.w("画面已切离本机，外接屏已镜像收拢到内建屏")
+            settingsWC?.refreshDynamicLabels()
         } else {
-            Log.w("收拢桌面失败（可能只有一块屏）")
+            Log.w("收拢桌面失败（可能未连接外接屏或无内建屏）")
         }
     }
 
     /// 对端托我们切（Windows 那一路的 DDC 断了的时候）
     private func applyRemoteSwitch(_ code: UInt16) {
         guard let d = current else { return }
+        let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
+        let switchingAway = (selfP == 0 || code != selfP)
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let r = d.switchInput(code)
             Log.w("对端托切 -> 0x\(String(format: "%02X", Int(code)))：\(r == .done ? "已切过去" : "没切动")")
+            if r == .done && switchingAway {
+                self.watchAndCollapse(d, selfPort: selfP)
+            }
             Thread.sleep(forTimeInterval: 1.0)
             DispatchQueue.main.async {
                 self.displays = DisplayScanner.scan()
@@ -1852,7 +2032,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         selIndex = index
         lastKnownInput = nil
         Link.selfPort = Store.effectiveSelfPort(index)
-        // 面板留在原地，只把内容换成新显示器
         guard let view = panelView else { return }
         var m = view.model
         m.monIndex = index
@@ -1884,12 +2063,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             c.inputList = { Config.inputs }
             c.onChanged = { [weak self] in
                 guard let self else { return }
-                // 改完名字或本机端口要重新扫一遍并同步 Link.selfPort
                 self.displays = DisplayScanner.scan()
                 Link.selfPort = Store.effectiveSelfPort(self.currentIndex)
-                self.syncMirror(ddcOK: self.lastKnownInput != nil)
+                self.syncMirror(ddcOK: self.lastKnownInput != nil, currentCode: self.lastKnownInput)
                 self.panelView?.refresh(model: self.buildModel())
             }
+            c.onToggleMirrorNow = { [weak self] in self?.toggleMirrorManual() }
             c.onAbout = { [weak self] in self?.showAbout() }
             settingsWC = c
         }
@@ -1910,12 +2089,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         info += "\n\n局域网联动端口：\(Link.port)"
         if Link.peerIp.isEmpty {
-            info += "（尚未配对，可在设置里点「查找对端」）"
+            info += "（尚未配对，可在设置里点「搜索另一台电脑」）"
         } else {
             info += "（已配对：\(Link.peerIp)）"
         }
-        info += "\n\nMac 切回 Windows 那一路时，会先切再连发几次通知，"
-        info += "Windows 收到就把之前摘掉的屏恢复成原来的排布。"
         alert.informativeText = info
         alert.alertStyle = .informational
         alert.addButton(withTitle: "好")
