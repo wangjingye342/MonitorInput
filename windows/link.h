@@ -31,4 +31,7 @@ void Link_SetPeerIp(const char *ip);
 // 本机在局域网里的地址，取不到返回 "0.0.0.0"
 const char *Link_LocalIp(void);
 
+// 会往哪些地址广播（每个网段一个定向广播），调试用
+const char *Link_BroadcastTargets(void);
+
 #define LINK_DEFAULT_PORT 47823

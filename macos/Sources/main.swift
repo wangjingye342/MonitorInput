@@ -1296,7 +1296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.refreshing = false
-                if let c = code { self.lastKnownInput = c; Link.selfPort = c }
+                if let c = code { self.lastKnownInput = c; Link.selfPort = self.effectiveSelfPort(c) }
                 self.panelView?.apply(currentCode: code,
                                       label: code.map { self.title(for: $0) } ?? "未响应",
                                       animated: true)
@@ -1306,9 +1306,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: 动作
 
+    /// 设置里手动指定过就用指定的，没指定就用读回来的当前输入
+    private func effectiveSelfPort(_ read: UInt16) -> UInt16 {
+        let manual = Store.selfPort(currentIndex)
+        return manual != 0 ? manual : read
+    }
+
     private func commitInput(_ code: UInt16) {
         lastKnownInput = code
-        Link.selfPort = code
+        Link.selfPort = effectiveSelfPort(code)
         closePanel()
         guard let d = current else { return }
         DispatchQueue.global(qos: .userInitiated).async {

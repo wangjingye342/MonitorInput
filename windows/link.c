@@ -83,6 +83,26 @@ BOOL Link_SendRestore(unsigned int targetPort) {
 
 void Link_SetSelfPort(unsigned int port) { g_selfPort = port & 0xFF; }
 
+// 把算出来的广播目标拼成一行文本，供调试日志用。
+// 只发 255.255.255.255 会走默认路由，虚拟网卡抢了默认路由就发不到局域网，
+// 所以这里能看见每个网段的定向广播地址，出问题一眼就知道该查什么。
+const char *Link_BroadcastTargets(void) {
+    static char out[256];
+    out[0] = 0;
+    for (int i = 0; i < g_netCount; i++) {
+        int bits = g_netBits[i];
+        DWORD mask = (bits <= 0) ? 0u : (bits >= 32 ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - bits)));
+        DWORD bc = (g_netIp[i] & mask) | ~mask;
+        char one[48];
+        snprintf(one, sizeof(one), "%u.%u.%u.%u ",
+                 (unsigned)(bc >> 24) & 0xFF, (unsigned)(bc >> 16) & 0xFF,
+                 (unsigned)(bc >> 8) & 0xFF, (unsigned)bc & 0xFF);
+        strncat(out, one, sizeof(out) - strlen(out) - 1);
+    }
+    if (!out[0]) strcpy(out, "(没有可用的局域网网段)");
+    return out;
+}
+
 const char *Link_PeerIp(void) { return g_peer; }
 
 void Link_SetPeerIp(const char *ip) {

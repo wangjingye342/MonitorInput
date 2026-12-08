@@ -1962,7 +1962,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     if (!Link_Start(g_linkPort, onLinkEvent))
         dbglog("联动监听启动失败（端口 %d 可能被占用或被防火墙拦截）", g_linkPort);
     else
-        dbglog("联动监听已启动，端口 %d", g_linkPort);
+        dbglog("联动监听已启动，端口 %d，本机 %s，广播目标 %s",
+               g_linkPort, Link_LocalIp(), Link_BroadcastTargets());
 
     // 启动时如果同目录下已经躺着新版本，先问一句
     promptUpdate();
