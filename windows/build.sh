@@ -12,14 +12,15 @@ gcc -O2 -c tray.c      -o tray.o
 gcc -O2 -c display.c   -o display.o
 gcc -O2 -c link.c      -o link.o
 gcc -O2 -c renamebox.c -o renamebox.o
+gcc -O2 -c update.c    -o update.o
 
 echo "==> 编译 C++ 源码"
 g++ -O2 -c popup.cpp -o popup.o
 
 echo "==> 链接"
 g++ -O2 -s -mwindows -o MonitorInput.exe \
-    tray.o popup.o renamebox.o display.o link.o app.res \
+    tray.o popup.o renamebox.o display.o link.o update.o app.res \
     -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -luxtheme
 
-rm -f tray.o popup.o renamebox.o display.o link.o app.res
+rm -f tray.o popup.o renamebox.o display.o link.o update.o app.res
 echo "==> 完成: MonitorInput.exe"

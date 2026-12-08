@@ -257,6 +257,12 @@ static void BuildRows(BOOL autostart) {
     r->enabled = TRUE;
 
     r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
+    r->kind = RK_FOOTER; r->id = ID_UPDATE;
+    wcscpy(r->text, L"检查更新");
+    wcscpy(r->glyph, L"\xE72C");
+    r->enabled = TRUE;
+
+    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
     r->kind = RK_FOOTER; r->id = ID_ABOUT;
     wcscpy(r->text, L"关于");
     wcscpy(r->glyph, L"\xE946");

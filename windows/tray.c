@@ -15,14 +15,16 @@
 #include "renamebox.h"
 #include "display.h"
 #include "link.h"
+#include "update.h"
 
-#define APP_TITLE       L"显示器输入源切换"
+#define APP_TITLE       L"MonitorInput"
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
 #define WM_SETTLED      (WM_APP + 3)
 // 外部触发：向本程序窗口 PostMessage(WM_SWITCH_REQ, 输入源代码, 0) 即可切换
 #define WM_SWITCH_REQ   (WM_APP + 5)
+#define WM_UPDATE_READY (WM_APP + 6)   // 发现同目录下有待替换的新版本
 
 #define ID_INPUT_BASE   1000
 #define ID_PREV         2001
@@ -92,6 +94,7 @@ static int    g_linkPort = LINK_DEFAULT_PORT;   // 联动 UDP 端口
 static DWORD  g_defSelf = 0;           // [*] 段的 self=
 static BOOL   g_hasDefSelf = FALSE;
 static BOOL   g_pickMode = FALSE;      // TRUE = 面板只用来挑端口（改名用）
+static WCHAR  g_updateSkip[MAX_PATH] = L"";   // 用户已经拒绝过的新版，不再重复问
 static DWORD  g_hiddenSelfPort = 0;    // 挂起时本机端口，联动恢复时用来判断对方是否切回了本机
 
 static HWND   g_hwnd;
@@ -132,6 +135,8 @@ static BOOL loadSelfPort(const WCHAR *key, DWORD *out);
 static void loadConfig(void);
 static void nameMonitors(void);
 static void showMenu(void);
+static void checkUpdateQuietly(void);
+static void promptUpdate(void);
 
 static const WCHAR *labelOf(DWORD code) {
     INPUT_ITEM *its = NULL;
@@ -315,6 +320,7 @@ static void updateTooltip(void) {
 
 static DWORD WINAPI workerProc(LPVOID unused) {
     (void)unused;
+    int ticks = 0;
     for (;;) {
         WaitForSingleObject(g_evtWork, 5000);
 
@@ -383,6 +389,9 @@ static DWORD WINAPI workerProc(LPVOID unused) {
         g_curOk = ok;
         if (ok) g_cur = cur;
         LeaveCriticalSection(&g_cs);
+
+        // 每 6 次（约 30 秒）看一眼同目录有没有丢进来的新版本
+        if (++ticks % 6 == 0) checkUpdateQuietly();
 
         if (g_hwnd) PostMessageW(g_hwnd, WM_DONE, 0, 0);
     }
@@ -1045,6 +1054,55 @@ static void onLinkRestore(unsigned int port) {
     if (g_hwnd) PostMessageW(g_hwnd, WM_DONE, 0, 0);
 }
 
+// ---------------- 版本替换 ----------------
+//
+// 同目录下出现 MonitorInput.new.exe（或浏览器另存的 "MonitorInput (1).exe"）时，
+// 问一句就交给助手进程替换并重启，用户不用先去托盘退出。
+
+static void promptUpdate(void) {
+    WCHAR newPath[MAX_PATH];
+    if (!Update_FindNew(newPath, MAX_PATH)) return;
+    if (g_updateSkip[0] && !_wcsicmp(g_updateSkip, newPath)) return;
+
+    const WCHAR *name = wcsrchr(newPath, L'\\');
+    name = name ? name + 1 : newPath;
+
+    WCHAR msg[768];
+    swprintf(msg, 768,
+        L"发现新版本：%s\n\n"
+        L"现在替换当前的 MonitorInput 并重启吗？\n\n"
+        L"旧版本会被直接覆盖，inputs.ini 和显示设置都保留。",
+        name);
+
+    PopupDismiss();       // 别让面板挡着
+    int r = MessageBoxW(g_hwnd, msg, APP_TITLE,
+                        MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
+    if (r != IDYES) {
+        wcsncpy(g_updateSkip, newPath, MAX_PATH - 1);
+        g_updateSkip[MAX_PATH - 1] = 0;
+        dbglog("用户暂不替换");
+        return;
+    }
+    if (!Update_Launch(newPath)) {
+        MessageBoxW(g_hwnd,
+                    L"启动替换进程失败。\n\n"
+                    L"可以手动退出程序，再把新下载的 exe 改名成 MonitorInput.exe 覆盖。",
+                    APP_TITLE, MB_ICONERROR);
+        wcsncpy(g_updateSkip, newPath, MAX_PATH - 1);
+        g_updateSkip[MAX_PATH - 1] = 0;
+        return;
+    }
+    dbglog("已启动替换进程，本进程退出");
+    DestroyWindow(g_hwnd);
+}
+
+static void checkUpdateQuietly(void) {
+    WCHAR newPath[MAX_PATH];
+    if (!Update_FindNew(newPath, MAX_PATH)) return;
+    if (g_updateSkip[0] && !_wcsicmp(g_updateSkip, newPath)) return;
+    if (g_hwnd) PostMessageW(g_hwnd, WM_UPDATE_READY, 0, 0);
+}
+
 static void showAbout(void) {
     WCHAR msg[768];
     EnterCriticalSection(&g_cs);
@@ -1207,6 +1265,11 @@ static void handleCommand(int id) {
         g_pickMode = FALSE;
     } else if (id == ID_EDITCFG) {
         openConfigFile();
+    } else if (id == ID_UPDATE) {
+        // 下载页：新版 exe 丢进本程序同目录，30 秒内会自动提示替换
+        ShellExecuteW(NULL, L"open",
+                      L"https://github.com/wangjingye342/MonitorInput/releases/latest",
+                      NULL, NULL, SW_SHOWNORMAL);
     } else if (id == ID_AUTOSTART) {
         setAutostart(!autostartEnabled());
     } else if (id == ID_ABOUT) {
@@ -1224,6 +1287,10 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_hasAnchor = FALSE;   // 用户主动点图标，重新取光标位置作锚点
             showMenu();
         }
+        return 0;
+
+    case WM_UPDATE_READY:
+        promptUpdate();
         return 0;
 
     case WM_DONE:
@@ -1306,6 +1373,20 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
             g_logOn = TRUE;
             FILE *fp = fopen(g_logPath, "w");
             if (fp) { fprintf(fp, "=== MonitorInput debug ===\n"); fclose(fp); }
+        }
+    }
+
+    // 命令行：--apply-update <pid> <目标exe>  （自替换助手，见 update.c）
+    {
+        int ac = 0;
+        LPWSTR *av = CommandLineToArgvW(GetCommandLineW(), &ac);
+        if (av) {
+            if (ac >= 2 && !_wcsicmp(av[1], L"--apply-update")) {
+                int rc = Update_ApplySelf(ac, av);
+                LocalFree(av);
+                return rc;
+            }
+            LocalFree(av);
         }
     }
 
@@ -1399,6 +1480,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
         dbglog("联动监听启动失败（端口 %d 可能被占用或被防火墙拦截）", g_linkPort);
     else
         dbglog("联动监听已启动，端口 %d", g_linkPort);
+
+    // 启动时如果同目录下已经躺着新版本，先问一句
+    promptUpdate();
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {

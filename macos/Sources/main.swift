@@ -277,6 +277,17 @@ enum Autostart {
         FileManager.default.fileExists(atPath: plistPath)
     }
 
+    /// 应用被改名或挪了位置（比如从 MonitorInputMac.app 换成 MonitorInput.app）之后，
+    /// 旧的开机项还指着老路径，开机就起不来了。启动时悄悄修一下。
+    static func repair() {
+        guard isEnabled, let exe = Bundle.main.executablePath else { return }
+        guard let dict = NSDictionary(contentsOfFile: plistPath) as? [String: Any],
+              let args = dict["ProgramArguments"] as? [String],
+              let current = args.first else { return }
+        if current == exe { return }
+        set(true)          // 用当前路径重写一份
+    }
+
     static func set(_ on: Bool) {
         if on {
             guard let exe = Bundle.main.executablePath else { return }
@@ -921,12 +932,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                               accessibilityDescription: "切换显示器输入源")
             img?.isTemplate = true
             button.image = img
-            button.toolTip = "显示器输入源"
+            button.toolTip = "MonitorInput"
             button.target = self
             button.action = #selector(togglePanel)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
+        Autostart.repair()
         displays = DisplayScanner.scan()
     }
 

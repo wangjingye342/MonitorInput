@@ -13,12 +13,14 @@
 | 文件 | 平台 |
 |---|---|
 | `MonitorInput.exe` | Windows 10/11 x64，双击即用 |
-| `MonitorInputMac-arm64.dmg` | macOS 12+ / Apple Silicon（M1–M4）：打开后把图标拖进 Applications |
+| `MonitorInput.dmg` | macOS 12+ / Apple Silicon（M1–M4）：打开后把图标拖进 Applications |
+
+两端产物同名，都叫 **MonitorInput**，只是扩展名不同。以后每个版本也都叫这个名字，更新时直接覆盖旧的就行。
 
 macOS 首次打开会被 Gatekeeper 拦（未签名），去 **系统设置 → 隐私与安全性 → 仍要打开** 即可，只需一次。若提示「已损坏」，终端跑一行：
 
 ```bash
-xattr -dr com.apple.quarantine /Applications/MonitorInputMac.app
+xattr -dr com.apple.quarantine /Applications/MonitorInput.app
 ```
 
 
@@ -85,6 +87,18 @@ Windows 收到后先看端口是不是自己的：是就按快照恢复（含两
 
 改名只动 `inputs.ini` 里对应的那一行，注释和其它内容原样保留。
 
+### 更新 / 替换旧版
+
+名字固定不变，所以更新就是**覆盖**，不会出现 v1.3、v1.4 两个程序并排的情况。
+
+**Windows**：不用先去托盘退出。把新下载的 exe 丢进程序所在目录（叫 `MonitorInput.new.exe`，或者浏览器自动命名的 `MonitorInput (1).exe` 都认），30 秒内会弹窗问一句，点「是」就自动替换并重启。替换后旧文件被覆盖，`inputs.ini`、显示快照、开机自启都原样保留。
+
+面板里的「检查更新」会打开下载页。
+
+**macOS**：双击 `MonitorInput.dmg`，把 `MonitorInput.app` 拖进「应用程序」，系统问「已存在，是否替换」时选**替换**即可。开机自启项如果因为换过应用名字而指向旧路径，启动时会自动修好。
+
+> 从 v1.3 及更早版本升级的话，旧的应用叫 `MonitorInputMac.app`，装完新的之后把旧的删掉就行（`MonitorInput.app` 不会自动顶替它）。
+
 ### 配置文件
 
 `inputs.ini` 和 exe 同目录，首次运行会按实际检测到的显示器自动生成：
@@ -123,15 +137,15 @@ MonitorInput.exe --show                       :: 恢复
 
 ## macOS
 
-不想装 Xcode 就直接用 [Releases](https://github.com/wangjingye342/MonitorInput/releases/latest) 里的 `MonitorInputMac-arm64.dmg`。自己编译的话：
+不想装 Xcode 就直接用 [Releases](https://github.com/wangjingye342/MonitorInput/releases/latest) 里的 `MonitorInput.dmg`。自己编译的话：
 
 ```bash
 cd macos
-./build.sh        # 需要 Xcode 命令行工具，产出 MonitorInputMac.app
+./build.sh        # 需要 Xcode 命令行工具，产出 MonitorInput.app
 ./make-dmg.sh     # 可选，打成 DMG（仅 macOS 可用）
 ```
 
-产物 `MonitorInputMac.app` 拖进「应用程序」即可。菜单栏出现 ⇄ 图标，点开是**和 Windows 版同一套自绘面板**（不是原生菜单）：
+产物 `MonitorInput.app` 拖进「应用程序」即可。菜单栏出现 ⇄ 图标，点开是**和 Windows 版同一套自绘面板**（不是原生菜单）：
 
 - 输入源做成滑块分段控件，选中块实心强调色，280ms 缓动滑动
 - 面板 130ms 淡入，跟随系统深浅色
@@ -236,6 +250,7 @@ cd macos
   - `SDC_TOPOLOGY_EXTEND` 和 `SDC_SAVE_TO_DATABASE` 同时给也会返回 87
 - 重命名小窗是普通窗口 + 子控件（不用分层窗口），因为中文名必须靠真实 `EDIT` 控件走 IME；背景/边框/按钮自己画，配色复用面板的
 - 联动监听：UDP `47823` 起一个收包线程，`SO_REUSEADDR` + 500ms 收包超时便于退出
+- 自替换：Windows 不允许覆盖正在运行的 exe，但允许**改名**。所以新版本以 `--apply-update <旧PID> <目标路径>` 起一个助手进程，等旧进程退出后把「自己」`MoveFile` 到目标位置再重启——这样用户不必先手动退出
 
 **macOS**
 

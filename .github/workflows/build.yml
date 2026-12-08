@@ -29,37 +29,41 @@ jobs:
           cd macos
           chmod +x make-dmg.sh
           ./make-dmg.sh
-          ls -lh MonitorInputMac-arm64.dmg
+          ls -lh MonitorInput.dmg
 
       - name: Verify dmg
         run: |
           cd macos
           MNT=$(mktemp -d)
-          hdiutil attach MonitorInputMac-arm64.dmg -nobrowse -readonly -mountpoint "$MNT"
+          hdiutil attach MonitorInput.dmg -nobrowse -readonly -mountpoint "$MNT"
           echo "--- 卷内容 ---"
           ls -la "$MNT"
           echo "--- 可执行文件架构 ---"
-          file "$MNT/MonitorInputMac.app/Contents/MacOS/MonitorInputMac"
-          test -d "$MNT/MonitorInputMac.app" || { echo "::error::DMG 里没有 app"; exit 1; }
-          test -L "$MNT/Applications"          || { echo "::error::缺少 Applications 软链接"; exit 1; }
-          test -f "$MNT/MonitorInputMac.app/Contents/Resources/AppIcon.icns" \
+          file "$MNT/MonitorInput.app/Contents/MacOS/MonitorInput"
+          # 名字必须固定为 MonitorInput.app，否则用户没法直接覆盖旧版
+          test -d "$MNT/MonitorInput.app" || { echo "::error::DMG 里没有 MonitorInput.app"; exit 1; }
+          test -L "$MNT/Applications"     || { echo "::error::缺少 Applications 软链接"; exit 1; }
+          test -f "$MNT/MonitorInput.app/Contents/Resources/AppIcon.icns" \
             || { echo "::error::缺少应用图标 AppIcon.icns"; exit 1; }
           /usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" \
-            "$MNT/MonitorInputMac.app/Contents/Info.plist"
-          lipo -archs "$MNT/MonitorInputMac.app/Contents/MacOS/MonitorInputMac" | grep -q arm64 \
+            "$MNT/MonitorInput.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" \
+            "$MNT/MonitorInput.app/Contents/Info.plist" | grep -qx MonitorInput \
+            || { echo "::error::CFBundleDisplayName 不是 MonitorInput"; exit 1; }
+          lipo -archs "$MNT/MonitorInput.app/Contents/MacOS/MonitorInput" | grep -q arm64 \
             || { echo "::error::不是 arm64"; exit 1; }
           hdiutil detach "$MNT" -quiet
 
       - uses: actions/upload-artifact@v4
         with:
-          name: MonitorInputMac-arm64
-          path: macos/MonitorInputMac-arm64.dmg
+          name: MonitorInput-macos-arm64
+          path: macos/MonitorInput.dmg
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: macos/MonitorInputMac-arm64.dmg
+          files: macos/MonitorInput.dmg
 
   windows:
     name: Windows (x64)

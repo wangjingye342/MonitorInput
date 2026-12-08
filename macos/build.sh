@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # 编译 macOS 版（Apple Silicon）
+# 产物固定叫 MonitorInput.app —— 名字不要变，否则更新时无法直接覆盖旧版
 # 用法: ./build.sh            默认 arm64
 #       ARCH=x86_64 ./build.sh  交叉编译 Intel 版
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="MonitorInputMac.app"
+APP="MonitorInput.app"
 ARCH="${ARCH:-arm64}"
 
 rm -rf "$APP"
@@ -22,7 +23,7 @@ fi
 echo "==> 编译 ($ARCH)"
 swiftc -O \
     -target "${ARCH}-apple-macos12.0" \
-    -o "$APP/Contents/MacOS/MonitorInputMac" \
+    -o "$APP/Contents/MacOS/MonitorInput" \
     Sources/main.swift \
     -framework Cocoa -framework IOKit
 

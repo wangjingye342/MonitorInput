@@ -19,6 +19,7 @@ extern "C" {
 #define ID_EDITCFG    2007   // 打开 inputs.ini 编辑
 #define ID_RENAME_MON 2008   // 给当前显示器改名
 #define ID_RENAME_IN  2009   // 进入"选择要改名的端口"模式
+#define ID_UPDATE     2010   // 打开下载页
 
 typedef struct {
     DWORD code;

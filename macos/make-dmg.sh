@@ -4,10 +4,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="MonitorInputMac.app"
+APP="MonitorInput.app"
 VOL="MonitorInput"
 ARCH="${ARCH:-arm64}"
-DMG="MonitorInputMac-${ARCH}.dmg"
+DMG="MonitorInput.dmg"
 STAGE=".dmg-stage"
 
 if [ ! -d "$APP" ]; then
