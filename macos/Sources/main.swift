@@ -196,6 +196,76 @@ enum Config {
     }
 }
 
+// MARK: - 局域网联动
+//
+// 场景：Windows 那边切走输入源后会把对应的屏从桌面摘掉（否则窗口会跑到看不见的地方）。
+// Mac 用完切回 Windows 端口时，Windows 并不知道该把屏恢复出来 —— 因为那时候
+// 显示器根本不在 Windows 手上，它连 DDC 都读不到。
+// 所以由 Mac 主动在局域网里喊一声：报文格式和 Windows 端完全一致。
+//
+//   MONITORINPUT/1 RESTORE <型号占位> <目标输入源代码>
+//
+// Windows 收到后先看端口是不是自己的：是才恢复，不是就忽略。
+// 报文不带认证 —— 动作只有"恢复屏幕"，最坏结果也就是把屏多恢复出来一次。
+
+enum Link {
+    static let defaultPort: UInt16 = 47823
+
+    /// 配置文件里的 port=，缺省 47823（要和 Windows 的 port= 一致）
+    static var port: UInt16 {
+        let path = ("~/Library/Application Support/MonitorInput/inputs.conf" as NSString)
+            .expandingTildeInPath
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return defaultPort }
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix(";") || line.hasPrefix("#") { continue }
+            let parts = line.split(separator: "=", maxSplits: 1).map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+            if parts.count == 2, parts[0].lowercased() == "port",
+               let p = UInt16(parts[1]), p > 0 {
+                return p
+            }
+        }
+        return defaultPort
+    }
+
+    /// 通知同网段的 Windows：我要切到 code 这一路了，你该把屏恢复出来了
+    static func announceRestore(code: UInt16) {
+        let msg = String(format: "MONITORINPUT/1 RESTORE - %02X", Int(code))
+        guard let data = msg.data(using: .utf8) else { return }
+        let p = port
+
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var ttl: Int32 = 1          // 只在本网段，别往路由器外面跑
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, socklen_t(MemoryLayout<Int32>.size))
+
+        func send(_ ip: in_addr) {
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = p.bigEndian
+            addr.sin_addr = ip
+            withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    _ = data.withUnsafeBytes { buf in
+                        sendto(fd, buf.baseAddress, buf.count, 0, sa,
+                               socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+        }
+
+        send(in_addr(s_addr: INADDR_BROADCAST.bigEndian))
+        // 再补一份回环：Windows 装在虚拟机里、或者本机双系统时也能收到
+        send(in_addr(s_addr: inet_addr("127.0.0.1")))
+    }
+}
+
 // MARK: - 开机自启（LaunchAgent）
 
 enum Autostart {
@@ -988,7 +1058,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastKnownInput = code
         closePanel()
         guard let d = current else { return }
+        // 先喊一声再切：Windows 那边收到就会把之前摘掉的屏恢复回来，
+        // 等显示器真的切过去时，桌面已经摆好原样了
         DispatchQueue.global(qos: .userInitiated).async {
+            Link.announceRestore(code: code)
             d.setInput(code)
         }
     }
@@ -1038,6 +1111,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let cur = lastKnownInput {
             info += "\n当前输入：\(title(for: cur))"
         }
+        info += "\n\n切换时会向局域网广播一次联动通知，\n"
+        info += "Windows 端收到后会把之前摘掉的屏恢复回原样。\n"
+        info += "联动端口：\(Link.port)（可在配置文件的 port= 里改）"
         info += "\n\n配置文件（可选）：\n~/Library/Application Support/MonitorInput/inputs.conf"
         alert.informativeText = info
         alert.alertStyle = .informational

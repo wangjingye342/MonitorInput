@@ -24,11 +24,6 @@ jobs:
           chmod +x build.sh
           ./build.sh
 
-      - name: Package (zip)
-        run: |
-          cd macos
-          ditto -c -k --sequesterRsrc --keepParent MonitorInputMac.app MonitorInputMac-arm64.zip
-
       - name: Package (dmg)
         run: |
           cd macos
@@ -58,17 +53,13 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: MonitorInputMac-arm64
-          path: |
-            macos/MonitorInputMac-arm64.zip
-            macos/MonitorInputMac-arm64.dmg
+          path: macos/MonitorInputMac-arm64.dmg
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            macos/MonitorInputMac-arm64.zip
-            macos/MonitorInputMac-arm64.dmg
+          files: macos/MonitorInputMac-arm64.dmg
 
   windows:
     name: Windows (x64)

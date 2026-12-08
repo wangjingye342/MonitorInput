@@ -1,6 +1,6 @@
 # MonitorInput
 
-用鼠标点一下，切换显示器输入源。Windows 托盘 / macOS 菜单栏各一个版本，加起来不到 2000 行代码，**不装驱动、不装服务、不联网**。
+用鼠标点一下，切换显示器输入源。Windows 托盘 / macOS 菜单栏各一个版本，加起来不到 3000 行代码，**不装驱动、不装服务、不联网**。
 
 ![preview](docs/preview.png)
 
@@ -13,8 +13,7 @@
 | 文件 | 平台 |
 |---|---|
 | `MonitorInput.exe` | Windows 10/11 x64，双击即用 |
-| `MonitorInputMac-arm64.dmg` | macOS 12+ / Apple Silicon（M1–M4），**推荐**：打开后把图标拖进 Applications |
-| `MonitorInputMac-arm64.zip` | 同上，解压后拖进「应用程序」（备用，DMG 打不开时用） |
+| `MonitorInputMac-arm64.dmg` | macOS 12+ / Apple Silicon（M1–M4）：打开后把图标拖进 Applications |
 
 macOS 首次打开会被 Gatekeeper 拦（未签名），去 **系统设置 → 隐私与安全性 → 仍要打开** 即可，只需一次。若提示「已损坏」，终端跑一行：
 
@@ -27,7 +26,7 @@ xattr -dr com.apple.quarantine /Applications/MonitorInputMac.app
 
 | 平台 | 形态 | 体积 | 依赖 |
 |---|---|---|---|
-| Windows 10/11 | 任务栏托盘 | ~72 KB | 无（系统自带 GDI+） |
+| Windows 10/11 | 任务栏托盘 | ~126 KB | 无（系统自带 GDI+） |
 | macOS 12+ (Apple Silicon) | 菜单栏图标 | ~200 KB | 无（IOKit） |
 
 ---
@@ -39,9 +38,52 @@ xattr -dr com.apple.quarantine /Applications/MonitorInputMac.app
 - 左键/右键点击 → 面板弹出 → 点滑块上的输入源，立即切换
 - 接了两台以上显示器时，滑块上方会多一行显示器选择，点一下就换到那台
 - 当前输入带实心高亮块；滑块只在点击时滑过去，不跟随鼠标
+- **本机接的那一路端口右上角有个小圆点**，一眼看出"这台电脑在哪"
 - 键盘：`←` `→` 切换、`Enter` 确认、`Esc` 关闭
 - 面板跟随系统深浅色主题与强调色，带淡入和缓动动画
 - 选中的是哪台显示器记在注册表里，重启后仍是上次那台
+
+### 切走之后自动关掉那块屏
+
+显示器切到别的端口后，Windows 仍然认为它连着，桌面继续往那边扩展——窗口和光标就跑进看不见的地方了，这是双机共用一台显示器最烦的地方。
+
+开启自动挂起后（默认开），切到**不是本机**的端口时，程序会用 `SetDisplayConfig` 把那块屏从显示拓扑里摘掉，等于"关掉这块屏"：
+
+- 摘之前把完整的路径和模式存一份快照（分辨率、位置、旋转、刷新率、主屏关系），恢复时一个不差
+- 快照同时落盘到 exe 同目录的 `hidden.dat`，程序崩了 / 被强杀 / 重启，下次启动自动补回来
+- 面板里会多出一行「恢复屏幕」，随时手动恢复
+- 不知道本机接在哪一路？切过一次之后程序会自己记住，不用配置
+
+### 跨设备联动（Windows ⇄ Mac）
+
+问题来了：屏幕被 Windows 摘掉之后，Mac 用完想把显示器切回 Windows，Windows 那边却没法自己恢复——因为这时候显示器根本不在它手上，DDC 都读不到。
+
+所以两台机器在同一局域网时，由 **Mac 主动喊一声**：
+
+```
+MONITORINPUT/1 RESTORE <型号占位> <目标输入源代码>      UDP 47823，局域网广播
+```
+
+Windows 收到后先看端口是不是自己的：是就按快照恢复（含两块屏的排布），不是就忽略——免得你切到 HDMI 2 接游戏机时，Windows 反而把屏恢复出来。
+
+- 报文是纯文本，端口在 `inputs.ini` 的 `port=` 里改，两端要一致
+- 不需要配对、不需要密码：这个动作最坏的结果就是把屏多恢复一次
+- **第一次可能被 Windows 防火墙拦**。收不到就放通一下（管理员 PowerShell）：
+
+  ```powershell
+  New-NetFirewallRule -DisplayName "MonitorInput 联动" -Direction Inbound `
+    -Protocol UDP -LocalPort 47823 -Action Allow
+  ```
+
+### 重命名
+
+不用改配置文件，面板里就能改：
+
+- **重命名显示器** → 比如把「显示器 2」改成「竖屏」，会出现在显示器选择条上
+- **重命名输入源** → 面板里点这一行，再点要改的那个端口；或者**直接右键滑块上的端口**
+- 把 `0x10` 改成「Windows 主机」、`0x0F` 改成「Mac」之后，切换就是点设备名，不用记端口
+
+改名只动 `inputs.ini` 里对应的那一行，注释和其它内容原样保留。
 
 ### 配置文件
 
@@ -64,6 +106,9 @@ name=显示器 1
 - `[*]` 是所有显示器的默认值，没单独配置的显示器用它
 - 段名是 `DeviceID` 里 `MONITOR\XXXX` 的 `XXXX`，每台显示器可以有自己的编码表
 - `name=` 决定它在面板选择条上叫什么
+- `self=` 本机接在这块屏的哪一路输入（十六进制）。不填也行，程序会自己记住
+- `autohide=1` 切走后自动摘掉屏幕（默认 1），`0` 关闭
+- `port=47823` 局域网联动端口，要和 Mac 端一致
 - 每行 `代码=全名|短名`，短名显示在滑块上，可省略
 
 **为什么必须按显示器分开**：输入源编码是厂商自己定的，不统一。同一台机器上，A 屏的 `0x0F` 可能是 USB-C，B 屏的 `0x0F` 却是 DisplayPort。用一张表控制两台屏，标签就会张冠李戴。
@@ -71,12 +116,14 @@ name=显示器 1
 命令行也能用：
 
 ```bat
-MonitorInput.exe --set 11    :: 切到 HDMI 1
+MonitorInput.exe --set 11                     :: 切到 HDMI 1
+MonitorInput.exe --hide \\.\DISPLAY12         :: 把这块屏从桌面摘掉
+MonitorInput.exe --show                       :: 恢复
 ```
 
 ## macOS
 
-不想装 Xcode 就直接用 [Releases](https://github.com/wangjingye342/MonitorInput/releases/latest) 里的 `MonitorInputMac-arm64.dmg`（或 `.zip`）。自己编译的话：
+不想装 Xcode 就直接用 [Releases](https://github.com/wangjingye342/MonitorInput/releases/latest) 里的 `MonitorInputMac-arm64.dmg`。自己编译的话：
 
 ```bash
 cd macos
@@ -91,6 +138,7 @@ cd macos
 - 顶部显示当前输入（读 VCP `0x60`，失败显示"未响应"）
 - 接了多台外接屏时，滑块上方多一行显示器选择，点了就地换屏，面板不关闭也不移位
 - **镜像到内建屏幕**：解决 USB-C 抢屏，桌面不再扩展出去（见下文）
+- **切换时向局域网广播联动通知**，Windows 收到会把之前摘掉的屏恢复回原样
 - 开机自动启动：写入 `~/Library/LaunchAgents/cn.monitorinput.switcher.plist`
 - 键盘：`←` `→` 选择、`Enter` 确认、`Esc` 关闭
 
@@ -100,10 +148,9 @@ cd macos
 竖线后是滑块上的短名（分段只有 ~63pt 宽，放不下全名时用得上）：
 
 ```
-10=DisplayPort|DP
-11=HDMI 1|HDMI1
-12=HDMI 2|HDMI2
-0F=USB-C|USB-C
+10=Windows 主机|Win
+0F=Mac|Mac
+port=47823
 ```
 
 ---
@@ -128,7 +175,7 @@ DDC/CI 用 VCP `0x60` 选择输入，值是厂商按 MCCS 标准分配的。泰�
 
 这不是 bug，是 DDC/CI 的设计：显示器只服务当前活动输入。所以切到一个没接设备的接口，屏幕会黑，此时软件也读不到显示器（界面显示"未响应"），只能用显示器上的按键切回来。
 
-任何软件都绕不过这条硬件限制。
+任何软件都绕不过这条硬件限制——**跨设备联动就是专门为了绕开它才做的**：既然 Windows 读不到显示器，那就让 Mac 替它喊一声。
 
 ### 顺带：Mac 的 USB-C 为什么会"抢"屏幕
 
@@ -184,14 +231,20 @@ cd macos
 - 所有 DDC 调用在独立工作线程，失败重试；每 5 秒轮询刷新状态
 - 面板是自绘分层窗口：GDI+ 画到 32bpp 预乘 alpha 位图，`UpdateLayeredWindow` 贴屏，所以圆角阴影都是抗锯齿的
 - 菜单宿主必须是真正的顶层窗口（`WS_EX_TOOLWINDOW`）。用 message-only 窗口时 `SetForegroundWindow` 会失败，弹出面板收不到点击——这个坑踩过
+- 摘屏/恢复：`QueryDisplayConfig(QDC_ALL_PATHS)` 只取 `DISPLAYCONFIG_PATH_ACTIVE` 的路径，剔除目标后 `SetDisplayConfig(SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES)`；失败兜底 `SDC_TOPOLOGY_EXTEND`
+  - 别把 `QDC_ALL_PATHS` 返回的未激活路径一起塞进去，会 `ERROR_INVALID_PARAMETER`
+  - `SDC_TOPOLOGY_EXTEND` 和 `SDC_SAVE_TO_DATABASE` 同时给也会返回 87
+- 重命名小窗是普通窗口 + 子控件（不用分层窗口），因为中文名必须靠真实 `EDIT` 控件走 IME；背景/边框/按钮自己画，配色复用面板的
+- 联动监听：UDP `47823` 起一个收包线程，`SO_REUSEADDR` + 500ms 收包超时便于退出
 
 **macOS**
 
 - `IOServiceMatching("DCPAVServiceProxy")` 找外接屏，`Location == "External"` 过滤
 - `IOAVServiceCreateWithService` 拿到服务，通过 `IOAVServiceReadI2C` / `WriteI2C` 走 I2C（chip `0x37`，offset `0x51`）
 - 自己拼 DDC/CI 报文（`0x82` 读 / `0x84` 写，校验位异或 `0x6E`）
-- 菜单栏用 `NSStatusItem` + `NSMenu`，`LSUIElement` 隐藏 Dock 图标
+- 菜单栏用 `NSStatusItem`，`LSUIElement` 隐藏 Dock 图标
 - 镜像开关走 `CGBeginDisplayConfiguration` → `CGConfigureDisplayMirrorOfDisplay` → `CGCompleteDisplayConfiguration`（`.permanently`，重启后仍生效）
+- 联动广播走 `SO_BROADCAST` 的 UDP `sendto`，同时补发一份到 `127.0.0.1`（Windows 装在虚拟机里也能收到）
 
 ---
 

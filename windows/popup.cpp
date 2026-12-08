@@ -120,9 +120,13 @@ static WCHAR     g_curName[64] = L"未响应";
 // 多显示器选择（只在 monCount > 1 时出现）
 static PopupItem g_mons[4];
 static int       g_monCount = 0;
+static BOOL      g_restorePending = FALSE;
+static BOOL      g_pickMode = FALSE;   // TRUE = 只挑端口（用于改名），不切换
+static DWORD     g_selfCode = 0;       // 本机端口，滑块上标个小圆点
 static int       g_monSel = 0;
 static int       g_monHover = -1;
 static RectF     g_chipRc[4];
+static BOOL      g_showMons = FALSE;   // 本帧是否真的画了显示器选择条
 
 static HWND  g_popup = NULL;
 static HWND  g_owner = NULL;
@@ -190,6 +194,13 @@ static void BuildRows(BOOL autostart) {
     r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
     r->kind = RK_SEP;
 
+    // 改名模式：只给端口滑块，别的都不要
+    if (g_pickMode) {
+        r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
+        r->kind = RK_SEG; r->enabled = TRUE;
+        return;
+    }
+
     if (g_monCount > 1) {
         r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
         r->kind = RK_MONS; r->enabled = TRUE;
@@ -201,6 +212,18 @@ static void BuildRows(BOOL autostart) {
     r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
     r->kind = RK_SEP;
 
+    // 之前把某块屏摘掉了，给一个手动恢复入口
+    if (g_restorePending) {
+        r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
+        r->kind = RK_FOOTER; r->id = ID_RESTORE;
+        wcscpy(r->text, L"恢复屏幕");
+        wcscpy(r->glyph, L"\xE7E8");
+        r->enabled = TRUE;
+
+        r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
+        r->kind = RK_SEP;
+    }
+
     r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
     r->kind = RK_FOOTER; r->id = ID_AUTOSTART;
     wcscpy(r->text, L"开机自动启动");
@@ -210,6 +233,28 @@ static void BuildRows(BOOL autostart) {
 
     r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
     r->kind = RK_SEP;
+
+    // 改名：显示器名一个入口，端口名一个入口
+    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
+    r->kind = RK_FOOTER; r->id = ID_RENAME_MON;
+    wcscpy(r->text, L"重命名显示器");
+    wcscpy(r->glyph, L"\xE8AC");
+    r->enabled = TRUE;
+
+    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
+    r->kind = RK_FOOTER; r->id = ID_RENAME_IN;
+    wcscpy(r->text, L"重命名输入源");
+    wcscpy(r->glyph, L"\xE8AC");
+    r->enabled = TRUE;
+
+    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
+    r->kind = RK_SEP;
+
+    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
+    r->kind = RK_FOOTER; r->id = ID_EDITCFG;
+    wcscpy(r->text, L"编辑配置文件");
+    wcscpy(r->glyph, L"\xE70F");
+    r->enabled = TRUE;
 
     r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
     r->kind = RK_FOOTER; r->id = ID_ABOUT;
@@ -225,6 +270,8 @@ static void BuildRows(BOOL autostart) {
 }
 
 static void Layout(void) {
+    g_showMons = FALSE;
+    for (int k = 0; k < 4; k++) g_chipRc[k] = RectF(0, 0, 0, 0);
     float y = (float)PAD_V;
     for (int i = 0; i < g_rowCount; i++) {
         Row *r = &g_rows[i];
@@ -240,6 +287,7 @@ static void Layout(void) {
         r->rc.Height = h;
         y += h;
         if (r->kind == RK_MONS && g_monCount > 0) {
+            g_showMons = TRUE;
             const float chipH = 30, gap = 6;
             float cw = (r->rc.Width - gap * (g_monCount - 1)) / g_monCount;
             float y0 = r->rc.Y + (r->rc.Height - chipH) / 2;
@@ -358,6 +406,15 @@ static void Render(void) {
             if (r->kind != RK_HEADER) continue;
             RectF rc = r->rc;
 
+            if (g_pickMode) {
+                DrawText2(g, L"给哪个端口改名？", &fLabel, RectF(rc.X + 10, rc.Y, 140, rc.Height),
+                          g_theme.textFaint, StringAlignmentNear);
+                DrawText2(g, (g_monCount > 0 && g_monSel < g_monCount) ? g_mons[g_monSel].shortName : L"",
+                          &fValue, RectF(rc.X, rc.Y, rc.Width - 12, rc.Height),
+                          g_theme.textMain, StringAlignmentFar);
+                break;
+            }
+
             DrawText2(g, L"当前输入", &fLabel, RectF(rc.X + 10, rc.Y, 90, rc.Height),
                       g_theme.textFaint, StringAlignmentNear);
 
@@ -373,7 +430,7 @@ static void Render(void) {
         }
 
         // 显示器选择（多屏时）
-        if (g_monCount > 1) {
+        if (g_showMons) {
             Color ac = g_theme.accentText;
             for (int k = 0; k < g_monCount; k++) {
                 BOOL on = (k == g_monSel);
@@ -419,6 +476,15 @@ static void Render(void) {
                 DrawText2(g, g_segs[i].shortName[0] ? g_segs[i].shortName : g_segs[i].label,
                           on ? &fSegOn : &fSeg, sr,
                           on ? g_theme.onAccent : g_theme.textSub, StringAlignmentCenter);
+
+                // 本机接的那一路：右上角点一个点，一眼看出"这台电脑在哪"
+                if (g_selfCode && g_segs[i].code == g_selfCode) {
+                    Color dc = on ? g_theme.onAccent : g_theme.accentText;
+                    SolidBrush db(dc);
+                    float dx = SegX(i) + g_segW - 9;
+                    float dy = g_track.Y + 9;
+                    g.FillEllipse(&db, (REAL)dx, (REAL)dy, (REAL)5, (REAL)5);
+                }
             }
         }
 
@@ -574,6 +640,11 @@ static void ChooseRow(int idx) {
 
 static void ChooseSeg(int idx) {
     if (idx < 0 || idx >= g_segCount) return;
+    if (g_pickMode) {
+        PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_RENAME_BASE + idx), 0);
+        DestroyWindow(g_popup);
+        return;
+    }
     if (idx == g_selSeg) {
         // 点的是当前输入，没必要动
         PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_INPUT_BASE + idx), 0);
@@ -610,6 +681,17 @@ static LRESULT CALLBACK popupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         int seg = HitSeg(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         if (seg >= 0) { ChooseSeg(seg); return 0; }
         ChooseRow(HitRow(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)));
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        // 右键端口 = 给这个端口改名，不用先翻菜单
+        int seg = HitSeg(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (seg >= 0) {
+            PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_RENAME_BASE + seg), 0);
+            DestroyWindow(g_popup);
+            return 0;
+        }
+        DestroyWindow(g_popup);
         return 0;
     }
     case WM_TIMER:
@@ -673,7 +755,8 @@ extern "C" void PopupShow(HWND owner, POINT pt,
                           const PopupItem *mons, int monCount, int monSel,
                           const PopupItem *items, int itemCount,
                           DWORD curCode, BOOL curOk,
-                          BOOL autostart) {
+                          BOOL autostart, BOOL restorePending, BOOL pickMode,
+                          DWORD selfCode) {
     EnsureClass();
     if (g_popup) { DestroyWindow(g_popup); g_popup = NULL; }
 
@@ -681,6 +764,9 @@ extern "C" void PopupShow(HWND owner, POINT pt,
     g_hoverRow = -1;
     g_monHover = -1;
     g_pendingSeg = -1;
+    g_restorePending = restorePending;
+    g_pickMode = pickMode;
+    g_selfCode = selfCode;
 
     g_monCount = monCount > 4 ? 4 : (monCount < 0 ? 0 : monCount);
     for (int i = 0; i < g_monCount; i++) g_mons[i] = mons[i];
@@ -752,4 +838,18 @@ extern "C" void PopupShow(HWND owner, POINT pt,
 
     SetForegroundWindow(g_popup);
     SetFocus(g_popup);
+}
+
+// ---------------- 主题导出（给重命名小窗用） ----------------
+extern "C" void PopupGetTheme(UiTheme *t) {
+    EnsureClass();
+    t->dark = g_theme.dark;
+    t->panel       = RGB(g_theme.panelBottom.GetR(), g_theme.panelBottom.GetG(), g_theme.panelBottom.GetB());
+    t->border      = RGB(g_theme.dark ? 62 : 205, g_theme.dark ? 63 : 205, g_theme.dark ? 70 : 212);
+    t->textMain    = RGB(g_theme.textMain.GetR(), g_theme.textMain.GetG(), g_theme.textMain.GetB());
+    t->textSub     = RGB(g_theme.textSub.GetR(), g_theme.textSub.GetG(), g_theme.textSub.GetB());
+    t->accent      = RGB(g_theme.segActive.GetR(), g_theme.segActive.GetG(), g_theme.segActive.GetB());
+    t->onAccent    = RGB(g_theme.onAccent.GetR(), g_theme.onAccent.GetG(), g_theme.onAccent.GetB());
+    t->field       = g_theme.dark ? RGB(32, 33, 39) : RGB(255, 255, 255);
+    t->fieldBorder = g_theme.dark ? RGB(74, 75, 84) : RGB(200, 200, 206);
 }

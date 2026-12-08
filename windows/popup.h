@@ -6,12 +6,19 @@ extern "C" {
 #endif
 
 // 弹窗选择结果：wParam = 命令 id（0 表示取消）
-//   ID_INPUT_BASE + n  → 第 n 个输入源
-//   ID_MON_BASE   + n  → 第 n 台显示器
+//   ID_INPUT_BASE  + n  → 第 n 个输入源
+//   ID_MON_BASE    + n  → 第 n 台显示器
+//   ID_RENAME_BASE + n  → 给第 n 个输入源改名（右键端口 / 改名模式）
 #define WM_POPUP_RESULT (WM_APP + 4)
 
-#define ID_INPUT_BASE 1000
-#define ID_MON_BASE   3000
+#define ID_INPUT_BASE   1000
+#define ID_MON_BASE     3000
+#define ID_RENAME_BASE  4000
+
+#define ID_RESTORE    2006   // 把之前摘掉的屏幕恢复回来
+#define ID_EDITCFG    2007   // 打开 inputs.ini 编辑
+#define ID_RENAME_MON 2008   // 给当前显示器改名
+#define ID_RENAME_IN  2009   // 进入"选择要改名的端口"模式
 
 typedef struct {
     DWORD code;
@@ -20,13 +27,24 @@ typedef struct {
 } PopupItem;
 
 // mons 为多显示器列表（monCount > 1 时面板上会多出一行显示器选择）
+// pickMode = TRUE 时面板只留端口滑块，点一下就返回 ID_RENAME_BASE+n
 void PopupShow(HWND owner, POINT pt,
                const PopupItem *mons, int monCount, int monSel,
                const PopupItem *items, int itemCount,
                DWORD curCode, BOOL curOk,
-               BOOL autostart);
+               BOOL autostart, BOOL restorePending, BOOL pickMode,
+               DWORD selfCode);   // 本机接的端口，滑块上会打个点；0 = 未知
 
 void PopupDismiss(void);
+
+// 供其它自绘窗口复用同一套配色
+typedef struct {
+    BOOL     dark;
+    COLORREF panel, border, textMain, textSub, accent, onAccent;
+    COLORREF field, fieldBorder;
+} UiTheme;
+
+void PopupGetTheme(UiTheme *t);
 
 #ifdef __cplusplus
 }

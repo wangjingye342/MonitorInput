@@ -7,10 +7,14 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
 #include <wchar.h>
 #include "popup.h"
+#include "renamebox.h"
+#include "display.h"
+#include "link.h"
 
 #define APP_TITLE       L"显示器输入源切换"
 #define APP_REG_NAME    L"MonitorInputSwitcher"
@@ -53,6 +57,7 @@ typedef struct { DWORD code; WCHAR label[48]; WCHAR shortName[24]; } INPUT_ITEM;
 typedef struct {
     WCHAR key[32];      // 型号码：DeviceID "MONITOR\XXXX\{...}\0000" 里的 XXXX
     WCHAR name[64];     // 面板上显示的名字
+    WCHAR devName[64];  // \\.\DISPLAYn，显示拓扑操作用
     HMONITOR hmon;
     RECT  rc;
 } MON_INFO;
@@ -60,6 +65,8 @@ typedef struct {
 typedef struct {
     WCHAR key[32];      // 配置段名
     WCHAR name[64];     // 段里的 name=
+    DWORD selfPort;     // 段里的 self=：本机接在哪路输入
+    BOOL  hasSelf;
     INPUT_ITEM items[8];
     int itemCount;
 } MON_CFG;
@@ -79,6 +86,13 @@ static WCHAR  g_monitorMatch[64] = L"";
 static BOOL   g_reopen = FALSE;        // 切换显示器后自动重新弹出面板
 static POINT  g_anchor = {0, 0};       // 面板锚点（首次点击时的光标位置）
 static BOOL   g_hasAnchor = FALSE;     // 为 TRUE 时重开面板沿用 g_anchor
+
+static BOOL   g_autoHide = TRUE;       // 切走后是否把该屏幕从桌面摘掉
+static int    g_linkPort = LINK_DEFAULT_PORT;   // 联动 UDP 端口
+static DWORD  g_defSelf = 0;           // [*] 段的 self=
+static BOOL   g_hasDefSelf = FALSE;
+static BOOL   g_pickMode = FALSE;      // TRUE = 面板只用来挑端口（改名用）
+static DWORD  g_hiddenSelfPort = 0;    // 挂起时本机端口，联动恢复时用来判断对方是否切回了本机
 
 static HWND   g_hwnd;
 static HICON  g_icon;
@@ -113,6 +127,11 @@ static void dbglog(const char *fmt, ...) {
 }
 
 static int itemsFor(int monIdx, INPUT_ITEM **out);   // 前置声明，定义在下面
+static void saveSelfPort(const WCHAR *key, DWORD port);
+static BOOL loadSelfPort(const WCHAR *key, DWORD *out);
+static void loadConfig(void);
+static void nameMonitors(void);
+static void showMenu(void);
 
 static const WCHAR *labelOf(DWORD code) {
     INPUT_ITEM *its = NULL;
@@ -151,6 +170,8 @@ static BOOL CALLBACK monScanCB(HMONITOR h, HDC dc, LPRECT r, LPARAM p) {
     mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(h, (LPMONITORINFO)&mi)) {
         m->rc = mi.rcMonitor;
+        wcsncpy(m->devName, mi.szDevice, 63);
+        m->devName[63] = 0;
         DISPLAY_DEVICEW dd;
         dd.cb = sizeof(dd);
         if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0))
@@ -207,6 +228,17 @@ static int itemsFor(int monIdx, INPUT_ITEM **out) {
     }
     *out = g_defItems;
     return g_defCount;
+}
+
+// 本机接在哪一路输入：配置 self= > 自动识别的注册表值 > [*] 的 self=
+static DWORD selfPortFor(int monIdx) {
+    if (monIdx >= 0 && monIdx < g_monTotal) {
+        MON_CFG *c = findCfg(g_mons[monIdx].key);
+        if (c && c->hasSelf) return c->selfPort;
+        DWORD v = 0;
+        if (loadSelfPort(g_mons[monIdx].key, &v)) return v;
+    }
+    return g_hasDefSelf ? g_defSelf : 0;
 }
 
 static void releaseMonitor(void) {
@@ -318,6 +350,34 @@ static DWORD WINAPI workerProc(LPVOID unused) {
         BOOL ok = readSelected(&cur);
 
         if (didSwitch) dbglog("切换后回读 ok=%d 值=0x%02lX", ok, cur);
+
+        // 配置里没写 self= 时，用第一次读到的输入源当"本机端口"并记住
+        if (ok && !didSwitch && selfPortFor(g_monSel) == 0 &&
+            g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0]) {
+            saveSelfPort(g_mons[g_monSel].key, cur);
+            dbglog("自动识别本机端口 0x%02lX（显示器 %d）", cur, g_monSel + 1);
+        }
+
+        // 切到「不是本机」的端口后，把这块屏从桌面拓扑里摘掉。
+        // 否则 Windows 仍会往那块看不见的屏上扩展，窗口就丢了。
+        if (didSwitch && g_autoHide) {
+            DWORD self = selfPortFor(g_monSel);
+            if (self && want != self) {
+                WCHAR dev[64];
+                wcsncpy(dev, g_mons[g_monSel].devName, 63);
+                dev[63] = 0;
+                releaseMonitor();
+                if (Disp_Hide(dev)) {
+                    char nb[128] = "";
+                    WideCharToMultiByte(CP_UTF8, 0, dev, -1, nb, 127, NULL, NULL);
+                    dbglog("已挂起 %s（切到 0x%02lX，本机是 0x%02lX）", nb, want, self);
+                    ok = FALSE;
+                    scanMonitors();      // 该屏已不在，重新枚举
+                } else {
+                    dbglog("挂起失败：%s", dev[0] ? "SetDisplayConfig 拒绝" : "无输出名");
+                }
+            }
+        }
 
         EnterCriticalSection(&g_cs);
         g_curOk = ok;
@@ -534,10 +594,33 @@ static void writeDefaultConfig(const WCHAR *path) {
         ";\r\n"
         "; [*] 是所有显示器的默认值；每台显示器还可以有自己的段，段名是\r\n"
         "; DeviceID 里 MONITOR\\XXXX 的 XXXX（本文件已按检测结果生成好）。\r\n"
-        "; 每行格式：输入源代码(十六进制)=全名|短名，短名显示在滑块上，可省略。\r\n"
-        "; name= 给显示器起个名字，会出现在面板顶部的选择条上。\r\n"
+        ";\r\n"
+        "; 每行格式：输入源代码(十六进制)=全名|短名\r\n"
+        ";   全名用在面板顶部，短名显示在滑块上（滑块很窄，建议不超过 5 个字符）\r\n"
+        ";   例如把 10 改成 10=Windows 主机|Win，切换时点「Win」就行，不用记端口\r\n"
+        ";\r\n"
+        "; name=   给显示器起个名字，会出现在面板的显示器选择条上\r\n"
+        ";         （也可以直接在面板里点「重命名显示器」改）\r\n"
+        "; self=   本机接在这块屏的哪一路输入（十六进制）。切到别的输入时，\r\n"
+        ";         程序会把这块屏从桌面摘掉，避免窗口跑到看不见的地方\r\n"
+        ";         留空 = 不自动摘（只切换输入源）\r\n"
+        ";         （不填也行：切过一次之后程序会自己记住本机端口）\r\n"
+        ";\r\n"
+        "; autohide=1  切走后自动摘掉屏幕（默认 1）；0 = 关闭此行为\r\n"
+        "; port=47823  局域网联动端口，需与 Mac 端一致\r\n"
+        ";             联动：Mac 切回本机端口前会广播一个 UDP 包，\r\n"
+        ";             本程序收到后把摘掉的屏恢复成原来的样子（含排布）\r\n"
+        ";             收不到就检查 Windows 防火墙有没有放通 UDP 47823\r\n"
+        ";\r\n"
+        "; 想改端口名（比如把 10 显示成「Windows 主机」）：\r\n"
+        ";   面板里点「重命名输入源」，或者直接右键滑块上的那个端口\r\n"
+        ";   也可以手改下面的 10=全名|短名，短名是滑块上显示的字\r\n"
+        ";\r\n"
         "; 改完保存后重启本程序即可生效。\r\n"
-        "\r\n[*]\r\n");
+        "\r\n[*]\r\n"
+        "; self=10\r\n"
+        "; autohide=1\r\n"
+        "; port=47823\r\n");
     strcat(out, STD_BODY);
 
     for (int i = 0; i < g_monTotal; i++) {
@@ -638,6 +721,19 @@ static void loadConfig(void) {
                             MultiByteToWideChar(CP_UTF8, 0, v, -1, cur->name, 64);
                             cur->name[63] = 0;
                         }
+                    } else if (!_stricmp(k, "self")) {
+                        // 本机接在哪一路输入。切走时据此判断"是不是离开本机了"
+                        char *endp = NULL;
+                        unsigned long c = strtoul(v, &endp, 16);
+                        if (endp && endp != v && c <= 0xFF) {
+                            if (cur) { cur->selfPort = (DWORD)c; cur->hasSelf = TRUE; }
+                            else     { g_defSelf = (DWORD)c; g_hasDefSelf = TRUE; }
+                        }
+                    } else if (!_stricmp(k, "autohide")) {
+                        g_autoHide = !(v[0] == '0' || !_stricmp(v, "off") || !_stricmp(v, "false"));
+                    } else if (!_stricmp(k, "port")) {
+                        int p = atoi(v);
+                        if (p > 0 && p <= 65535) g_linkPort = p;
                     } else if (!_stricmp(k, "monitor")) {
                         // 旧版写法，保留兼容：指定优先选中的型号关键字
                         MultiByteToWideChar(CP_UTF8, 0, v, -1, g_monitorMatch, 64);
@@ -665,6 +761,282 @@ static void doSet(DWORD code) {
     SetEvent(g_evtWork);
 }
 
+// ---------------- 就地改配置（改名用，注释与其它行原样保留） ----------------
+typedef struct { char *data; int len; int cap; } INIBUF;
+
+static BOOL iniReserve(INIBUF *b, int need) {
+    if (need <= b->cap) return TRUE;
+    int cap = b->cap ? b->cap : 512;
+    while (cap < need) cap *= 2;
+    char *p = (char *)realloc(b->data, cap);
+    if (!p) return FALSE;
+    b->data = p; b->cap = cap;
+    return TRUE;
+}
+
+static BOOL iniLoad(INIBUF *b) {
+    ZeroMemory(b, sizeof(*b));
+    WCHAR path[MAX_PATH];
+    wcsncpy(path, g_exePath, MAX_PATH - 1);
+    path[MAX_PATH - 1] = 0;
+    WCHAR *slash = wcsrchr(path, L'\\');
+    if (slash) slash[1] = 0; else wcscat(path, L"\\");
+    wcscat(path, L"inputs.ini");
+
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD sz = GetFileSize(h, NULL);
+    if (sz == INVALID_FILE_SIZE || sz > 512 * 1024) { CloseHandle(h); return FALSE; }
+    if (!iniReserve(b, (int)sz + 1)) { CloseHandle(h); return FALSE; }
+    DWORD rd = 0;
+    ReadFile(h, b->data, sz, &rd, NULL);
+    CloseHandle(h);
+    b->len = (int)rd;
+    b->data[b->len] = 0;
+    return TRUE;
+}
+
+static BOOL iniSave(INIBUF *b) {
+    WCHAR path[MAX_PATH];
+    wcsncpy(path, g_exePath, MAX_PATH - 1);
+    path[MAX_PATH - 1] = 0;
+    WCHAR *slash = wcsrchr(path, L'\\');
+    if (slash) slash[1] = 0; else wcscat(path, L"\\");
+    wcscat(path, L"inputs.ini");
+
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(h, b->data, (DWORD)b->len, &wr, NULL) && (int)wr == b->len;
+    CloseHandle(h);
+    return ok;
+}
+
+static void iniFree(INIBUF *b) { if (b->data) free(b->data); b->data = NULL; b->len = b->cap = 0; }
+
+static int iniLineEnd(const char *d, int len, int pos) {
+    while (pos < len && d[pos] != '\r' && d[pos] != '\n') pos++;
+    return pos;
+}
+
+static int iniNextLine(const char *d, int len, int pos) {
+    pos = iniLineEnd(d, len, pos);
+    while (pos < len && (d[pos] == '\r' || d[pos] == '\n')) pos++;
+    return pos;
+}
+
+// 找 [key] 段：*bodyStart 是段头下一行的起点，*bodyEnd 是下一个段头（或文件尾）
+static BOOL iniFindSection(const INIBUF *b, const char *key, int *bodyStart, int *bodyEnd) {
+    int klen = (int)strlen(key);
+    int pos = 0, found = 0;
+    *bodyStart = *bodyEnd = -1;
+    while (pos < b->len) {
+        int le = iniLineEnd(b->data, b->len, pos);
+        int p = pos;
+        while (p < le && (b->data[p] == ' ' || b->data[p] == '\t')) p++;
+        if (p < le && b->data[p] == '[') {
+            if (found) { *bodyEnd = pos; return TRUE; }
+            int ns = p + 1, ne = le;
+            while (ne > ns && (b->data[ne - 1] == ' ' || b->data[ne - 1] == '\t' ||
+                               b->data[ne - 1] == ']')) ne--;
+            if (ne - ns == klen && !_strnicmp(b->data + ns, key, klen)) {
+                found = 1;
+                *bodyStart = iniNextLine(b->data, b->len, pos);
+            }
+        }
+        pos = iniNextLine(b->data, b->len, pos);
+    }
+    if (found) { *bodyEnd = b->len; return TRUE; }
+    return FALSE;
+}
+
+// 用 text 替换 [from, to)
+static BOOL iniReplace(INIBUF *b, int from, int to, const char *text) {
+    int tl = (int)strlen(text);
+    int newLen = b->len - (to - from) + tl;
+    if (!iniReserve(b, newLen + 1)) return FALSE;
+    memmove(b->data + from + tl, b->data + to, b->len - to);
+    memcpy(b->data + from, text, tl);
+    b->len = newLen;
+    b->data[b->len] = 0;
+    return TRUE;
+}
+
+// 把段里以 prefix 开头的行整行换成 newLine；段里没有就插在段头后面
+static BOOL iniSetInSection(INIBUF *b, const char *key, const char *prefix, const char *newLine) {
+    int s, e;
+    if (!iniFindSection(b, key, &s, &e)) return FALSE;
+    int plen = (int)strlen(prefix);
+    int pos = s;
+    while (pos < e) {
+        int le = iniLineEnd(b->data, b->len, pos);
+        int p = pos;
+        while (p < le && (b->data[p] == ' ' || b->data[p] == '\t')) p++;
+        if (le - p >= plen && !_strnicmp(b->data + p, prefix, plen))
+            return iniReplace(b, pos, le, newLine);
+        pos = iniNextLine(b->data, b->len, pos);
+    }
+    char ins[512];
+    snprintf(ins, sizeof(ins), "%s\r\n", newLine);
+    return iniReplace(b, s, s, ins);
+}
+
+// 给显示器写 name=
+static BOOL cfgSetName(const WCHAR *key, const WCHAR *name) {
+    if (!key || !key[0] || !name || !name[0]) return FALSE;
+    char k[64] = "", v[192] = "", line[256];
+    WideCharToMultiByte(CP_UTF8, 0, key, -1, k, 64, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, name, -1, v, 192, NULL, NULL);
+    snprintf(line, sizeof(line), "name=%s", v);
+
+    INIBUF b;
+    if (!iniLoad(&b)) return FALSE;
+    BOOL ok = iniSetInSection(&b, k, "name=", line) && iniSave(&b);
+    iniFree(&b);
+    return ok;
+}
+
+// 给某一路输入写 code=名字|短名（段里原本没有这一行时，把整份列表补进去）
+static BOOL cfgSetItem(const WCHAR *key, const INPUT_ITEM *items, int n, int idx, const WCHAR *name) {
+    if (!key || !key[0] || !name || !name[0]) return FALSE;
+    char k[64] = "", v[192] = "";
+    WideCharToMultiByte(CP_UTF8, 0, key, -1, k, 64, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, name, -1, v, 192, NULL, NULL);
+
+    char prefix[8], line[256];
+    snprintf(prefix, sizeof(prefix), "%02lX=", (unsigned long)items[idx].code);
+    snprintf(line, sizeof(line), "%s%s|%s", prefix, v, v);
+
+    INIBUF b;
+    if (!iniLoad(&b)) return FALSE;
+    BOOL ok = FALSE;
+
+    int s, e;
+    if (iniFindSection(&b, k, &s, &e)) {
+        // 先看段里有没有这一路
+        BOOL hit = FALSE;
+        int pos = s;
+        while (pos < e) {
+            int le = iniLineEnd(b.data, b.len, pos);
+            int p = pos;
+            while (p < le && (b.data[p] == ' ' || b.data[p] == '\t')) p++;
+            if (le - p >= (int)strlen(prefix) && !_strnicmp(b.data + p, prefix, (int)strlen(prefix))) {
+                hit = iniReplace(&b, pos, le, line);
+                break;
+            }
+            pos = iniNextLine(b.data, b.len, pos);
+        }
+        if (!hit) {
+            // 段里一条输入都没有：把完整列表写进去，只把目标那一路换成新名字
+            char block[1536];
+            block[0] = 0;
+            int cnt = 0;
+            for (int i = 0; i < n && i < 8; i++) {
+                char one[192];
+                char lv[96] = "", sv[48] = "";
+                if (i == idx) {
+                    WideCharToMultiByte(CP_UTF8, 0, name, -1, lv, 96, NULL, NULL);
+                    strcpy(sv, lv);
+                } else {
+                    WideCharToMultiByte(CP_UTF8, 0, items[i].label, -1, lv, 96, NULL, NULL);
+                    WideCharToMultiByte(CP_UTF8, 0, items[i].shortName, -1, sv, 48, NULL, NULL);
+                }
+                snprintf(one, sizeof(one), "%02lX=%s|%s\r\n", (unsigned long)items[i].code, lv, sv);
+                if (cnt + (int)strlen(one) < (int)sizeof(block) - 1) { strcat(block, one); cnt += (int)strlen(one); }
+            }
+            ok = iniReplace(&b, s, s, block);
+        } else {
+            ok = TRUE;
+        }
+        if (ok) ok = iniSave(&b);
+    }
+    iniFree(&b);
+    return ok;
+}
+
+static void refreshAfterRename(void) {
+    loadConfig();
+    nameMonitors();
+    refreshIcon();
+}
+
+static void doRenameMonitor(void) {
+    if (g_monSel < 0 || g_monSel >= g_monTotal) return;
+    if (!g_mons[g_monSel].key[0]) {
+        MessageBoxW(g_hwnd, L"这块屏没识别出型号，配置里没有它的段，暂时改不了名。",
+                    APP_TITLE, MB_ICONINFORMATION);
+        return;
+    }
+    WCHAR out[64];
+    if (!RenameBox(g_hwnd, L"重命名显示器",
+                   L"显示在面板顶部，例如「主屏」「竖屏」",
+                   g_mons[g_monSel].name, out, 64)) return;
+    if (cfgSetName(g_mons[g_monSel].key, out)) refreshAfterRename();
+    else MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
+                     APP_TITLE, MB_ICONWARNING);
+}
+
+static void doRenameInput(int idx) {
+    INPUT_ITEM *its = NULL;
+    int n = itemsFor(g_monSel, &its);
+    if (idx < 0 || idx >= n) return;
+    if (!g_mons[g_monSel].key[0]) {
+        MessageBoxW(g_hwnd, L"这块屏没识别出型号，配置里没有它的段，暂时改不了名。",
+                    APP_TITLE, MB_ICONINFORMATION);
+        return;
+    }
+    WCHAR out[24];
+    if (!RenameBox(g_hwnd, L"重命名输入源",
+                   L"同时用于标题和滑块，建议 6 字以内",
+                   its[idx].shortName, out, 24)) return;
+    if (cfgSetItem(g_mons[g_monSel].key, its, n, idx, out)) refreshAfterRename();
+    else MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
+                     APP_TITLE, MB_ICONWARNING);
+}
+
+// 用记事本打开 inputs.ini（改名、改端口、设 self 都在这里）
+static void openConfigFile(void) {
+    WCHAR path[MAX_PATH];
+    wcsncpy(path, g_exePath, MAX_PATH - 1);
+    path[MAX_PATH - 1] = 0;
+    WCHAR *slash = wcsrchr(path, L'\\');
+    if (slash) slash[1] = 0; else wcscat(path, L"\\");
+    wcscat(path, L"inputs.ini");
+
+    ShellExecuteW(NULL, L"open", L"notepad.exe", path, NULL, SW_SHOWNORMAL);
+}
+
+// 把之前摘掉的屏幕恢复回来，并重新枚举显示器
+static void doRestore(void) {    BOOL did = Disp_IsHidden() ? Disp_Restore() : Disp_RecoverIfNeeded();
+    g_hiddenSelfPort = 0;
+    if (did) {
+        dbglog("屏幕已恢复");
+        InterlockedExchange(&g_rescan, 1);
+        SetEvent(g_evtWork);
+    } else {
+        dbglog("屏幕恢复失败");
+    }
+}
+
+// 联动线程回调：Mac 切回本机端口前广播，收到就恢复
+static void onLinkRestore(unsigned int port) {
+    if (!Disp_Pending()) return;      // 本机没挂起任何屏，不用理会
+
+    // 报文里的目标端口不是本机端口，说明对方切到别的设备去了，别把屏恢复出来
+    if (port && g_hiddenSelfPort && (DWORD)port != g_hiddenSelfPort) {
+        dbglog("联动：目标端口 0x%02X 不是本机 0x%02X，忽略", port, (unsigned)g_hiddenSelfPort);
+        return;
+    }
+
+    BOOL did = Disp_IsHidden() ? Disp_Restore() : Disp_RecoverIfNeeded();
+    if (!did) return;
+    g_hiddenSelfPort = 0;
+    dbglog("收到联动恢复请求，屏幕已恢复");
+    InterlockedExchange(&g_rescan, 1);
+    SetEvent(g_evtWork);
+    if (g_hwnd) PostMessageW(g_hwnd, WM_DONE, 0, 0);
+}
+
 static void showAbout(void) {
     WCHAR msg[768];
     EnterCriticalSection(&g_cs);
@@ -690,8 +1062,7 @@ static void showAbout(void) {
 }
 
 // 记住上次选的是哪台显示器（按型号码记，拔插/换口也不会错）
-static void saveSelected(void) {
-    HKEY k;
+static void saveSelected(void) {    HKEY k;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\MonitorInputSwitcher",
                         0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS) return;
     if (g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0])
@@ -711,6 +1082,33 @@ static void restoreSelected(void) {
             if (!_wcsicmp(g_mons[i].key, key)) { g_monSel = i; break; }
     }
     RegCloseKey(k);
+}
+
+// 本机端口自动识别：配置里没写 self= 时，把第一次读到的当前输入记下来，
+// 之后就知道"切到别的端口 = 离开了本机"。存在注册表，不污染配置文件。
+static void saveSelfPort(const WCHAR *key, DWORD port) {
+    if (!key || !key[0]) return;
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\MonitorInputSwitcher",
+                        0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS) return;
+    WCHAR name[48];
+    swprintf(name, 48, L"Self_%s", key);
+    RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE *)&port, sizeof(port));
+    RegCloseKey(k);
+}
+
+static BOOL loadSelfPort(const WCHAR *key, DWORD *out) {
+    if (!key || !key[0]) return FALSE;
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\MonitorInputSwitcher",
+                      0, KEY_READ, &k) != ERROR_SUCCESS) return FALSE;
+    WCHAR name[48];
+    swprintf(name, 48, L"Self_%s", key);
+    DWORD v = 0, sz = sizeof(v), t = 0;
+    BOOL ok = RegQueryValueExW(k, name, NULL, &t, (LPBYTE)&v, &sz) == ERROR_SUCCESS;
+    RegCloseKey(k);
+    if (ok) *out = v;
+    return ok;
 }
 
 static void showMenu(void) {
@@ -755,7 +1153,9 @@ static void showMenu(void) {
         g_hasAnchor = TRUE;
     }
     SetForegroundWindow(g_hwnd);
-    PopupShow(g_hwnd, pt, mons, mn, g_monSel, items, n, cur, ok, autostartEnabled());
+    PopupShow(g_hwnd, pt, mons, mn, g_monSel, items, n, cur, ok,
+              autostartEnabled(), Disp_IsHidden(), g_pickMode,
+              selfPortFor(g_monSel));
 }
 
 static void handleCommand(int id) {
@@ -786,6 +1186,19 @@ static void handleCommand(int id) {
     } else if (id == ID_RESCAN) {
         InterlockedExchange(&g_rescan, 1);
         SetEvent(g_evtWork);
+    } else if (id == ID_RESTORE) {
+        doRestore();
+    } else if (id >= ID_RENAME_BASE && id < ID_RENAME_BASE + n) {
+        doRenameInput(id - ID_RENAME_BASE);
+    } else if (id == ID_RENAME_MON) {
+        doRenameMonitor();
+    } else if (id == ID_RENAME_IN) {
+        // 复用面板挑端口：pickMode 下点一下就回来改名，不再走切换
+        g_pickMode = TRUE;
+        showMenu();
+        g_pickMode = FALSE;
+    } else if (id == ID_EDITCFG) {
+        openConfigFile();
     } else if (id == ID_AUTOSTART) {
         setAutostart(!autostartEnabled());
     } else if (id == ID_ABOUT) {
@@ -907,6 +1320,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     }
     if (argv) LocalFree(argv);
 
+    // 命令行：--hide \\.\DISPLAY12 / --show  （把某块屏摘掉 / 恢复）
+    argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && argc >= 2) {
+        if (!_wcsicmp(argv[1], L"--hide") && argc >= 3) {
+            BOOL ok = Disp_Hide(argv[2]);
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
+        if (!_wcsicmp(argv[1], L"--show")) {
+            BOOL ok = Disp_Restore() || Disp_RecoverIfNeeded();
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
+    }
+    if (argv) LocalFree(argv);
+
     enableDpi();
 
     HANDLE mutex = CreateMutexW(NULL, TRUE, L"Local\\MonitorInputSwitcher_Instance");
@@ -918,8 +1347,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     }
 
     InitializeCriticalSection(&g_cs);
+    // 上次挂起后没恢复（崩溃 / 被强杀 / 重启），这里先补上
+    Disp_RecoverIfNeeded();
     scanMonitors();      // 先枚举显示器，默认配置文件才能按实际设备生成
     loadConfig();
+    nameMonitors();      // 配置里读过 name= 之后再套一次名字（scanMonitors 时配置还没读）
     restoreSelected();
 
     WNDCLASSEXW wc;
@@ -953,6 +1385,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
 
     g_evtWork = CreateEventW(NULL, FALSE, TRUE, NULL);
     CreateThread(NULL, 0, workerProc, NULL, 0, NULL);
+
+    // 局域网联动：Mac 切回本机端口前会广播 RESTORE，收到就把屏幕恢复
+    if (!Link_Start(g_linkPort, onLinkRestore))
+        dbglog("联动监听启动失败（端口 %d 可能被占用或被防火墙拦截）", g_linkPort);
+    else
+        dbglog("联动监听已启动，端口 %d", g_linkPort);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {

@@ -1,0 +1,246 @@
+// display.c — 显示器挂起 / 恢复
+//
+// 思路：
+//   显示器切到别的输入源后，Windows 仍然认为它连着，桌面继续扩展过去，
+//   窗口就跑到看不见的地方了。这里用 SetDisplayConfig 把该输出从
+//   拓扑里摘掉（等于"关掉这块屏"），并把摘之前的完整路径/模式存下来，
+//   之后原样还原——分辨率、位置、旋转、刷新率、主屏关系一个不差。
+//
+// 注意：只把 *活动路径* 交给 SetDisplayConfig，不要把 QDC_ALL_PATHS
+// 返回的一大堆未激活路径一起塞进去，否则容易 ERROR_INVALID_PARAMETER。
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <wchar.h>
+#include <string.h>
+#include "display.h"
+
+static DISPLAYCONFIG_PATH_INFO g_origActive[16];
+static UINT32 g_nOrigActive = 0;
+
+static DISPLAYCONFIG_MODE_INFO *g_origModes = NULL;
+static UINT32 g_nOrigModes = 0;
+
+static BOOL   g_hidden = FALSE;
+static WCHAR  g_hiddenName[64] = L"";
+
+// ---------------- 快照落盘 ----------------
+//
+// 只在内存里存快照是不够的：程序崩了 / 被任务管理器杀掉 / 用户重启，
+// 那块屏就再也回不来（除非手动去显示设置里重新启用）。
+// 所以挂起成功后把快照写到 exe 同目录，下次启动时自动恢复。
+
+typedef struct {
+    char   magic[8];      // "MIHIDE1\0"
+    UINT32 nActive;
+    UINT32 nMode;
+    WCHAR  hiddenName[64];
+} SNAP_HDR;
+
+static void snapPath(WCHAR *out, int cap) {
+    WCHAR exe[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    WCHAR *slash = wcsrchr(exe, L'\\');
+    if (slash) slash[1] = 0; else exe[0] = 0;
+    swprintf(out, (size_t)cap, L"%shidden.dat", exe);
+    out[cap - 1] = 0;
+}
+
+static void saveSnapshotFile(void) {
+    if (g_nOrigActive == 0 || !g_origModes) return;
+    WCHAR path[MAX_PATH];
+    snapPath(path, MAX_PATH);
+
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    SNAP_HDR hdr;
+    ZeroMemory(&hdr, sizeof(hdr));
+    memcpy(hdr.magic, "MIHIDE1", 7);
+    hdr.nActive = g_nOrigActive;
+    hdr.nMode = g_nOrigModes;
+    wcsncpy(hdr.hiddenName, g_hiddenName, 63);
+
+    DWORD wr = 0;
+    WriteFile(h, &hdr, sizeof(hdr), &wr, NULL);
+    WriteFile(h, g_origActive, (DWORD)(g_nOrigActive * sizeof(DISPLAYCONFIG_PATH_INFO)), &wr, NULL);
+    WriteFile(h, g_origModes, (DWORD)(g_nOrigModes * sizeof(DISPLAYCONFIG_MODE_INFO)), &wr, NULL);
+    CloseHandle(h);
+}
+
+static void deleteSnapshotFile(void) {
+    WCHAR path[MAX_PATH];
+    snapPath(path, MAX_PATH);
+    DeleteFileW(path);
+}
+
+// 启动时调用：上次没恢复成功就补上
+BOOL Disp_RecoverIfNeeded(void) {
+    WCHAR path[MAX_PATH];
+    snapPath(path, MAX_PATH);
+
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+
+    SNAP_HDR hdr;
+    DWORD rd = 0;
+    if (!ReadFile(h, &hdr, sizeof(hdr), &rd, NULL) || rd != sizeof(hdr) ||
+        memcmp(hdr.magic, "MIHIDE1", 7) != 0 ||
+        hdr.nActive == 0 || hdr.nActive > 16 || hdr.nMode == 0 || hdr.nMode > 512) {
+        CloseHandle(h);
+        deleteSnapshotFile();
+        return FALSE;
+    }
+
+    UINT32 szPath = hdr.nActive * (UINT32)sizeof(DISPLAYCONFIG_PATH_INFO);
+    UINT32 szMode = hdr.nMode * (UINT32)sizeof(DISPLAYCONFIG_MODE_INFO);
+    DISPLAYCONFIG_PATH_INFO *paths = (DISPLAYCONFIG_PATH_INFO *)malloc(szPath);
+    DISPLAYCONFIG_MODE_INFO *modes = (DISPLAYCONFIG_MODE_INFO *)malloc(szMode);
+    BOOL ok = paths && modes &&
+              ReadFile(h, paths, szPath, &rd, NULL) && rd == szPath &&
+              ReadFile(h, modes, szMode, &rd, NULL) && rd == szMode;
+    CloseHandle(h);
+
+    BOOL done = FALSE;
+    if (ok) {
+        LONG r = SetDisplayConfig(hdr.nActive, paths, hdr.nMode, modes,
+                                  SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+        if (r != ERROR_SUCCESS)
+            r = SetDisplayConfig(0, NULL, 0, NULL, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+        done = (r == ERROR_SUCCESS);
+    }
+    free(paths);
+    free(modes);
+
+    if (done) deleteSnapshotFile();
+    return done;
+}
+
+static void freeSnapshot(void) {
+    free(g_origModes);
+    g_origModes = NULL;
+    g_nOrigModes = 0;
+    g_nOrigActive = 0;
+}
+
+static BOOL queryAll(DISPLAYCONFIG_PATH_INFO **outPaths, UINT32 *outNPath,
+                     DISPLAYCONFIG_MODE_INFO **outModes, UINT32 *outNMode) {
+    UINT32 nPath = 0, nMode = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &nPath, &nMode) != ERROR_SUCCESS) return FALSE;
+
+    DISPLAYCONFIG_PATH_INFO *paths =
+        (DISPLAYCONFIG_PATH_INFO *)calloc(nPath, sizeof(DISPLAYCONFIG_PATH_INFO));
+    DISPLAYCONFIG_MODE_INFO *modes =
+        (DISPLAYCONFIG_MODE_INFO *)calloc(nMode, sizeof(DISPLAYCONFIG_MODE_INFO));
+    if (!paths || !modes) { free(paths); free(modes); return FALSE; }
+
+    LONG r = QueryDisplayConfig(QDC_ALL_PATHS, &nPath, paths, &nMode, modes, NULL);
+    if (r != ERROR_SUCCESS) { free(paths); free(modes); return FALSE; }
+
+    *outPaths = paths;
+    *outNPath = nPath;
+    *outModes = modes;
+    *outNMode = nMode;
+    return TRUE;
+}
+
+static void gdiNameOf(const DISPLAYCONFIG_PATH_INFO *p, WCHAR *out, int cap) {
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME s;
+    ZeroMemory(&s, sizeof(s));
+    s.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    s.header.size = sizeof(s);
+    s.header.adapterId = p->sourceInfo.adapterId;
+    s.header.id = p->sourceInfo.id;
+    out[0] = 0;
+    if (DisplayConfigGetDeviceInfo(&s.header) == ERROR_SUCCESS) {
+        wcsncpy(out, s.viewGdiDeviceName, (size_t)cap - 1);
+        out[cap - 1] = 0;
+    }
+}
+
+BOOL Disp_Hide(const WCHAR *gdiName) {
+    if (!gdiName || !gdiName[0]) return FALSE;
+
+    DISPLAYCONFIG_PATH_INFO *paths = NULL;
+    DISPLAYCONFIG_MODE_INFO *modes = NULL;
+    UINT32 nPath = 0, nMode = 0;
+    if (!queryAll(&paths, &nPath, &modes, &nMode)) return FALSE;
+
+    // 先把当前活动路径存成快照
+    freeSnapshot();
+    for (UINT32 i = 0; i < nPath && g_nOrigActive < 16; i++) {
+        if (paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)
+            g_origActive[g_nOrigActive++] = paths[i];
+    }
+    g_origModes = (DISPLAYCONFIG_MODE_INFO *)calloc(nMode, sizeof(DISPLAYCONFIG_MODE_INFO));
+    if (!g_origModes) { free(paths); free(modes); freeSnapshot(); return FALSE; }
+    memcpy(g_origModes, modes, nMode * sizeof(DISPLAYCONFIG_MODE_INFO));
+    g_nOrigModes = nMode;
+
+    // 目标不在活动集合里就没必要摘
+    BOOL found = FALSE;
+    DISPLAYCONFIG_PATH_INFO keep[16];
+    UINT32 nKeep = 0;
+    for (UINT32 i = 0; i < g_nOrigActive; i++) {
+        WCHAR gdi[64];
+        gdiNameOf(&g_origActive[i], gdi, 64);
+        if (gdi[0] && _wcsicmp(gdi, gdiName) == 0) { found = TRUE; continue; }
+        keep[nKeep++] = g_origActive[i];
+    }
+    if (!found) {
+        free(paths); free(modes); freeSnapshot();
+        return FALSE;
+    }
+
+    LONG r = SetDisplayConfig(nKeep, keep, nMode, modes,
+                              SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+    free(paths);
+    free(modes);
+
+    if (r != ERROR_SUCCESS) { freeSnapshot(); return FALSE; }
+
+    g_hidden = TRUE;
+    wcsncpy(g_hiddenName, gdiName, 63);
+    g_hiddenName[63] = 0;
+    saveSnapshotFile();
+    return TRUE;
+}
+
+BOOL Disp_Restore(void) {
+    if (!g_hidden || g_nOrigActive == 0 || !g_origModes) return FALSE;
+
+    LONG r = SetDisplayConfig(g_nOrigActive, g_origActive, g_nOrigModes, g_origModes,
+                              SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+    if (r != ERROR_SUCCESS) {
+        // 快照失效时的兜底：让 Windows 按数据库里的排布重新扩展
+        r = SetDisplayConfig(0, NULL, 0, NULL, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+    }
+    if (r != ERROR_SUCCESS) return FALSE;
+
+    g_hidden = FALSE;
+    g_hiddenName[0] = 0;
+    freeSnapshot();
+    deleteSnapshotFile();
+    return TRUE;
+}
+
+BOOL Disp_IsHidden(void) { return g_hidden; }
+
+// 内存里有快照，或者磁盘上还有没恢复的快照文件
+BOOL Disp_Pending(void) {
+    if (g_hidden) return TRUE;
+    WCHAR path[MAX_PATH];
+    snapPath(path, MAX_PATH);
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+void Disp_Forget(void) {
+    g_hidden = FALSE;
+    g_hiddenName[0] = 0;
+    freeSnapshot();
+    deleteSnapshotFile();
+}
+
+const WCHAR *Disp_HiddenName(void) { return g_hiddenName; }

@@ -7,17 +7,24 @@ windres app.rc -O coff -o app.res
 if errorlevel 1 goto fail
 
 echo [2/3] 编译 C / C++ 源码...
-gcc -O2 -c tray.c  -o tray.o
+gcc -O2 -c tray.c      -o tray.o
+if errorlevel 1 goto fail
+gcc -O2 -c display.c   -o display.o
+if errorlevel 1 goto fail
+gcc -O2 -c link.c      -o link.o
+if errorlevel 1 goto fail
+gcc -O2 -c renamebox.c -o renamebox.o
 if errorlevel 1 goto fail
 g++ -O2 -c popup.cpp -o popup.o
 if errorlevel 1 goto fail
 
 echo [3/3] 链接...
-g++ -O2 -s -mwindows -o MonitorInput.exe tray.o popup.o app.res ^
-    -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus
+g++ -O2 -s -mwindows -o MonitorInput.exe ^
+    tray.o popup.o renamebox.o display.o link.o app.res ^
+    -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -luxtheme
 if errorlevel 1 goto fail
 
-del /q tray.o popup.o app.res 2>nul
+del /q tray.o popup.o renamebox.o display.o link.o app.res 2>nul
 echo.
 echo 编译完成: MonitorInput.exe
 pause
