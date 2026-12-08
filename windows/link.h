@@ -31,6 +31,12 @@ BOOL Link_SendSwitch(unsigned int targetPort);
 const char *Link_PeerIp(void);
 void Link_SetPeerIp(const char *ip);
 
+// 本机版本号，会带在 HELLO 报文里（方便对面确认装的是哪一版）
+void Link_SetVersion(const char *v);
+
+// 对端报过来的版本号（没收到过就是空串）
+const char *Link_PeerVersion(void);
+
 // 本机在局域网里的地址，取不到返回 "0.0.0.0"
 const char *Link_LocalIp(void);
 

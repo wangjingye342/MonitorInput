@@ -95,6 +95,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var peerLabel: NSTextField?
     private var pairTimer: Timer?
+    private var diagView: NSTextView?
+    private var verLabel: NSTextField?
 
     private let padX: CGFloat = 22
     private let padY: CGFloat = 20
@@ -256,6 +258,58 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addNote(stack, "配对方法：两台电脑都开着 MonitorInput，点「搜索另一台电脑」，"
                      + "对面会自动应答。哪边点都行，点一次就够。"
                      + "「本机地址」应该和对面的地址在同一网段（前三段一样）。")
+
+        // ---- 诊断 ----
+        addSection(stack, "诊断")
+        addNote(stack, "联动不通的时候先看这里：能看出报文到底发没发出去、对面装的是哪一版。")
+
+        let verRow = NSTextField(labelWithString: "本机 v\(Link.version)　对端 \(Link.lastPeerVersion.isEmpty ? "未报版本" : "v" + Link.lastPeerVersion)")
+        verRow.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        verRow.textColor = .secondaryLabelColor
+        addArranged(stack, verRow)
+
+        // 必须给个初始 frame 并打开纵向自适应，否则 documentView 是零尺寸、文字不显示
+        let diag = NSTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 132))
+        diag.minSize = NSSize(width: 0, height: 0)
+        diag.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
+                              height: CGFloat.greatestFiniteMagnitude)
+        diag.isVerticallyResizable = true
+        diag.isHorizontallyResizable = false
+        diag.autoresizingMask = [.width]
+        diag.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        diag.textContainer?.widthTracksTextView = true
+        diag.isEditable = false
+        diag.isSelectable = true
+        diag.drawsBackground = false
+        diag.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
+        diag.textColor = .secondaryLabelColor
+        diag.string = Log.tail(24)
+        diag.textContainerInset = NSSize(width: 4, height: 4)
+
+        let diagScroll = NSScrollView()
+        diagScroll.hasVerticalScroller = true
+        diagScroll.drawsBackground = false
+        diagScroll.borderType = .bezelBorder
+        diagScroll.documentView = diag
+        diagScroll.translatesAutoresizingMaskIntoConstraints = false
+        diagScroll.heightAnchor.constraint(equalToConstant: 132).isActive = true
+
+        let refresh = NSButton(title: "刷新", target: self, action: #selector(doRefreshDiag))
+        refresh.bezelStyle = .rounded
+        refresh.controlSize = .small
+        let openLog = NSButton(title: "打开日志文件", target: self, action: #selector(openLogFile))
+        openLog.bezelStyle = .rounded
+        openLog.controlSize = .small
+
+        let diagBar = NSStackView(views: [refresh, openLog])
+        diagBar.orientation = .horizontal
+        diagBar.spacing = 8
+        diagBar.alignment = .centerY
+
+        addArranged(stack, diagScroll)
+        addArranged(stack, diagBar)
+        diagView = diag
+        verLabel = verRow
 
         // ---- 常规 ----
         addSection(stack, "常规")
@@ -443,6 +497,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 }
             }
         }
+    }
+
+    @objc private func doRefreshDiag() {
+        diagView?.string = Log.tail(24)
+        verLabel?.stringValue = "本机 v\(Link.version)　对端 "
+            + (Link.lastPeerVersion.isEmpty ? "未报版本" : "v" + Link.lastPeerVersion)
+    }
+
+    @objc private func openLogFile() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: Log.path))
     }
 
     @objc private func openConfigDir() {

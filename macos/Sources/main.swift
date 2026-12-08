@@ -13,6 +13,52 @@ import Darwin
 import CoreGraphics
 import QuartzCore
 
+// MARK: - 日志
+//
+// Mac 这边出问题最难查：没有控制台，用户也说不清点了之后发生了什么。
+// 写一份纯文本日志，设置窗口里能直接看到最后几行，不用让人去翻文件。
+
+enum Log {
+    static let path = ("~/Library/Application Support/MonitorInput/debug.log" as NSString)
+        .expandingTildeInPath
+    private static let q = DispatchQueue(label: "MonitorInput.log")
+    private static let fmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+
+    static func w(_ s: String) {
+        let line = "[\(fmt.string(from: Date()))] \(s)\n"
+        q.async {
+            let fm = FileManager.default
+            let dir = (path as NSString).deletingLastPathComponent
+            try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            if let h = FileHandle(forWritingAtPath: path) {
+                h.seekToEndOfFile()
+                if let d = line.data(using: .utf8) { h.write(d) }
+                h.closeFile()
+            } else {
+                try? line.write(toFile: path, atomically: true, encoding: .utf8)
+            }
+        }
+    }
+
+    /// 启动时调用：日志超过 256KB 就清掉，别让它无限长
+    static func rotateIfNeeded() {
+        let fm = FileManager.default
+        guard let attr = try? fm.attributesOfItem(atPath: path),
+              let size = attr[.size] as? Int, size > 256 * 1024 else { return }
+        try? fm.removeItem(atPath: path)
+    }
+
+    static func tail(_ lines: Int) -> String {
+        guard let t = try? String(contentsOfFile: path, encoding: .utf8) else { return "" }
+        let all = t.components(separatedBy: .newlines).filter { !$0.isEmpty }
+        return all.suffix(lines).joined(separator: "\n")
+    }
+}
+
 // MARK: - IOAVService 私有接口声明
 
 typealias IOAVServiceRef = CFTypeRef
@@ -358,6 +404,8 @@ enum Link {
     /// 发一份报文：各网段定向广播 + 受限广播 + 已配对的对端单播 + 回环
     static func send(_ msg: String) {
         guard let data = msg.data(using: .utf8) else { return }
+        lastSent = msg
+        Log.w("→ \(msg)")
         let p = port
 
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
@@ -404,7 +452,8 @@ enum Link {
     /// 主动找对端：广播一条 HELLO，对方回了就记住 IP
     static func pair() {
         guard Store.linkEnabled else { return }
-        send(String(format: "MONITORINPUT/1 HELLO %02X", Int(selfPort)))
+        send(String(format: "MONITORINPUT/1 HELLO %02X %@", Int(selfPort),
+                    version.isEmpty ? "?" : version))
     }
 
     /// 请对端把显示器切到 code。
@@ -419,6 +468,15 @@ enum Link {
 
     /// 收到对端的 SWITCH 请求（在收包线程上调，切回主线程再动硬件）
     static var onSwitchRequest: ((UInt16) -> Void)?
+
+    /// 本机版本号，带在 HELLO 里。对面在日志里能直接看出装的是哪一版，
+    /// 排查"功能没生效"时先排除掉"版本不对"这一条。
+    static var version = ""
+
+    /// 最近一条发出去 / 收到的报文，设置窗口的「诊断」里会显示
+    static var lastSent = ""
+    static var lastRecv = ""
+    static var lastPeerVersion = ""
 
     /// 本机在局域网里的地址（挑第一个像样的 IPv4），取不到返回空串
     static func localAddress() -> String {
@@ -507,6 +565,14 @@ enum Link {
                 // 自己发的广播会绕回来，别把自己的地址当成对端
                 if ip.isEmpty || isSelf(ip) { continue }
 
+                lastRecv = "\(ip) \(text)"
+                Log.w("← \(ip) \(text)")
+
+                if text.hasPrefix("MONITORINPUT/1 HELLO") {
+                    let parts = text.split(separator: " ")
+                    if parts.count >= 4 { lastPeerVersion = String(parts[3]) }
+                }
+
                 if text.hasPrefix("MONITORINPUT/1 HELLO") {
                     if peerIp != ip { peerIp = ip }
                     replyHello(to: from, fd: fd)
@@ -547,7 +613,8 @@ enum Link {
 
     /// 单播回一条 HELLO，直接回到发送方的地址，比广播可靠
     private static func replyHello(to peer: sockaddr_in, fd: Int32) {
-        let msg = String(format: "MONITORINPUT/1 HELLO %02X", Int(selfPort))
+        let msg = String(format: "MONITORINPUT/1 HELLO %02X %@", Int(selfPort),
+                         version.isEmpty ? "?" : version)
         guard let data = msg.data(using: .utf8) else { return }
         var addr = peer
         addr.sin_port = port.bigEndian
@@ -1203,6 +1270,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panelView: PanelView?
     private var lastKnownInput: UInt16?
     private var refreshing = false
+    /// 是我们自己把外接屏镜像掉的（切走时）。切回来要还原，别动用户手动设的。
+    private var autoMirrored = false
 
     private var selIndex: Int {
         get { UserDefaults.standard.integer(forKey: "SelectedDisplay") }
@@ -1234,8 +1303,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
+        Log.rotateIfNeeded()
+        Link.version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
+
         Autostart.repair()
         displays = DisplayScanner.scan()
+        Log.w("启动 v\(Link.version)，扫到 \(displays.count) 块外接屏")
+        for (i, d) in displays.enumerated() { Log.w("  显示器 \(i + 1)：\(d.name)") }
+
         Link.onSwitchRequest = { [weak self] code in self?.applyRemoteSwitch(code) }
         Link.startListening()
     }
@@ -1357,6 +1432,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self else { return }
                 self.refreshing = false
                 if let c = code { self.lastKnownInput = c; Link.selfPort = self.effectiveSelfPort(c) }
+                Log.w("读当前输入 -> \(code.map { String(format: "0x%02X", Int($0)) } ?? "无响应")"
+                      + "（显示器 \(self.displays.count) 块）")
                 // 读不到分两种：压根没有外接屏，和"屏在，但不在本机这一路"。
                 // 后者多半是被切到另一台电脑了，提示得说清楚，不然看着像坏了。
                 let fallback = self.displays.isEmpty ? "未检测到外接显示器" : "不在这一路"
@@ -1376,6 +1453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func commitInput(_ code: UInt16) {
+        let wasSelf = Link.selfPort        // 切换前本机在哪一路
         lastKnownInput = code
         Link.selfPort = effectiveSelfPort(code)
         closePanel()
@@ -1387,10 +1465,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             // 先自己试。显示器就在本机这一路时能直接写进去，最快。
             let ok = target?.setInput(code) ?? false
+            Log.w("切换 -> 0x\(String(format: "%02X", Int(code))) 本机写入\(ok ? "成功" : "失败")")
             if !ok {
                 // 写不进去 = 显示器现在接在别的设备上（本机 USB-C 这路 DDC 断了）。
                 // 托对端代切，它一按显示器就转过来了。
                 Link.requestSwitch(code: code)
+            } else {
+                self.settleDesktop(away: (wasSelf != 0 && code != wasSelf))
             }
 
             // 切完再通知，不是切之前。先喊一声的话 Windows 会在显示器还没
@@ -1409,12 +1490,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// 切走之后 macOS 有可能仍然认为外接屏在（USB-C 的 DP Alt Mode 不会因为
+    /// 显示器换了输入就断），桌面于是继续扩到一块看不见的屏上，表现就是
+    /// "Mac 这边没把屏幕关掉"。等一秒确认它还活着，就镜像回内建屏把桌面收回来。
+    ///
+    /// 单独开一条线程做，不挡住后面的联动通知。
+    private func settleDesktop(away: Bool) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            Thread.sleep(forTimeInterval: 1.4)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let n = DisplayMirror.activeDisplays().count
+                if away {
+                    if n > 1 && !DisplayMirror.isMirrored {
+                        if DisplayMirror.set(true) {
+                            self.autoMirrored = true
+                            Log.w("已镜像外接屏：切走后桌面不该再扩到那块屏上")
+                        }
+                    }
+                } else if self.autoMirrored {
+                    DisplayMirror.set(false)
+                    self.autoMirrored = false
+                    Log.w("已恢复扩展桌面")
+                }
+            }
+        }
+    }
+
     /// 对端托我们切（Windows 那一路的 DDC 断了的时候）
     private func applyRemoteSwitch(_ code: UInt16) {
         guard let d = current else { return }
+        let wasSelf = Link.selfPort
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            d.setInput(code)
+            let ok = d.setInput(code)
+            Log.w("对端托切 -> 0x\(String(format: "%02X", Int(code))) 写入\(ok ? "成功" : "失败")")
+            if ok { self.settleDesktop(away: (wasSelf != 0 && code != wasSelf)) }
             Thread.sleep(forTimeInterval: 1.0)
             DispatchQueue.main.async {
                 self.displays = DisplayScanner.scan()

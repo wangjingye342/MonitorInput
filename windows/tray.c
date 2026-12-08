@@ -19,6 +19,7 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
+#define APP_VERSION     "1.6.3"   // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -1191,6 +1192,8 @@ static void onLinkEvent(const char *verb, const char *fromIp, unsigned int port)
     if (!g_linkOn) return;
     dbglog("联动收到 %s（来自 %s，端口 0x%02X，挂起=%d）",
            verb ? verb : "?", fromIp ? fromIp : "?", port, Disp_Pending());
+    if (verb && !strcmp(verb, "HELLO"))
+        dbglog("联动：对端版本 %s", Link_PeerVersion());
 
     // ---- 配对：记住对方是谁、接在哪一路 ----
     if (verb && !strcmp(verb, "HELLO")) {
@@ -1460,7 +1463,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
 
     setRow(&rows[n++], SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
     setRow(&rows[n++], SR_ROW, SID_UPDATE, 0, L"检查更新", L"GitHub");
-    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.2");
+    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.3");
 
     *pn = n;
 }
@@ -1991,6 +1994,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     // 局域网联动：Mac 切回本机端口前会广播 RESTORE，收到就把屏幕恢复
     loadPeerInfo();
     Link_SetSelfPort(selfPortFor(g_monSel));
+    Link_SetVersion(APP_VERSION);
 
     if (!Link_Start(g_linkPort, onLinkEvent))
         dbglog("联动监听启动失败（端口 %d 可能被占用或被防火墙拦截）", g_linkPort);

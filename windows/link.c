@@ -25,6 +25,8 @@ static int           g_port = LINK_DEFAULT_PORT;
 static char          g_peer[64] = "";
 static char          g_localIp[64] = "0.0.0.0";
 static DWORD         g_lastReply = 0;
+static char          g_ver[24] = "";
+static char          g_peerVer[24] = "";
 
 // 本机在局域网里的各个网段（ip 是主机序）
 #define LINK_MAX_NET 8
@@ -84,9 +86,20 @@ static void broadcast(const char *msg) {
 
 BOOL Link_SendHello(void) {
     char msg[128];
-    snprintf(msg, sizeof(msg), "MONITORINPUT/1 HELLO %02X", g_selfPort & 0xFF);
+    // 后面多带一个版本号：对面在日志里能直接看出装的是哪一版，
+    // 排查"功能没生效"时先排除掉"版本不对"这一条。
+    snprintf(msg, sizeof(msg), "MONITORINPUT/1 HELLO %02X %s",
+             g_selfPort & 0xFF, g_ver[0] ? g_ver : "?");
     broadcast(msg);
     return TRUE;
+}
+
+const char *Link_PeerVersion(void) { return g_peerVer; }
+
+void Link_SetVersion(const char *v) {
+    if (!v) { g_ver[0] = 0; return; }
+    strncpy(g_ver, v, sizeof(g_ver) - 1);
+    g_ver[sizeof(g_ver) - 1] = 0;
 }
 
 BOOL Link_SendRestore(unsigned int targetPort) {
@@ -286,9 +299,27 @@ static DWORD WINAPI linkThread(LPVOID param) {
             if (sp && sp[1]) port = (unsigned int)strtoul(sp + 1, NULL, 16);
             if (g_cb) g_cb("SWITCH", fromIp, port);
         } else if (strncmp(buf, "MONITORINPUT/1 HELLO", 20) == 0) {
+            // HELLO <端口> [版本]：端口是第一个 token，版本可选。
+            // 不能用 strrchr —— 带上版本号之后最后一个 token 就不是端口了。
             unsigned int port = 0;
-            char *sp = strrchr(buf, ' ');
-            if (sp && sp[1]) port = (unsigned int)strtoul(sp + 1, NULL, 16);
+            char *p2 = buf + 20;
+            while (*p2 == ' ') p2++;
+            port = (unsigned int)strtoul(p2, NULL, 16);
+
+            // 端口后面还可能跟一个版本号
+            char *p3 = p2;
+            while (*p3 && *p3 != ' ') p3++;
+            while (*p3 == ' ') p3++;
+            char *pe = p3;
+            while (*pe && *pe != ' ' && *pe != '\r' && *pe != '\n') pe++;
+            size_t vn = (size_t)(pe - p3);
+            if (vn > 0 && vn < sizeof(g_peerVer)) {
+                memcpy(g_peerVer, p3, vn);
+                g_peerVer[vn] = 0;
+            } else {
+                g_peerVer[0] = 0;
+            }
+
             if (g_cb) g_cb("HELLO", fromIp, port);
 
             // 回一条，让对方也能记住我（2 秒内只回一次，避免两边互相刷）
