@@ -126,7 +126,7 @@ enum DisplayScanner {
                 continue
             }
             idx += 1
-            result.append(DDCDisplay(service: av, name: "外接显示器 \(idx)"))
+            result.append(DDCDisplay(service: av, name: "显示器 \(idx)"))
         }
         return result
     }
@@ -253,7 +253,24 @@ enum DisplayMirror {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
-    private var display: DDCDisplay?
+    private var displays: [DDCDisplay] = []
+
+    private var selIndex: Int {
+        get { UserDefaults.standard.integer(forKey: "SelectedDisplay") }
+        set { UserDefaults.standard.set(newValue, forKey: "SelectedDisplay") }
+    }
+
+    /// 当前操作的显示器；多屏时按上次选择，越界就退回第一台
+    private var current: DDCDisplay? {
+        guard !displays.isEmpty else { return nil }
+        let i = selIndex
+        return (i >= 0 && i < displays.count) ? displays[i] : displays[0]
+    }
+
+    private var currentIndex: Int {
+        let i = selIndex
+        return (i >= 0 && i < displays.count) ? i : 0
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -271,16 +288,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
-        display = DisplayScanner.scan().first
+        displays = DisplayScanner.scan()
     }
-
     // 每次展开菜单时重建，保证勾选状态是最新的
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
-        if display == nil { display = DisplayScanner.scan().first }
+        if displays.isEmpty { displays = DisplayScanner.scan() }
 
-        guard let d = display else {
+        guard let d = current else {
             let item = NSMenuItem(title: "未检测到外接显示器", action: nil, keyEquivalent: "")
             item.isEnabled = false
             menu.addItem(item)
@@ -289,18 +305,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let current = d.currentInput
-        let header = NSMenuItem(title: current.map { "当前输入：\(title(for: $0))" } ?? "当前输入：未响应",
+        let code = d.currentInput
+        let header = NSMenuItem(title: code.map { "当前输入：\(title(for: $0))" } ?? "当前输入：未响应",
                                 action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         menu.addItem(.separator())
 
+        // 多屏时才出现显示器切换
+        if displays.count > 1 {
+            let monItem = NSMenuItem(title: "显示器", action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            for (i, one) in displays.enumerated() {
+                let mi = NSMenuItem(title: one.name, action: #selector(selectDisplay(_:)), keyEquivalent: "")
+                mi.target = self
+                mi.tag = i
+                mi.state = (i == currentIndex) ? .on : .off
+                sub.addItem(mi)
+            }
+            monItem.submenu = sub
+            menu.addItem(monItem)
+            menu.addItem(.separator())
+        }
+
         for input in Config.inputs {
             let item = NSMenuItem(title: input.title, action: #selector(selectInput(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = NSNumber(value: input.code)
-            if let c = current, c == input.code { item.state = .on }
+            if let c = code, c == input.code { item.state = .on }
             menu.addItem(item)
         }
 
@@ -339,8 +371,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func selectInput(_ sender: NSMenuItem) {
-        guard let d = display, let num = sender.representedObject as? NSNumber else { return }
+        guard let d = current, let num = sender.representedObject as? NSNumber else { return }
         d.setInput(num.uint16Value)
+    }
+
+    @objc private func selectDisplay(_ sender: NSMenuItem) {
+        selIndex = sender.tag
     }
 
     @objc private func toggleAutostart() {
@@ -355,7 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.messageText = "MonitorInput"
         var info = "通过 DDC/CI 协议（VCP 0x60）切换显示器输入源。\n"
-        if let d = display, let cur = d.currentInput {
+        if let d = current, let cur = d.currentInput {
             info += "\n当前输入：\(title(for: cur))"
         }
         info += "\n\n配置文件（可选）：\n~/Library/Application Support/MonitorInput/inputs.conf"

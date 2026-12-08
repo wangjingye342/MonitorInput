@@ -7,11 +7,11 @@
 #include <windowsx.h>
 #include <gdiplus.h>
 #include <math.h>
+#include <stdio.h>
 #include "popup.h"
 
 using namespace Gdiplus;
 
-#define ID_INPUT_BASE 1000
 #define ID_AUTOSTART  2003
 #define ID_ABOUT      2004
 #define ID_EXIT       2005
@@ -97,7 +97,7 @@ static void LoadTheme(void) {
 }
 
 // ---------------- 行模型 ----------------
-enum { RK_HEADER, RK_SEP, RK_SEG, RK_FOOTER };
+enum { RK_HEADER, RK_SEP, RK_MONS, RK_SEG, RK_FOOTER };
 
 struct Row {
     int   kind;
@@ -117,6 +117,13 @@ static PopupItem g_segs[4];
 static int       g_segCount = 0;
 static WCHAR     g_curName[64] = L"未响应";
 
+// 多显示器选择（只在 monCount > 1 时出现）
+static PopupItem g_mons[4];
+static int       g_monCount = 0;
+static int       g_monSel = 0;
+static int       g_monHover = -1;
+static RectF     g_chipRc[4];
+
 static HWND  g_popup = NULL;
 static HWND  g_owner = NULL;
 static float g_scale = 1.0f;
@@ -126,6 +133,7 @@ static const int MARGIN = 18;
 static const int PAD_V    = 7;
 static const int HEADER_H = 46;
 static const int SEP_H    = 9;
+static const int MON_H    = 42;
 static const int SEG_H    = 64;
 static const int ROW_H    = 36;
 static const int ROW_H2   = 34;
@@ -182,6 +190,11 @@ static void BuildRows(BOOL autostart) {
     r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
     r->kind = RK_SEP;
 
+    if (g_monCount > 1) {
+        r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
+        r->kind = RK_MONS; r->enabled = TRUE;
+    }
+
     r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
     r->kind = RK_SEG; r->enabled = TRUE;
 
@@ -217,6 +230,7 @@ static void Layout(void) {
         Row *r = &g_rows[i];
         float h = (r->kind == RK_SEP)    ? (float)SEP_H
                 : (r->kind == RK_HEADER) ? (float)HEADER_H
+                : (r->kind == RK_MONS)   ? (float)MON_H
                 : (r->kind == RK_SEG)    ? (float)SEG_H
                 : (r->id == ID_ABOUT || r->id == ID_EXIT) ? (float)ROW_H2
                 : (float)ROW_H;
@@ -225,6 +239,13 @@ static void Layout(void) {
         r->rc.Width = (float)PANEL_W - (PAD_V + 3) * 2;
         r->rc.Height = h;
         y += h;
+        if (r->kind == RK_MONS && g_monCount > 0) {
+            const float chipH = 30, gap = 6;
+            float cw = (r->rc.Width - gap * (g_monCount - 1)) / g_monCount;
+            float y0 = r->rc.Y + (r->rc.Height - chipH) / 2;
+            for (int k = 0; k < g_monCount; k++)
+                g_chipRc[k] = RectF(r->rc.X + k * (cw + gap), y0, cw, chipH);
+        }
         if (r->kind == RK_SEG) {
             float trackH = 44;
             g_track = RectF(r->rc.X, r->rc.Y + (r->rc.Height - trackH) / 2,
@@ -319,6 +340,8 @@ static void Render(void) {
         Font fFoot(&ff, 12.0f, FontStyleRegular, UnitPixel);
         Font fIcon(&fi, 14.0f, FontStyleRegular, UnitPixel);
         Font fCheck(&fi, 12.0f, FontStyleRegular, UnitPixel);
+        Font fMon(&ff, 11.5f, FontStyleRegular, UnitPixel);
+        Font fMonOn(&ff, 11.5f, FontStyleBold, UnitPixel);
 
         // 分割线
         for (int i = 0; i < g_rowCount; i++) {
@@ -347,6 +370,28 @@ static void Render(void) {
             SolidBrush db(g_theme.accentText);
             g.FillEllipse(&db, (REAL)dotX, (REAL)(rc.Y + rc.Height / 2 - 3), (REAL)6, (REAL)6);
             break;
+        }
+
+        // 显示器选择（多屏时）
+        if (g_monCount > 1) {
+            Color ac = g_theme.accentText;
+            for (int k = 0; k < g_monCount; k++) {
+                BOOL on = (k == g_monSel);
+                GraphicsPath cp;
+                RoundRectPath(&cp, g_chipRc[k], 9);
+                if (on) {
+                    SolidBrush cb(Color(40, ac.GetR(), ac.GetG(), ac.GetB()));
+                    g.FillPath(&cb, &cp);
+                    Pen cp2(Color(130, ac.GetR(), ac.GetG(), ac.GetB()), 1.0f);
+                    g.DrawPath(&cp2, &cp);
+                } else if (k == g_monHover) {
+                    SolidBrush hb(g_theme.hover);
+                    g.FillPath(&hb, &cp);
+                }
+                DrawText2(g, g_mons[k].shortName[0] ? g_mons[k].shortName : g_mons[k].label,
+                          on ? &fMonOn : &fMon, g_chipRc[k],
+                          on ? g_theme.textMain : g_theme.textFaint, StringAlignmentCenter);
+            }
         }
 
         // 滑块底槽
@@ -462,8 +507,19 @@ static int HitSeg(int x, int y) {
     return -1;
 }
 
-static void AnimateIndicator(int seg, BOOL instant) {
-    if (seg < 0 || g_segCount <= 0) return;
+static int HitMon(int x, int y) {
+    if (g_monCount <= 1) return -1;
+    float px = x / g_scale - MARGIN;
+    float py = y / g_scale - MARGIN;
+    for (int k = 0; k < g_monCount; k++) {
+        const RectF &c = g_chipRc[k];
+        if (px >= c.X && px <= c.X + c.Width &&
+            py >= c.Y && py <= c.Y + c.Height) return k;
+    }
+    return -1;
+}
+
+static void AnimateIndicator(int seg, BOOL instant) {    if (seg < 0 || g_segCount <= 0) return;
     float target = SegX(seg);
     if (instant) {
         g_indX = target;
@@ -534,12 +590,23 @@ static void ChooseSeg(int idx) {
 static LRESULT CALLBACK popupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_MOUSEMOVE: {
-        // 只更新底部按钮的悬停高亮；滑块不跟随鼠标，点了才滑
+        // 只更新悬停高亮；滑块不跟随鼠标，点了才滑
         int row = HitRow(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        if (row != g_hoverRow) { g_hoverRow = row; Render(); }
+        int mon = HitMon(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        BOOL changed = FALSE;
+        if (row != g_hoverRow) { g_hoverRow = row; changed = TRUE; }
+        if (mon != g_monHover) { g_monHover = mon; changed = TRUE; }
+        if (changed) Render();
         return 0;
     }
     case WM_LBUTTONUP: {
+        int mon = HitMon(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (mon >= 0) {
+            if (mon != g_monSel)
+                PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_MON_BASE + mon), 0);
+            DestroyWindow(g_popup);
+            return 0;
+        }
         int seg = HitSeg(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         if (seg >= 0) { ChooseSeg(seg); return 0; }
         ChooseRow(HitRow(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)));
@@ -603,6 +670,7 @@ extern "C" void PopupDismiss(void) {
 }
 
 extern "C" void PopupShow(HWND owner, POINT pt,
+                          const PopupItem *mons, int monCount, int monSel,
                           const PopupItem *items, int itemCount,
                           DWORD curCode, BOOL curOk,
                           BOOL autostart) {
@@ -611,7 +679,12 @@ extern "C" void PopupShow(HWND owner, POINT pt,
 
     g_owner = owner;
     g_hoverRow = -1;
+    g_monHover = -1;
     g_pendingSeg = -1;
+
+    g_monCount = monCount > 4 ? 4 : (monCount < 0 ? 0 : monCount);
+    for (int i = 0; i < g_monCount; i++) g_mons[i] = mons[i];
+    g_monSel = (monSel >= 0 && monSel < g_monCount) ? monSel : 0;
 
     g_segCount = itemCount > 4 ? 4 : itemCount;
     for (int i = 0; i < g_segCount; i++) g_segs[i] = items[i];
@@ -627,6 +700,8 @@ extern "C" void PopupShow(HWND owner, POINT pt,
                 break;
             }
         }
+        // 读到了值但配置里没这个编码：直接把原始值显示出来，别谎报"未响应"
+        if (g_selSeg < 0) swprintf(g_curName, 64, L"0x%02lX", curCode);
     }
 
     BuildRows(autostart);

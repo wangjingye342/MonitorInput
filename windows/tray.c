@@ -45,14 +45,38 @@ static PFN_SetVCP      pSetVCP;
 static PHYSICAL_MONITOR g_pms[8];
 static DWORD  g_pmsCount = 0;
 static HANDLE g_hMon = NULL;
+static int    g_hMonIdx = -1;          // g_hMon 对应 g_mons 的下标
+
+// ---------------- 显示器列表与配置 ----------------
+typedef struct { DWORD code; WCHAR label[48]; WCHAR shortName[24]; } INPUT_ITEM;
+
+typedef struct {
+    WCHAR key[32];      // 型号码：DeviceID "MONITOR\XXXX\{...}\0000" 里的 XXXX
+    WCHAR name[64];     // 面板上显示的名字
+    HMONITOR hmon;
+    RECT  rc;
+} MON_INFO;
+
+typedef struct {
+    WCHAR key[32];      // 配置段名
+    WCHAR name[64];     // 段里的 name=
+    INPUT_ITEM items[8];
+    int itemCount;
+} MON_CFG;
+
+static MON_INFO g_mons[8];
+static int      g_monTotal = 0;
+static int      g_monSel   = 0;        // 当前操作的显示器
+
+static INPUT_ITEM g_defItems[8];       // [*] 段的默认输入源
+static int        g_defCount = 0;
+static MON_CFG    g_cfgs[8];           // 每台显示器各自的段
+static int        g_cfgCount = 0;
+
 static WCHAR  g_monDesc[128] = L"";
 static WCHAR  g_devName[64] = L"";
-
-// ---------------- 状态 ----------------
-typedef struct { DWORD code; WCHAR label[48]; WCHAR shortName[24]; } INPUT_ITEM;
-static INPUT_ITEM g_items[16];
-static int  g_itemCount = 0;
-static WCHAR g_monitorMatch[64] = L"";
+static WCHAR  g_monitorMatch[64] = L"";
+static BOOL   g_reopen = FALSE;        // 切换显示器后自动重新弹出面板
 
 static HWND   g_hwnd;
 static HICON  g_icon;
@@ -86,68 +110,130 @@ static void dbglog(const char *fmt, ...) {
     fclose(fp);
 }
 
-// ---------------- 小工具 ----------------
-static BOOL wcsContainsCI(const WCHAR *hay, const WCHAR *needle) {
-    if (!needle || !*needle) return TRUE;
-    WCHAR a[256], b[64];
-    wcsncpy(a, hay, 255); a[255] = 0;
-    wcsncpy(b, needle, 63); b[63] = 0;
-    CharLowerW(a); CharLowerW(b);
-    return wcsstr(a, b) != NULL;
-}
+static int itemsFor(int monIdx, INPUT_ITEM **out);   // 前置声明，定义在下面
 
 static const WCHAR *labelOf(DWORD code) {
-    for (int i = 0; i < g_itemCount; i++) if (g_items[i].code == code) return g_items[i].label;
+    INPUT_ITEM *its = NULL;
+    int n = itemsFor(g_monSel, &its);
+    for (int i = 0; i < n; i++) if (its[i].code == code) return its[i].label;
     static WCHAR tmp[32];
     swprintf(tmp, 32, L"0x%02lX", code);
     return tmp;
 }
 
-// ---------------- 显示器句柄管理（只在工作线程里调用） ----------------
-// EnumDisplayMonitors 回调：把 HMONITOR 收集到全局临时数组
-static HMONITOR g_monBuf[16];
-static int g_monCount = 0;
-static BOOL CALLBACK monCB(HMONITOR h, HDC dc, LPRECT r, LPARAM p) {
+// ---------------- 显示器枚举与句柄管理 ----------------
+
+// 从 DeviceID 里抠出型号码：MONITOR\LHC907D\{4d36...}\0008 -> LHC907D
+static void keyFromDeviceId(const WCHAR *devId, WCHAR *out, int cap) {
+    out[0] = 0;
+    const WCHAR *p1 = wcschr(devId, L'\\');
+    if (!p1) return;
+    p1++;
+    const WCHAR *p2 = wcschr(p1, L'\\');
+    size_t len = p2 ? (size_t)(p2 - p1) : wcslen(p1);
+    if (len == 0) return;
+    if (len > (size_t)cap - 1) len = (size_t)cap - 1;
+    wcsncpy(out, p1, len);
+    out[len] = 0;
+}
+
+static BOOL CALLBACK monScanCB(HMONITOR h, HDC dc, LPRECT r, LPARAM p) {
     (void)dc; (void)r; (void)p;
-    if (g_monCount < 16) g_monBuf[g_monCount++] = h;
+    if (g_monTotal >= 8) return TRUE;
+
+    MON_INFO *m = &g_mons[g_monTotal];
+    ZeroMemory(m, sizeof(*m));
+    m->hmon = h;
+
+    MONITORINFOEXW mi;
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(h, (LPMONITORINFO)&mi)) {
+        m->rc = mi.rcMonitor;
+        DISPLAY_DEVICEW dd;
+        dd.cb = sizeof(dd);
+        if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0))
+            keyFromDeviceId(dd.DeviceID, m->key, 32);
+    }
+    g_monTotal++;
     return TRUE;
+}
+
+// 按屏幕位置排序：先左后上，保证"显示器 1"始终是同一个，不会因为枚举顺序变化而乱
+static void sortMonitors(void) {
+    for (int i = 0; i < g_monTotal; i++) {
+        for (int j = i + 1; j < g_monTotal; j++) {
+            BOOL swap = (g_mons[j].rc.left < g_mons[i].rc.left) ||
+                        (g_mons[j].rc.left == g_mons[i].rc.left &&
+                         g_mons[j].rc.top  < g_mons[i].rc.top);
+            if (swap) { MON_INFO t = g_mons[i]; g_mons[i] = g_mons[j]; g_mons[j] = t; }
+        }
+    }
+}
+
+static MON_CFG *findCfg(const WCHAR *key) {
+    if (!key || !key[0]) return NULL;
+    for (int i = 0; i < g_cfgCount; i++)
+        if (!_wcsicmp(g_cfgs[i].key, key)) return &g_cfgs[i];
+    return NULL;
+}
+
+static void nameMonitors(void) {
+    for (int i = 0; i < g_monTotal; i++) {
+        MON_CFG *c = findCfg(g_mons[i].key);
+        if (c && c->name[0]) {
+            wcsncpy(g_mons[i].name, c->name, 63);
+            g_mons[i].name[63] = 0;
+        } else {
+            swprintf(g_mons[i].name, 64, L"显示器 %d", i + 1);
+        }
+    }
+}
+
+static void scanMonitors(void) {
+    g_monTotal = 0;
+    EnumDisplayMonitors(NULL, NULL, monScanCB, 0);
+    sortMonitors();
+    nameMonitors();
+    if (g_monSel >= g_monTotal) g_monSel = 0;
+}
+
+// 每台显示器各自的输入源列表；没单独配置就用 [*] 默认段
+static int itemsFor(int monIdx, INPUT_ITEM **out) {
+    if (monIdx >= 0 && monIdx < g_monTotal) {
+        MON_CFG *c = findCfg(g_mons[monIdx].key);
+        if (c && c->itemCount > 0) { *out = c->items; return c->itemCount; }
+    }
+    *out = g_defItems;
+    return g_defCount;
 }
 
 static void releaseMonitor(void) {
     if (g_pmsCount > 0 && pDestroyMons) pDestroyMons(g_pmsCount, g_pms);
     g_pmsCount = 0;
     g_hMon = NULL;
+    g_hMonIdx = -1;
 }
 
-static BOOL takeFromHmon(HMONITOR hm, BOOL requireName, BOOL *got) {
+// 打开当前选中显示器的 DDC 句柄。只挑能读 VCP 0x60 的那一路，
+// 避免拿到显卡上一个"哑"物理显示器。
+static BOOL openSelected(void) {
+    if (g_hMon && g_hMonIdx == g_monSel) return TRUE;
+    releaseMonitor();
+
+    if (!pGetVCP || g_monSel < 0 || g_monSel >= g_monTotal) return FALSE;
+
+    HMONITOR hm = g_mons[g_monSel].hmon;
     DWORD n = 0;
     if (!pGetNumMons(hm, &n) || n == 0) return FALSE;
+
     PHYSICAL_MONITOR tmp[8];
     DWORD cnt = n > 8 ? 8 : n;
     if (!pGetMons(hm, cnt, tmp)) return FALSE;
-
-    // 取输出名(\\.\DISPLAYn)与硬件 ID(MONITOR\XXX0000)，用于多屏时定位目标显示器
-    WCHAR devName[64] = L"";
-    WCHAR devId[256] = L"";
-    MONITORINFOEXW mi;
-    mi.cbSize = sizeof(mi);
-    if (GetMonitorInfoW(hm, (LPMONITORINFO)&mi)) {
-        wcsncpy(devName, mi.szDevice, 63);
-        DISPLAY_DEVICEW dd;
-        dd.cb = sizeof(dd);
-        if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0)) wcsncpy(devId, dd.DeviceID, 255);
-    }
 
     DWORD pick = (DWORD)-1;
     for (DWORD k = 0; k < cnt; k++) {
         DWORD cur = 0, maxv = 0, type = 0;
         if (!pGetVCP(tmp[k].h, 0x60, &type, &cur, &maxv)) continue;
-        if (requireName) {
-            BOOL hit = wcsContainsCI(tmp[k].desc, g_monitorMatch)
-                    || wcsContainsCI(devName, g_monitorMatch)
-                    || wcsContainsCI(devId, g_monitorMatch);
-            if (!hit) continue;
-        }
         pick = k;
         break;
     }
@@ -156,27 +242,22 @@ static BOOL takeFromHmon(HMONITOR hm, BOOL requireName, BOOL *got) {
     memcpy(g_pms, tmp, sizeof(PHYSICAL_MONITOR) * cnt);
     g_pmsCount = cnt;
     g_hMon = tmp[pick].h;
+    g_hMonIdx = g_monSel;
     wcsncpy(g_monDesc, tmp[pick].desc, 127); g_monDesc[127] = 0;
-    wcsncpy(g_devName, devName, 63); g_devName[63] = 0;
-    *got = TRUE;
+    wcsncpy(g_devName, g_mons[g_monSel].key, 63); g_devName[63] = 0;
     return TRUE;
 }
 
-static BOOL acquireMonitor(void) {
-    if (g_hMon) return TRUE;
-    if (!pGetVCP) return FALSE;
-
-    g_monCount = 0;
-    EnumDisplayMonitors(NULL, NULL, monCB, 0);
-
-    BOOL got = FALSE;
-    if (g_monitorMatch[0]) {
-        for (int i = 0; i < g_monCount && !got; i++) takeFromHmon(g_monBuf[i], TRUE, &got);
+// 读当前选中显示器的输入源，带短重试
+static BOOL readSelected(DWORD *out) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt) Sleep(350);
+        if (!openSelected()) continue;
+        DWORD maxv = 0, type = 0, cur = 0;
+        if (pGetVCP(g_hMon, 0x60, &type, &cur, &maxv)) { *out = cur; return TRUE; }
+        releaseMonitor();      // 句柄失效，重建后再试
     }
-    if (!got) {
-        for (int i = 0; i < g_monCount && !got; i++) takeFromHmon(g_monBuf[i], FALSE, &got);
-    }
-    return got;
+    return FALSE;
 }
 
 // ---------------- 工作线程 ----------------
@@ -203,7 +284,10 @@ static DWORD WINAPI workerProc(LPVOID unused) {
     for (;;) {
         WaitForSingleObject(g_evtWork, 5000);
 
-        if (InterlockedExchange(&g_rescan, 0)) releaseMonitor();
+        if (InterlockedExchange(&g_rescan, 0)) {
+            releaseMonitor();
+            scanMonitors();
+        }
 
         LONG pend = InterlockedExchange(&g_pending, -1);
         DWORD want = 0;
@@ -214,32 +298,22 @@ static DWORD WINAPI workerProc(LPVOID unused) {
             EnterCriticalSection(&g_cs);
             if (g_curOk) { g_prev = g_cur; g_hasPrev = TRUE; }
             LeaveCriticalSection(&g_cs);
-            if (acquireMonitor()) {
+            if (openSelected()) {
                 SetLastError(0);
                 BOOL r = pSetVCP(g_hMon, 0x60, want);
-                dbglog("切换请求 -> 0x%02lX, SetVCPFeature=%s, err=%lu",
-                     want, r ? "TRUE" : "FALSE", GetLastError());
+                dbglog("切换请求 显示器%d -> 0x%02lX, SetVCPFeature=%s, err=%lu",
+                     g_monSel + 1, want, r ? "TRUE" : "FALSE", GetLastError());
                 Sleep(1300);   // 等显示器切换稳定
                 didSwitch = TRUE;
             } else {
-                dbglog("切换请求 -> 0x%02lX 失败: 找不到可用的显示器句柄", want);
+                dbglog("切换请求 -> 0x%02lX 失败: 显示器 %d 无可用 DDC 句柄", want, g_monSel);
             }
         }
 
         // 读取当前输入源。注意：显示器切到别的接口后，本接口的 DDC 通道就断了，
         // 读不到属于正常现象（说明指令已经生效），所以只做短重试，不误报。
-        BOOL ok = FALSE;
         DWORD cur = 0;
-        int  attempts = didSwitch ? 3 : 3;
-        int  gap      = 350;
-        for (int attempt = 0; attempt < attempts && !ok; attempt++) {
-            if (attempt) Sleep(gap);
-            if (!acquireMonitor()) continue;
-            DWORD maxv = 0, type = 0;
-            cur = 0;
-            ok = pGetVCP(g_hMon, 0x60, &type, &cur, &maxv);
-            if (!ok) releaseMonitor();   // 句柄失效，重建后再试
-        }
+        BOOL ok = readSelected(&cur);
 
         if (didSwitch) dbglog("切换后回读 ok=%d 值=0x%02lX", ok, cur);
 
@@ -374,41 +448,115 @@ static void setAutostart(BOOL on) {
 }
 
 // ---------------- 配置 ----------------
-static void writeDefaultConfig(const WCHAR *path) {
-    const char *def =
-        "; 泰坦军团 P275MV PLUS 增强版 —— 输入源配置\r\n"
-        "; 格式: 输入源代码(十六进制)=全名|短名\r\n"
-        ";       短名用于面板上的滑块，可省略；若某个名称对不上，把两行的值互换即可\r\n"
-        ";       改完保存后重启本程序\r\n"
-        ";\r\n"
-        "; monitor: 多显示器时用于指定控制哪一台，可填型号关键字或输出名\r\n"
-        ";          例如 monitor=P275  或  monitor=DISPLAY2 ；留空 = 自动选第一台支持 DDC 的\r\n"
-        "monitor=\r\n"
-        "10=DisplayPort|DP\r\n"
-        "11=HDMI 1|HDMI1\r\n"
-        "12=HDMI 2|HDMI2\r\n"
-        "0F=USB-C|USB-C\r\n";
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    WriteFile(h, def, (DWORD)strlen(def), &w, NULL);
-    CloseHandle(h);
+// 标准 MCCS 编码：多数显示器适用
+static const char *STD_BODY =
+    "0F=DisplayPort|DP\r\n"
+    "11=HDMI 1|HDMI1\r\n"
+    "12=HDMI 2|HDMI2\r\n";
+
+// 实测过的机型，覆盖标准值
+static const struct { const WCHAR *key; const char *body; } g_known[] = {
+    { L"LHC907D",
+      "10=DisplayPort|DP\r\n"
+      "11=HDMI 1|HDMI1\r\n"
+      "12=HDMI 2|HDMI2\r\n"
+      "0F=USB-C|USB-C\r\n" },
+};
+
+static const char *bodyFor(const char *key) {
+    for (int i = 0; i < (int)(sizeof(g_known) / sizeof(g_known[0])); i++) {
+        char k[64] = "";
+        WideCharToMultiByte(CP_UTF8, 0, g_known[i].key, -1, k, 64, NULL, NULL);
+        if (!_stricmp(k, key)) return g_known[i].body;
+    }
+    return STD_BODY;
+}
+
+// 解析 "10=DisplayPort|DP" 这样的一行
+static BOOL parseItemLine(const char *k, const char *v, INPUT_ITEM *dst) {
+    if (!k || !v || !v[0]) return FALSE;
+    char *endp = NULL;
+    unsigned long code = strtoul(k, &endp, 16);
+    if (!endp || endp == k || code > 0xFF) return FALSE;
+
+    char buf[128];
+    strncpy(buf, v, 127);
+    buf[127] = 0;
+    char *bar = strchr(buf, '|');
+    const char *sh = NULL;
+    if (bar) { *bar = 0; sh = bar + 1; }
+
+    MultiByteToWideChar(CP_UTF8, 0, buf, -1, dst->label, 48);
+    dst->label[47] = 0;
+    if (sh && sh[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, sh, -1, dst->shortName, 24);
+        dst->shortName[23] = 0;
+    } else {
+        wcsncpy(dst->shortName, dst->label, 23);
+        dst->shortName[23] = 0;
+    }
+    dst->code = (DWORD)code;
+    return TRUE;
+}
+
+// 把一段纯 "code=name|short" 文本解析进数组
+static int parseBody(const char *text, INPUT_ITEM *dst, int cap) {
+    int n = 0;
+    char buf[1024];
+    strncpy(buf, text, 1023);
+    buf[1023] = 0;
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = 0;
+        char *eq = strchr(line, '=');
+        if (eq) {
+            *eq = 0;
+            if (n < cap && parseItemLine(line, eq + 1, &dst[n])) n++;
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    return n;
 }
 
 static void setDefaultItems(void) {
-    static const struct { DWORD c; const WCHAR *l; const WCHAR *s; } d[] = {
-        {0x10, L"DisplayPort", L"DP"},
-        {0x11, L"HDMI 1",      L"HDMI1"},
-        {0x12, L"HDMI 2",      L"HDMI2"},
-        {0x0F, L"USB-C",       L"USB-C"}
-    };
-    g_itemCount = 0;
-    for (int i = 0; i < 4; i++) {
-        g_items[g_itemCount].code = d[i].c;
-        wcsncpy(g_items[g_itemCount].label, d[i].l, 47);
-        wcsncpy(g_items[g_itemCount].shortName, d[i].s, 23);
-        g_itemCount++;
+    g_defCount = parseBody(STD_BODY, g_defItems, 8);
+}
+
+static void writeDefaultConfig(const WCHAR *path) {
+    char out[4096];
+    out[0] = 0;
+    strcat(out,
+        "; MonitorInput —— 显示器输入源配置\r\n"
+        ";\r\n"
+        "; [*] 是所有显示器的默认值；每台显示器还可以有自己的段，段名是\r\n"
+        "; DeviceID 里 MONITOR\\XXXX 的 XXXX（本文件已按检测结果生成好）。\r\n"
+        "; 每行格式：输入源代码(十六进制)=全名|短名，短名显示在滑块上，可省略。\r\n"
+        "; name= 给显示器起个名字，会出现在面板顶部的选择条上。\r\n"
+        "; 改完保存后重启本程序即可生效。\r\n"
+        "\r\n[*]\r\n");
+    strcat(out, STD_BODY);
+
+    for (int i = 0; i < g_monTotal; i++) {
+        char key[64] = "";
+        WideCharToMultiByte(CP_UTF8, 0, g_mons[i].key, -1, key, 64, NULL, NULL);
+        long w = (long)(g_mons[i].rc.right - g_mons[i].rc.left);
+        long h = (long)(g_mons[i].rc.bottom - g_mons[i].rc.top);
+
+        char head[512];
+        sprintf(head, "\r\n; ===== 显示器 %d：%ldx%ld %s =====\r\n[%s]\r\nname=显示器 %d\r\n",
+                i + 1, w, h, key[0] ? key : "(未识别型号)",
+                key[0] ? key : "UNKNOWN", i + 1);
+        strcat(out, head);
+        strcat(out, bodyFor(key));
     }
+
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    WriteFile(h, out, (DWORD)strlen(out), &wr, NULL);
+    CloseHandle(h);
 }
 
 static void loadConfig(void) {
@@ -421,7 +569,12 @@ static void loadConfig(void) {
     wcscat(path, L"inputs.ini");
 
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) { writeDefaultConfig(path); return; }
+    if (h == INVALID_HANDLE_VALUE) {
+        // 没有配置文件就先写一份，然后照样读进来 —— 否则首次运行会退化成内置默认值
+        writeDefaultConfig(path);
+        h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return;
+    }
 
     char buf[8192];
     DWORD rd = 0;
@@ -429,9 +582,8 @@ static void loadConfig(void) {
     CloseHandle(h);
     buf[rd] = 0;
 
-    int count = 0;
-    INPUT_ITEM parsed[16];
-    WCHAR match[64] = L"";
+    g_cfgCount = 0;
+    MON_CFG *cur = NULL;          // NULL = [*] 默认段
 
     char *line = buf;
     while (line && *line) {
@@ -444,36 +596,58 @@ static void loadConfig(void) {
         while (e > s && (e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
 
         if (*s && *s != ';' && *s != '#') {
-            char *eq = strchr(s, '=');
-            if (eq) {
-                *eq = 0;
-                char *k = s;
-                char *v = eq + 1;
-                while (*v == ' ' || *v == '\t') v++;
-                char *e2 = v + strlen(v);
-                while (e2 > v && (e2[-1] == ' ' || e2[-1] == '\t')) *--e2 = 0;
-                char *ke = k + strlen(k);
-                while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = 0;
+            if (*s == '[') {
+                char *rb = strchr(s, ']');
+                if (rb) *rb = 0;
+                char *nm = s + 1;
+                while (*nm == ' ' || *nm == '\t') nm++;
+                char *ne = nm + strlen(nm);
+                while (ne > nm && (ne[-1] == ' ' || ne[-1] == '\t')) *--ne = 0;
 
-                if (!_stricmp(k, "monitor")) {
-                    MultiByteToWideChar(CP_UTF8, 0, v, -1, match, 64);
-                } else if (count < 16) {
-                    char *endp = NULL;
-                    unsigned long code = strtoul(k, &endp, 16);
-                    if (endp && endp != k && code <= 0xFF && v[0]) {
-                        // 支持 "全名|短名"
-                        char *bar = strchr(v, '|');
-                        char *shortName = NULL;
-                        if (bar) { *bar = 0; shortName = bar + 1; }
+                if (!nm[0] || !strcmp(nm, "*")) {
+                    cur = NULL;
+                } else {
+                    WCHAR wkey[40] = L"";
+                    MultiByteToWideChar(CP_UTF8, 0, nm, -1, wkey, 40);
+                    cur = NULL;
+                    for (int i = 0; i < g_cfgCount; i++)
+                        if (!_wcsicmp(g_cfgs[i].key, wkey)) { cur = &g_cfgs[i]; break; }
+                    if (!cur && g_cfgCount < 8) {
+                        cur = &g_cfgs[g_cfgCount++];
+                        ZeroMemory(cur, sizeof(*cur));
+                        wcsncpy(cur->key, wkey, 31);
+                        cur->key[31] = 0;
+                    }
+                }
+            } else {
+                char *eq = strchr(s, '=');
+                if (eq) {
+                    *eq = 0;
+                    char *k = s;
+                    char *v = eq + 1;
+                    while (*v == ' ' || *v == '\t') v++;
+                    char *e2 = v + strlen(v);
+                    while (e2 > v && (e2[-1] == ' ' || e2[-1] == '\t')) *--e2 = 0;
+                    char *ke = k + strlen(k);
+                    while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = 0;
 
-                        parsed[count].code = (DWORD)code;
-                        MultiByteToWideChar(CP_UTF8, 0, v, -1, parsed[count].label, 48);
-                        if (shortName && shortName[0])
-                            MultiByteToWideChar(CP_UTF8, 0, shortName, -1, parsed[count].shortName, 24);
-                        else
-                            wcsncpy(parsed[count].shortName, parsed[count].label, 23);
-                        parsed[count].shortName[23] = 0;
-                        count++;
+                    if (!_stricmp(k, "name")) {
+                        if (cur) {
+                            MultiByteToWideChar(CP_UTF8, 0, v, -1, cur->name, 64);
+                            cur->name[63] = 0;
+                        }
+                    } else if (!_stricmp(k, "monitor")) {
+                        // 旧版写法，保留兼容：指定优先选中的型号关键字
+                        MultiByteToWideChar(CP_UTF8, 0, v, -1, g_monitorMatch, 64);
+                    } else {
+                        INPUT_ITEM it;
+                        if (parseItemLine(k, v, &it)) {
+                            if (!cur) {
+                                if (g_defCount < 8) g_defItems[g_defCount++] = it;
+                            } else if (cur->itemCount < 8) {
+                                cur->items[cur->itemCount++] = it;
+                            }
+                        }
                     }
                 }
             }
@@ -481,12 +655,6 @@ static void loadConfig(void) {
         if (!nl) break;
         line = nl + 1;
     }
-
-    if (count > 0) {
-        g_itemCount = count;
-        memcpy(g_items, parsed, sizeof(INPUT_ITEM) * count);
-    }
-    if (match[0]) { wcsncpy(g_monitorMatch, match, 63); g_monitorMatch[63] = 0; }
 }
 
 // ---------------- 菜单 ----------------
@@ -496,24 +664,51 @@ static void doSet(DWORD code) {
 }
 
 static void showAbout(void) {
-    WCHAR msg[512];
+    WCHAR msg[768];
     EnterCriticalSection(&g_cs);
     DWORD cur = g_cur; BOOL ok = g_curOk;
     LeaveCriticalSection(&g_cs);
 
-    swprintf(msg, 512,
+    swprintf(msg, 768,
         L"%s\n\n"
-        L"显示器：%s %s\n"
+        L"显示器：%s\n"
+        L"型号码：%s\n"
         L"当前输入：%s\n"
+        L"检测到 %d 台显示器\n"
         L"配置：inputs.ini（与本程序同目录）\n\n"
         L"通过 DDC/CI 协议（VCP 0x60）直接控制显示器，\n"
-        L"无需安装任何运行时，不驻留服务，内存占用约 2 MB。",
+        L"无需安装任何运行时，不驻留服务。",
         APP_TITLE,
-        g_monDesc[0] ? g_monDesc : L"（未识别）",
+        (g_monSel >= 0 && g_monSel < g_monTotal) ? g_mons[g_monSel].name : L"（未识别）",
         g_devName[0] ? g_devName : L"",
-        ok ? labelOf(cur) : L"读取失败");
+        ok ? labelOf(cur) : L"读取失败",
+        g_monTotal);
 
     MessageBoxW(g_hwnd, msg, APP_TITLE, MB_OK | MB_ICONINFORMATION);
+}
+
+// 记住上次选的是哪台显示器（按型号码记，拔插/换口也不会错）
+static void saveSelected(void) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\MonitorInputSwitcher",
+                        0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS) return;
+    if (g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0])
+        RegSetValueExW(k, L"MonitorKey", 0, REG_SZ, (const BYTE *)g_mons[g_monSel].key,
+                       (DWORD)((wcslen(g_mons[g_monSel].key) + 1) * sizeof(WCHAR)));
+    RegCloseKey(k);
+}
+
+static void restoreSelected(void) {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\MonitorInputSwitcher",
+                      0, KEY_READ, &k) != ERROR_SUCCESS) return;
+    WCHAR key[40] = L"";
+    DWORD sz = sizeof(key), t = 0;
+    if (RegQueryValueExW(k, L"MonitorKey", NULL, &t, (LPBYTE)key, &sz) == ERROR_SUCCESS && key[0]) {
+        for (int i = 0; i < g_monTotal; i++)
+            if (!_wcsicmp(g_mons[i].key, key)) { g_monSel = i; break; }
+    }
+    RegCloseKey(k);
 }
 
 static void showMenu(void) {
@@ -521,26 +716,57 @@ static void showMenu(void) {
     DWORD cur = g_cur; BOOL ok = g_curOk;
     LeaveCriticalSection(&g_cs);
 
-    PopupItem items[16];
-    int n = g_itemCount > 16 ? 16 : g_itemCount;
+    // 显示器列表
+    PopupItem mons[4];
+    int mn = g_monTotal > 4 ? 4 : g_monTotal;
+    for (int i = 0; i < mn; i++) {
+        ZeroMemory(&mons[i], sizeof(mons[i]));
+        mons[i].code = (DWORD)i;
+        wcsncpy(mons[i].label, g_mons[i].name, 47);
+        mons[i].label[47] = 0;
+        wcsncpy(mons[i].shortName, g_mons[i].name, 23);
+        mons[i].shortName[23] = 0;
+    }
+
+    // 当前显示器的输入源
+    INPUT_ITEM *its = NULL;
+    int n = itemsFor(g_monSel, &its);
+    if (n > 8) n = 8;
+    PopupItem items[8];
     for (int i = 0; i < n; i++) {
-        items[i].code = g_items[i].code;
-        wcsncpy(items[i].label, g_items[i].label, 47);
+        items[i].code = its[i].code;
+        wcsncpy(items[i].label, its[i].label, 47);
         items[i].label[47] = 0;
-        wcsncpy(items[i].shortName, g_items[i].shortName, 23);
+        wcsncpy(items[i].shortName, its[i].shortName, 23);
         items[i].shortName[23] = 0;
     }
 
     POINT pt;
     GetCursorPos(&pt);
     SetForegroundWindow(g_hwnd);
-    PopupShow(g_hwnd, pt, items, n, cur, ok, autostartEnabled());
+    PopupShow(g_hwnd, pt, mons, mn, g_monSel, items, n, cur, ok, autostartEnabled());
 }
 
 static void handleCommand(int id) {
     dbglog("命令 id=%d", id);
-    if (id >= ID_INPUT_BASE && id < ID_INPUT_BASE + g_itemCount) {
-        doSet(g_items[id - ID_INPUT_BASE].code);
+
+    if (id >= ID_MON_BASE && id < ID_MON_BASE + g_monTotal) {
+        int idx = id - ID_MON_BASE;
+        if (idx != g_monSel) {
+            g_monSel = idx;
+            saveSelected();
+            releaseMonitor();
+            InterlockedExchange(&g_rescan, 1);
+            g_reopen = TRUE;         // 读完新显示器状态后自动再弹一次面板
+            SetEvent(g_evtWork);
+        }
+        return;
+    }
+
+    INPUT_ITEM *its = NULL;
+    int n = itemsFor(g_monSel, &its);
+    if (id >= ID_INPUT_BASE && id < ID_INPUT_BASE + n) {
+        doSet(its[id - ID_INPUT_BASE].code);
     } else if (id == ID_PREV) {
         EnterCriticalSection(&g_cs);
         DWORD prev = g_prev;
@@ -569,6 +795,10 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DONE:
         updateTooltip();
+        if (g_reopen) {
+            g_reopen = FALSE;
+            showMenu();          // 换完显示器，把面板重新弹出来
+        }
         return 0;
 
     case WM_POPUP_RESULT:
@@ -650,9 +880,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 3 && !_wcsicmp(argv[1], L"--set")) {
-        if (loadDdc() && acquireMonitor()) {
-            DWORD v = (DWORD)wcstoul(argv[2], NULL, 16);
-            pSetVCP(g_hMon, 0x60, v);
+        if (loadDdc()) {
+            scanMonitors();
+            restoreSelected();
+            if (argc >= 4) g_monSel = (int)wcstoul(argv[3], NULL, 10) - 1;
+            if (g_monSel < 0 || g_monSel >= g_monTotal) g_monSel = 0;
+            if (openSelected()) {
+                DWORD v = (DWORD)wcstoul(argv[2], NULL, 16);
+                pSetVCP(g_hMon, 0x60, v);
+            }
         }
         LocalFree(argv);
         return 0;
@@ -670,7 +906,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     }
 
     InitializeCriticalSection(&g_cs);
+    scanMonitors();      // 先枚举显示器，默认配置文件才能按实际设备生成
     loadConfig();
+    restoreSelected();
 
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
