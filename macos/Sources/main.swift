@@ -212,6 +212,15 @@ enum Store {
         set { ud.set(Int(newValue), forKey: "LinkPort") }
     }
 
+    /// 联动总开关，关掉之后既不发也不认
+    static var linkEnabled: Bool {
+        get {
+            if ud.object(forKey: "LinkEnabled") == nil { return true }
+            return ud.bool(forKey: "LinkEnabled")
+        }
+        set { ud.set(newValue, forKey: "LinkEnabled") }
+    }
+
     static var autostartMigrated: Bool {
         get { ud.bool(forKey: "AutostartMigrated") }
         set { ud.set(newValue, forKey: "AutostartMigrated") }
@@ -388,12 +397,40 @@ enum Link {
 
     /// 通知同网段的 Windows：我要切到 code 这一路了，你该把屏恢复出来了
     static func announceRestore(code: UInt16) {
+        guard Store.linkEnabled else { return }
         send(String(format: "MONITORINPUT/1 RESTORE - %02X", Int(code)))
     }
 
     /// 主动找对端：广播一条 HELLO，对方回了就记住 IP
     static func pair() {
+        guard Store.linkEnabled else { return }
         send(String(format: "MONITORINPUT/1 HELLO %02X", Int(selfPort)))
+    }
+
+    /// 本机在局域网里的地址（挑第一个像样的 IPv4），取不到返回空串
+    static func localAddress() -> String {
+        var out = ""
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return out }
+        defer { freeifaddrs(first) }
+
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let p = cur {
+            defer { cur = p.pointee.ifa_next }
+            let flags = UInt32(p.pointee.ifa_flags)
+            if flags & UInt32(IFF_LOOPBACK) != 0 { continue }
+            if flags & UInt32(IFF_UP) == 0 { continue }
+            guard let sa = p.pointee.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var a = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            guard inet_ntop(AF_INET, &a, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            let ip = String(cString: buf)
+            if ip.hasPrefix("169.254") { continue }      // 自动私有地址
+            if ip.hasPrefix("198.18") || ip.hasPrefix("198.19") { continue }  // TUN
+            out = ip
+            break
+        }
+        return out
     }
 
     // MARK: 配对（被动）

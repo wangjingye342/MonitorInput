@@ -1385,7 +1385,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     setRow(&rows[n++], SR_ROW, SID_RENAME_ITEM, 0, L"重命名输入源…", L"选择端口");
 
     // 说明一下滑块上那两个点的含义（只读行）
-    setRow(&rows[n++], SR_ROW, 0, 0, L"滑块上的圆点", L"实心=本机 空心=对端");
+    setRow(&rows[n++], SR_ROW, 0, 0, L"滑块上的圆点", L"实心=本机 空心=另一台");
     rows[n - 1].enabled = FALSE;
 
     // ---- 局域网联动 ----
@@ -1404,11 +1404,11 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     } else if (g_pairUntil && GetTickCount64() < g_pairUntil) {
         wcscpy(pairVal, L"正在配对…");
     } else if (g_pairUntil) {
-        wcscpy(pairVal, L"没找到，检查防火墙");
+        wcscpy(pairVal, L"没找到，检查同网段");
     } else {
-        wcscpy(pairVal, L"未配对，点此配对");
+        wcscpy(pairVal, L"还没有配对，点此搜索");
     }
-    setRow(&rows[n++], SR_ROW, SID_PAIR, 0, L"配对设备", pairVal);
+    setRow(&rows[n++], SR_ROW, SID_PAIR, 0, L"配对的电脑", pairVal);
 
     WCHAR addr[96];
     MultiByteToWideChar(CP_UTF8, 0, Link_LocalIp(), -1, addr, 96);
@@ -1427,7 +1427,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
 
     setRow(&rows[n++], SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
     setRow(&rows[n++], SR_ROW, SID_UPDATE, 0, L"检查更新", L"GitHub");
-    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.0");
+    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.1");
 
     *pn = n;
 }

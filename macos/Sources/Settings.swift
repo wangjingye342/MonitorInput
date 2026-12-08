@@ -8,6 +8,16 @@
 
 import Cocoa
 
+// MARK: - 翻过来的容器
+//
+// NSView 默认 isFlipped = false，坐标原点在左下角。把 NSStackView 直接当
+// documentView 时，内容不足一屏就会被摆到底部，上面空一大块、下面挤出去。
+// 包一层 flipped 的容器，原点回到左上角，跟网页里的文档流一个感觉。
+
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 // MARK: - 带闭包回调的控件
 
 final class ClosureField: NSTextField, NSTextFieldDelegate {
@@ -79,10 +89,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     var inputList: () -> [InputSource] = { [] }
     /// 改完通知外面刷面板
     var onChanged: () -> Void = {}
-    /// 关于 / 编辑配置交给 AppDelegate 做
+    /// 关于交给 AppDelegate 做
     var onAbout: () -> Void = {}
 
     private var window: NSWindow?
+    private var peerLabel: NSTextField?
+    private var pairTimer: Timer?
+
+    private let padX: CGFloat = 22
+    private let padY: CGFloat = 20
 
     func show() {
         if let w = window {
@@ -91,7 +106,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             return
         }
 
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 620),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 660),
                          styleMask: [.titled, .closable, .resizable],
                          backing: .buffered,
                          defer: false)
@@ -100,7 +115,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         w.delegate = self
         w.contentView = buildContent()
         w.center()
-        w.minSize = NSSize(width: 480, height: 380)
+        w.minSize = NSSize(width: 500, height: 420)
         window = w
 
         NSApp.activate(ignoringOtherApps: true)
@@ -108,6 +123,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        pairTimer?.invalidate()
+        pairTimer = nil
         window = nil
     }
 
@@ -124,7 +141,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let inputs = inputList()
 
         // ---- 显示器名称 ----
-        addSection(stack, "显示器")
+        addSection(stack, "显示器名称")
         if n == 0 {
             addNote(stack, "没有检测到外接显示器。")
         } else {
@@ -142,7 +159,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         // ---- 输入源名称 ----
         addSection(stack, "输入源名称")
-        addNote(stack, "短名显示在滑块上，建议不超过 5 个字符。")
+        addNote(stack, "左边是面板顶部显示的全名，右边是滑块上的短名（滑块很窄，建议不超过 5 个字符）。")
         for src in inputs {
             let title = ClosureField(frame: .zero)
             title.stringValue = src.title
@@ -165,7 +182,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             code.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
             code.textColor = .tertiaryLabelColor
             code.translatesAutoresizingMaskIntoConstraints = false
-            code.widthAnchor.constraint(equalToConstant: 42).isActive = true
+            code.widthAnchor.constraint(equalToConstant: 40).isActive = true
 
             let r = NSStackView(views: [code, title, short])
             r.orientation = .horizontal
@@ -174,13 +191,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             r.distribution = .fill
             title.translatesAutoresizingMaskIntoConstraints = false
             short.translatesAutoresizingMaskIntoConstraints = false
-            title.widthAnchor.constraint(equalTo: r.widthAnchor, multiplier: 0.55).isActive = true
+            title.widthAnchor.constraint(equalTo: r.widthAnchor, multiplier: 0.56).isActive = true
             addArranged(stack, r)
         }
 
         // ---- 本机端口 ----
-        addSection(stack, "本机接在哪一路")
-        addNote(stack, "切到别的输入后，这块屏会从桌面摘掉，避免窗口跑到看不见的地方。")
+        addSection(stack, "这台电脑插在哪个接口")
+        addNote(stack, "切到别的接口后，这块屏会从桌面摘掉，免得窗口跑到看不见的地方。"
+                     + "留「自动识别」就行——切过一次之后程序会自己记住。")
         for i in 0..<n {
             var titles = ["自动识别"]
             for s in inputs { titles.append("\(s.title)（\(String(format: "0x%02X", Int(s.code)))）") }
@@ -188,6 +206,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             var sel = 0
             if cur != 0, let idx = inputs.firstIndex(where: { $0.code == cur }) { sel = idx + 1 }
             let p = ClosurePopUp(items: titles, selected: sel)
+            p.translatesAutoresizingMaskIntoConstraints = false
+            p.widthAnchor.constraint(equalToConstant: 240).isActive = true
             p.onSelect = { idx in
                 Store.setSelfPort(idx == 0 ? 0 : inputs[idx - 1].code, i)
                 self.onChanged()
@@ -197,30 +217,45 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         // ---- 局域网联动 ----
         addSection(stack, "局域网联动")
+        addNote(stack, "两台电脑在同一个局域网时，一边切回另一边的接口，另一边会自动把摘掉的屏恢复回来。")
+
+        let enable = ClosureSwitch(title: "启用联动", on: Store.linkEnabled)
+        enable.onToggle = { on in
+            Store.linkEnabled = on
+        }
+        addArranged(stack, enable)
+
         let portField = ClosureField(frame: .zero)
         portField.stringValue = String(Store.linkPort)
         portField.placeholderString = "47823"
         portField.onCommit = { v in
             if let p = UInt16(v.trimmingCharacters(in: .whitespaces)), p > 0 { Store.linkPort = p }
         }
-        addRow(stack, "UDP 端口", portField)
+        addRow(stack, "通信端口", portField)
 
-        let peer = NSTextField(labelWithString: Link.peerIp.isEmpty ? "尚未配对" : Link.peerIp)
+        let addr = NSTextField(labelWithString: "\(Link.localAddress()):\(Store.linkPort)")
+        addr.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        addr.textColor = .secondaryLabelColor
+        addRow(stack, "本机地址", addr)
+
+        let peer = NSTextField(labelWithString: Link.peerIp.isEmpty ? "还没有配对" : Link.peerIp)
         peer.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         peer.textColor = Link.peerIp.isEmpty ? .secondaryLabelColor : .labelColor
+        peerLabel = peer
 
-        let pairBtn = NSButton(title: "查找对端", target: self, action: #selector(doPair))
+        let pairBtn = NSButton(title: "搜索另一台电脑", target: self, action: #selector(doPair))
         pairBtn.bezelStyle = .rounded
         pairBtn.controlSize = .small
 
         let peerRow = NSStackView(views: [peer, pairBtn])
         peerRow.orientation = .horizontal
-        peerRow.spacing = 8
+        peerRow.spacing = 10
         peerRow.alignment = .centerY
-        addRow(stack, "已配对", peerRow)
+        addRow(stack, "配对的电脑", peerRow)
 
-        addNote(stack, "Windows 端切走时会把屏摘掉。这里切回 DP 之前会先广播一条通知，"
-                     + "Windows 收到就把屏恢复成原来的排布。两端端口必须一致。")
+        addNote(stack, "配对方法：两台电脑都开着 MonitorInput，点「搜索另一台电脑」，"
+                     + "对面会自动应答。哪边点都行，点一次就够。"
+                     + "「本机地址」应该和对面的地址在同一网段（前三段一样）。")
 
         // ---- 常规 ----
         addSection(stack, "常规")
@@ -255,22 +290,36 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         buttons.alignment = .centerY
         addArranged(stack, buttons)
 
+        // 外面再包一层 flipped 的容器当 documentView，否则内容会被摆到底部
+        let doc = FlippedView()
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(stack)
+
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.documentView = stack
+        scroll.documentView = doc
 
         let root = NSView()
         root.addSubview(scroll)
+
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: root.topAnchor),
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor, constant: 18),
-            stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor, constant: -20)
+
+            // 文档宽度跟可视区一致（不需要横向滚动），高度由内容撑开
+            doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            doc.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+            doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+
+            stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: padY),
+            stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: padX),
+            stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -padX),
+            doc.bottomAnchor.constraint(equalTo: stack.bottomAnchor, constant: padY)
         ])
         return root
     }
@@ -280,7 +329,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         l.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         l.textColor = .secondaryLabelColor
         if !stack.arrangedSubviews.isEmpty {
-            stack.setCustomSpacing(16, after: stack.arrangedSubviews.last!)
+            stack.setCustomSpacing(18, after: stack.arrangedSubviews.last!)
         }
         addArranged(stack, l)
     }
@@ -289,8 +338,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let l = NSTextField(wrappingLabelWithString: text)
         l.font = NSFont.systemFont(ofSize: 11)
         l.textColor = .tertiaryLabelColor
-        l.preferredMaxLayoutWidth = 480
-        addArranged(stack, l)
+        l.isSelectable = false
+        l.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(l)
+        l.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        // 换行高度要在宽度定下来之后才算得准，先给个上限
+        l.preferredMaxLayoutWidth = 520
     }
 
     private func addRow(_ stack: NSStackView, _ title: String, _ control: NSView) {
@@ -298,11 +351,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         t.font = NSFont.systemFont(ofSize: 12)
         t.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         t.translatesAutoresizingMaskIntoConstraints = false
-        t.widthAnchor.constraint(equalToConstant: 92).isActive = true
+        t.widthAnchor.constraint(equalToConstant: 108).isActive = true
 
         let r = NSStackView(views: [t, control])
         r.orientation = .horizontal
-        r.spacing = 8
+        r.spacing = 10
         r.alignment = .centerY
         r.distribution = .fill
         addArranged(stack, r)
@@ -318,7 +371,30 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     // MARK: 动作
 
     @objc private func doPair() {
+        guard Store.linkEnabled else {
+            peerLabel?.stringValue = "联动已关闭"
+            return
+        }
         Link.pair()
+        peerLabel?.textColor = .secondaryLabelColor
+        peerLabel?.stringValue = "正在搜索…"
+
+        pairTimer?.invalidate()
+        var ticks = 0
+        pairTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] t in
+            guard let self else { t.invalidate(); return }
+            ticks += 1
+            if !Link.peerIp.isEmpty {
+                self.peerLabel?.stringValue = Link.peerIp
+                self.peerLabel?.textColor = .labelColor
+                t.invalidate()
+                return
+            }
+            if ticks >= 14 {
+                self.peerLabel?.stringValue = "没找到，检查对面是否也开着"
+                t.invalidate()
+            }
+        }
     }
 
     @objc private func doAbout() {
