@@ -10,6 +10,8 @@
     <string>cn.monitorinput.switcher</string>
     <key>CFBundleExecutable</key>
     <string>MonitorInputMac</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>

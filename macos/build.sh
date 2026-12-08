@@ -12,6 +12,13 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
 
+# 应用图标（Finder / 启动台 / 程序坞都会读它）
+if [ -f AppIcon.icns ]; then
+    cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+else
+    echo "警告: 缺少 AppIcon.icns，图标会显示为空白。可运行 python3 make_icns.py 重新生成" >&2
+fi
+
 echo "==> 编译 ($ARCH)"
 swiftc -O \
     -target "${ARCH}-apple-macos12.0" \

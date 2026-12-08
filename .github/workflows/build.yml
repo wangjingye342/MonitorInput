@@ -47,6 +47,10 @@ jobs:
           file "$MNT/MonitorInputMac.app/Contents/MacOS/MonitorInputMac"
           test -d "$MNT/MonitorInputMac.app" || { echo "::error::DMG 里没有 app"; exit 1; }
           test -L "$MNT/Applications"          || { echo "::error::缺少 Applications 软链接"; exit 1; }
+          test -f "$MNT/MonitorInputMac.app/Contents/Resources/AppIcon.icns" \
+            || { echo "::error::缺少应用图标 AppIcon.icns"; exit 1; }
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" \
+            "$MNT/MonitorInputMac.app/Contents/Info.plist"
           lipo -archs "$MNT/MonitorInputMac.app/Contents/MacOS/MonitorInputMac" | grep -q arm64 \
             || { echo "::error::不是 arm64"; exit 1; }
           hdiutil detach "$MNT" -quiet
