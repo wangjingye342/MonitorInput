@@ -84,23 +84,26 @@ cd macos
 ./make-dmg.sh     # 可选，打成 DMG（仅 macOS 可用）
 ```
 
-产物 `MonitorInputMac.app` 拖进「应用程序」即可。菜单栏出现 ⇄ 图标，点开就是同样的输入源列表：
+产物 `MonitorInputMac.app` 拖进「应用程序」即可。菜单栏出现 ⇄ 图标，点开是**和 Windows 版同一套自绘面板**（不是原生菜单）：
 
+- 输入源做成滑块分段控件，选中块实心强调色，280ms 缓动滑动
+- 面板 130ms 淡入，跟随系统深浅色
 - 顶部显示当前输入（读 VCP `0x60`，失败显示"未响应"）
-- 点任意一项立即切换
-- 接了多台外接屏时，菜单里会出现 **显示器** 子菜单，按名字选
+- 接了多台外接屏时，滑块上方多一行显示器选择，点了就地换屏，面板不关闭也不移位
 - **镜像到内建屏幕**：解决 USB-C 抢屏，桌面不再扩展出去（见下文）
 - 开机自动启动：写入 `~/Library/LaunchAgents/cn.monitorinput.switcher.plist`
+- 键盘：`←` `→` 选择、`Enter` 确认、`Esc` 关闭
 
 首次运行若被 Gatekeeper 拦下：系统设置 → 隐私与安全性 → **仍要打开**。
 
-想自定义输入源名称，可新建 `~/Library/Application Support/MonitorInput/inputs.conf`：
+想自定义输入源名称，可新建 `~/Library/Application Support/MonitorInput/inputs.conf`。
+竖线后是滑块上的短名（分段只有 ~63pt 宽，放不下全名时用得上）：
 
 ```
-10=DisplayPort
-11=HDMI 1
-12=HDMI 2
-0F=USB-C
+10=DisplayPort|DP
+11=HDMI 1|HDMI1
+12=HDMI 2|HDMI2
+0F=USB-C|USB-C
 ```
 
 ---

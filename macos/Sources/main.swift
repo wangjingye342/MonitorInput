@@ -140,19 +140,37 @@ enum DisplayScanner {
 struct InputSource {
     let code: UInt16
     let title: String
+    /// 滑块上的短名。分段宽度只有 ~63pt，全名放不下
+    let short: String
+
+    init(code: UInt16, title: String, short: String? = nil) {
+        self.code = code
+        self.title = title
+        self.short = short ?? InputSource.abbreviate(title)
+    }
+
+    /// "DisplayPort" -> "DP"，"HDMI 1" -> "HDMI1"，"USB-C" -> "USB-C"
+    static func abbreviate(_ t: String) -> String {
+        let compact = t.replacingOccurrences(of: " ", with: "")
+        if compact.count <= 5 { return compact }
+        // 取每个单词首字母
+        let initials = t.split(separator: " ").compactMap { $0.first }.map(String.init).joined()
+        if initials.count >= 2 && initials.count <= 5 { return initials.uppercased() }
+        return String(compact.prefix(5))
+    }
 }
 
 enum Config {
     /// 与 Windows 版一致：10=DP, 11=HDMI1, 12=HDMI2, 0F=USB-C
     static var inputs: [InputSource] {
         let defaults: [InputSource] = [
-            InputSource(code: 0x10, title: "DisplayPort"),
-            InputSource(code: 0x11, title: "HDMI 1"),
-            InputSource(code: 0x12, title: "HDMI 2"),
-            InputSource(code: 0x0F, title: "USB-C")
+            InputSource(code: 0x10, title: "DisplayPort", short: "DP"),
+            InputSource(code: 0x11, title: "HDMI 1", short: "HDMI1"),
+            InputSource(code: 0x12, title: "HDMI 2", short: "HDMI2"),
+            InputSource(code: 0x0F, title: "USB-C", short: "USB-C")
         ]
         // 可选：~/Library/Application Support/MonitorInput/inputs.conf
-        // 每行 "十六进制值=名称"，存在时覆盖默认表
+        // 每行 "十六进制值=名称" 或 "十六进制值=全名|短名"，存在时覆盖默认表
         let path = ("~/Library/Application Support/MonitorInput/inputs.conf" as NSString)
             .expandingTildeInPath
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return defaults }
@@ -165,7 +183,14 @@ enum Config {
                 $0.trimmingCharacters(in: .whitespaces)
             }
             guard parts.count == 2, let code = UInt16(parts[0], radix: 16), !parts[1].isEmpty else { continue }
-            parsed.append(InputSource(code: code, title: parts[1]))
+
+            let nameParts = parts[1].split(separator: "|", maxSplits: 1).map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+            let title = nameParts[0]
+            let short = nameParts.count > 1 && !nameParts[1].isEmpty ? nameParts[1] : nil
+            guard !title.isEmpty else { continue }
+            parsed.append(InputSource(code: code, title: title, short: short))
         }
         return parsed.isEmpty ? defaults : parsed
     }
@@ -434,9 +459,9 @@ final class PanelView: NSView {
             div2Rect = NSRect(x: L.pad, y: y, width: contentW, height: 1)
             y += 1 + L.gap
         } else {
+            // 没有显示器时滑块整块不占位，否则底部行会溢出面板
             segRect = .zero
-            div2Rect = NSRect(x: L.pad, y: y, width: contentW, height: 1)
-            y += 1 + L.gap
+            div2Rect = .zero
         }
 
         rowRects = RowKind.allCases.map { _ in
@@ -547,8 +572,6 @@ final class PanelView: NSView {
         if model.hasDisplay {
             drawSegments()
             fill(div2Rect, theme.border)
-        } else {
-            fill(div2Rect, theme.border)
         }
         drawRows()
     }
@@ -634,7 +657,7 @@ final class PanelView: NSView {
 
         for (i, f) in frames.enumerated() {
             let selected = (i == model.selectedSeg)
-            text(model.inputs[i].title, in: f, size: 12, weight: selected ? .semibold : .medium,
+            text(model.inputs[i].short, in: f, size: 12, weight: selected ? .semibold : .medium,
                  color: selected ? theme.onAccent : theme.textSecondary, align: .center)
         }
     }
