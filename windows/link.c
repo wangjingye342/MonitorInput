@@ -32,6 +32,21 @@ static DWORD g_netIp[LINK_MAX_NET];
 static int   g_netBits[LINK_MAX_NET];
 static int   g_netCount = 0;
 
+// 本机所有 IPv4 的点分字符串。广播绕回来、或者从另一张网卡发回自己时，
+// 来源地址会是其中之一，必须全部跳过 —— 只比对"最像局域网的那个"不够，
+// 实测会把 198.18.0.1（Meta 虚拟网卡）当成对端记下来。
+#define LINK_MAX_LOCAL 8
+static char  g_localAll[LINK_MAX_LOCAL][20];
+static int   g_localAllCount = 0;
+
+static BOOL isSelfAddr(const char *ip) {
+    if (!ip || !ip[0]) return TRUE;
+    if (!strncmp(ip, "127.", 4)) return TRUE;
+    for (int i = 0; i < g_localAllCount; i++)
+        if (!strcmp(ip, g_localAll[i])) return TRUE;
+    return FALSE;
+}
+
 static void sendRaw(const char *msg, DWORD ipHostOrder) {
     struct sockaddr_in to;
     ZeroMemory(&to, sizeof(to));
@@ -149,6 +164,7 @@ static void resolveLocalIp(void) {
     int best = -1;
     DWORD bestIp = 0;
     g_netCount = 0;
+    g_localAllCount = 0;
     for (IP_ADAPTER_ADDRESSES *a = buf; a; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp) continue;
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
@@ -162,6 +178,14 @@ static void resolveLocalIp(void) {
             DWORD ip = ntohl(((struct sockaddr_in *)u->Address.lpSockaddr)->sin_addr.s_addr);
             int sc = ipScore(ip) + bonus;
             if (sc > best) { best = sc; bestIp = ip; }
+
+            // 记下所有本机地址，收包时用来判断"这是不是我自己发的"
+            if (g_localAllCount < LINK_MAX_LOCAL) {
+                snprintf(g_localAll[g_localAllCount], 20, "%u.%u.%u.%u",
+                         (unsigned)(ip >> 24) & 0xFF, (unsigned)(ip >> 16) & 0xFF,
+                         (unsigned)(ip >> 8) & 0xFF, (unsigned)ip & 0xFF);
+                g_localAllCount++;
+            }
 
             // 顺便记下网段，广播时要按网段各发一份
             if (sc > 0 && g_netCount < LINK_MAX_NET) {
@@ -237,10 +261,9 @@ static DWORD WINAPI linkThread(LPVOID param) {
             }
         }
 
-        // 自己发的广播也会回到自己这里，跳过；回环那份也要跳过，
-        // 否则会把自己的 HELLO 当成对端，把 PeerIp 记成 127.0.0.1
-        if (!strncmp(fromIp, "127.", 4)) continue;
-        if (g_localIp[0] != '0' && !strcmp(fromIp, g_localIp)) continue;
+        // 自己发的广播也会回到自己这里，跳过。必须按"所有本机地址"判断：
+        // 只比对最像局域网的那个，会把从 Meta 网卡发回来的包当成对端。
+        if (isSelfAddr(fromIp)) continue;
 
         if (strncmp(buf, "MONITORINPUT/1 RESTORE", 22) == 0) {
             unsigned int port = 0;
