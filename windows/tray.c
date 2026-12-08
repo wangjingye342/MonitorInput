@@ -19,7 +19,7 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "1.6.3"   // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "1.6.4"   // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -45,6 +45,7 @@
 #define SID_EDITCFG      403
 #define SID_UPDATE       404
 #define SID_ABOUT        405
+#define SID_LOG          406   // 打开调试日志
 #define SID_RENAME_ITEM  500
 
 // ---------------- DDC/CI ----------------
@@ -164,6 +165,7 @@ static void savePeerPort(DWORD port);
 static void refreshSettings(void);
 static void onSettingsAction(int id, int index);
 static void showAbout(void);
+static void openDebugLog(void);
 static void checkUpdateQuietly(void);
 static void promptUpdate(void);
 
@@ -1463,7 +1465,22 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
 
     setRow(&rows[n++], SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
     setRow(&rows[n++], SR_ROW, SID_UPDATE, 0, L"检查更新", L"GitHub");
-    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.3");
+    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.4");
+
+    // ---- 诊断（和 Mac 端同一套）----
+    setRow(&rows[n++], SR_GROUP, 0, 0, L"诊断", NULL);
+
+    WCHAR pv[64];
+    if (Link_PeerVersion()[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, Link_PeerVersion(), -1, pv, 64);
+        pv[63] = 0;
+    } else {
+        wcscpy(pv, L"未报版本");
+    }
+    setRow(&rows[n++], SR_ROW, 0, 0, L"对端版本", pv);
+    rows[n - 1].enabled = FALSE;
+
+    setRow(&rows[n++], SR_ROW, SID_LOG, 0, L"调试日志", L"点击打开");
 
     *pn = n;
 }
@@ -1607,7 +1624,31 @@ static void onSettingsAction(int id, int index) {
     case SID_ABOUT:
         showAbout();
         break;
+
+    case SID_LOG:
+        openDebugLog();
+        break;
     }
+}
+
+// 打开调试日志。日志只在同目录存在 debug.on 时才写，所以先看看有没有
+static void openDebugLog(void) {
+    WCHAR dir[MAX_PATH];
+    GetModuleFileNameW(NULL, dir, MAX_PATH);
+    WCHAR *sl = wcsrchr(dir, L'\\');
+    if (sl) sl[1] = 0;
+
+    WCHAR log[MAX_PATH];
+    swprintf(log, MAX_PATH, L"%sdebug.log", dir);
+    if (GetFileAttributesW(log) == INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(NULL,
+            L"还没有生成调试日志。\n\n"
+            L"在程序所在目录新建一个空文件 debug.on，重启程序后就会开始记录。",
+            APP_TITLE, MB_ICONINFORMATION);
+        ShellExecuteW(NULL, L"open", dir, NULL, NULL, SW_SHOWNORMAL);
+        return;
+    }
+    ShellExecuteW(NULL, L"open", log, NULL, NULL, SW_SHOWNORMAL);
 }
 
 static void showAbout(void) {

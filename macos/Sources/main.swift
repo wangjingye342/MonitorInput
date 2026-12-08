@@ -118,12 +118,19 @@ final class DDCDisplay {
             guard r == kIOReturnSuccess else { continue }
 
             // 回复报文：6E 88 02 <vcp> <type> <maxHi> <maxLo> <curHi> <curLo> <chk>
-            // 前面可能夹带无效字节，所以按特征位定位
+            // 前面可能夹带无效字节，所以按特征位定位。
+            // 光比对 6E 88 02 不够 —— 缓冲区里凑巧出现这三个字节就会解出垃圾
+            // （实测读出过 0x1200 这种根本不是输入源的值），所以还要核对 vcp 本身。
             guard let i = reply.firstIndex(of: 0x6E),
                   i + 8 < reply.count,
                   reply[i + 1] == 0x88,
-                  reply[i + 2] == 0x02 else { continue }
-            return UInt16(reply[i + 7]) << 8 | UInt16(reply[i + 8])
+                  reply[i + 2] == 0x02,
+                  reply[i + 3] == vcp else { continue }
+
+            let v = UInt16(reply[i + 7]) << 8 | UInt16(reply[i + 8])
+            // 输入源代码最大也就 0xFF，超了就是解错了
+            if vcp == VCP_INPUT && v > 0xFF { continue }
+            return v
         }
         return nil
     }
@@ -142,7 +149,43 @@ final class DDCDisplay {
     }
 
     var currentInput: UInt16? { read(VCP_INPUT) }
+
     @discardableResult func setInput(_ code: UInt16) -> Bool { write(VCP_INPUT, code) }
+
+    /// 真正切一次输入源，并确认它到底成没成。
+    ///
+    /// 坑在这里：Apple Silicon 上 `IOAVServiceWriteI2C` 在显示器根本不在这一路
+    /// 的时候**照样返回 kIOReturnSuccess** —— 总线层发出去了，显示器那头没收到。
+    /// 光看返回值会以为切成功了，于是既不会去求对端帮忙，也不会报错。
+    ///
+    /// 所以改成看结果：
+    ///   写之前能读到   → 说明屏在本机这一路，写进去是有意义的
+    ///   写之后读不到   → 通道断了，说明确实切走了，算成功
+    ///   写之后还是旧值 → 没切动，算失败
+    ///   写之前就读不到 → 本机根本控制不了这块屏，算失败
+    enum SwitchResult: Equatable {
+        case done          // 确实切过去了
+        case unreachable   // 本机够不着，得请对端代劳
+    }
+
+    func switchInput(_ code: UInt16) -> SwitchResult {
+        guard let before = currentInput else {
+            return .unreachable       // 写之前就读不到，写了也是白写
+        }
+        _ = write(VCP_INPUT, code)
+        usleep(500_000)
+        guard let after = currentInput else {
+            return .done              // 切走了，通道断了
+        }
+        if after == code { return .done }
+        Log.w("写入返回成功但回读还是 0x\(String(format: "%02X", Int(after)))，判定没切动")
+        // 有一种情况会走到这儿：屏在本机这一路但指令被吞了。再补一次。
+        _ = write(VCP_INPUT, code)
+        usleep(500_000)
+        if let again = currentInput, again == code { return .done }
+        if currentInput == nil { return .done }
+        return .unreachable
+    }
 }
 
 // MARK: - 显示器枚举
@@ -473,6 +516,9 @@ enum Link {
     /// 排查"功能没生效"时先排除掉"版本不对"这一条。
     static var version = ""
 
+    /// 对端插在哪一路（HELLO 报文里带过来的），面板上画空心点用
+    static var peerPort: UInt16 = 0
+
     /// 最近一条发出去 / 收到的报文，设置窗口的「诊断」里会显示
     static var lastSent = ""
     static var lastRecv = ""
@@ -569,7 +615,9 @@ enum Link {
                 Log.w("← \(ip) \(text)")
 
                 if text.hasPrefix("MONITORINPUT/1 HELLO") {
+                    // HELLO <端口> [版本]
                     let parts = text.split(separator: " ")
+                    if parts.count >= 3, let p = UInt16(parts[2], radix: 16) { peerPort = p }
                     if parts.count >= 4 { lastPeerVersion = String(parts[3]) }
                 }
 
@@ -796,8 +844,10 @@ struct PanelModel {
     var currentLabel: String = "未响应"
     var monitors: [String] = []
     var monIndex: Int = 0
-    var mirrorOn: Bool = false
-    var autostartOn: Bool = false
+    /// 本机插在哪一路（实心点）
+    var selfCode: UInt16?
+    /// 配对的那台电脑插在哪一路（空心点）
+    var peerCode: UInt16?
 
     var hasDisplay: Bool { !inputs.isEmpty }
 
@@ -810,21 +860,21 @@ struct PanelModel {
         var h = L.pad + L.headerH + L.gap + 1 + L.gap
         if m.monitors.count > 1 { h += L.monH + L.gap }
         if m.hasDisplay { h += L.segH + L.gap + 1 + L.gap }
-        h += L.rowH * 4
+        h += L.rowH * CGFloat(RowKind.allCases.count)
         h += L.pad
         return h
     }
 }
 
 enum RowKind: Int, CaseIterable {
-    case mirror, autostart, settings, quit
+    // 和 Windows 面板保持一致：只留「设置…」和「退出」。
+    // 开机自启、镜像这些都在设置窗口里，主面板不该挤。
+    case settings, quit
 
     var title: String {
         switch self {
-        case .mirror:    return "镜像到内建屏幕"
-        case .autostart: return "开机自动启动"
-        case .settings:  return "设置…"
-        case .quit:      return "退出"
+        case .settings: return "设置…"
+        case .quit:     return "退出"
         }
     }
 }
@@ -1104,6 +1154,28 @@ final class PanelView: NSView {
             text(model.inputs[i].short, in: f, size: 12, weight: selected ? .semibold : .medium,
                  color: selected ? theme.onAccent : theme.textSecondary, align: .center)
         }
+
+        // 右上角小圆点：实心 = 本机接的那一路，空心 = 配对的那台电脑接的那一路。
+        // 颜色跟背景反着来 —— 选中段是橙底，点就得是深色，不然糊在一起看不见。
+        let dot: CGFloat = 5
+        for (i, f) in frames.enumerated() {
+            let selected = (i == model.selectedSeg)
+            let code = model.inputs[i].code
+            let dx = f.maxX - 13
+            let dy = f.minY + 8
+            let rect = NSRect(x: dx, y: dy, width: dot, height: dot)
+
+            if let selfCode = model.selfCode, code == selfCode {
+                (selected ? theme.onAccent : theme.accent).setFill()
+                NSBezierPath(ovalIn: rect).fill()
+            }
+            if let peer = model.peerCode, code == peer, peer != model.selfCode {
+                let p = NSBezierPath(ovalIn: rect)
+                p.lineWidth = 1
+                (selected ? theme.onAccent : theme.textSecondary).setStroke()
+                p.stroke()
+            }
+        }
     }
 
     private func drawRows() {
@@ -1122,14 +1194,7 @@ final class PanelView: NSView {
             text(kind.title, in: textRect, size: 12.5, weight: .regular,
                  color: kind == .quit ? theme.textSecondary : theme.textPrimary)
 
-            switch kind {
-            case .mirror:
-                drawSwitch(model.mirrorOn, in: switchRect(in: r))
-            case .autostart:
-                drawSwitch(model.autostartOn, in: switchRect(in: r))
-            case .settings, .quit:
-                break
-            }
+            // 这两行都没有开关，只是可点的文字
         }
     }
 
@@ -1270,8 +1335,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panelView: PanelView?
     private var lastKnownInput: UInt16?
     private var refreshing = false
-    /// 是我们自己把外接屏镜像掉的（切走时）。切回来要还原，别动用户手动设的。
+    /// 是我们自己把外接屏镜像掉的（DDC 读不到时）。恢复后要还原，别动用户手动设的。
     private var autoMirrored = false
+    /// 连续几次读不到 DDC，用来消抖
+    private var darkTicks = 0
+    private var tickTimer: Timer?
 
     private var selIndex: Int {
         get { UserDefaults.standard.integer(forKey: "SelectedDisplay") }
@@ -1313,6 +1381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         Link.onSwitchRequest = { [weak self] code in self?.applyRemoteSwitch(code) }
         Link.startListening()
+        startTicking()
     }
 
     // MARK: 面板
@@ -1329,19 +1398,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func buildModel() -> PanelModel {
         var m = PanelModel()
+        // 输入源列表来自配置，和有没有扫到显示器无关。
+        // 之前扫不到屏就把 inputs 清空，结果整个滑块都不画 —— 显示器接在
+        // Windows 那一路时，Mac 面板上根本没东西可点。
         m.inputs = Config.inputs
         m.monitors = displays.map { $0.name }
         m.monIndex = currentIndex
-        m.mirrorOn = DisplayMirror.isMirrored
-        m.autostartOn = Autostart.isEnabled
+        m.selfCode = Link.selfPort != 0 ? Link.selfPort : nil
+        m.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
 
-        if displays.isEmpty {
-            m.inputs = []
-            m.currentCode = nil
-            m.currentLabel = "未检测到外接显示器"
+        m.currentCode = lastKnownInput
+        if let c = lastKnownInput {
+            m.currentLabel = title(for: c)
+        } else if displays.isEmpty {
+            m.currentLabel = "不在这一路"
         } else {
-            m.currentCode = lastKnownInput
-            m.currentLabel = lastKnownInput.map { title(for: $0) } ?? "读取中…"
+            m.currentLabel = "读取中…"
         }
         return m
     }
@@ -1453,7 +1525,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func commitInput(_ code: UInt16) {
-        let wasSelf = Link.selfPort        // 切换前本机在哪一路
         lastKnownInput = code
         Link.selfPort = effectiveSelfPort(code)
         closePanel()
@@ -1463,15 +1534,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let target = current
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            let hex = String(format: "0x%02X", Int(code))
+
             // 先自己试。显示器就在本机这一路时能直接写进去，最快。
-            let ok = target?.setInput(code) ?? false
-            Log.w("切换 -> 0x\(String(format: "%02X", Int(code))) 本机写入\(ok ? "成功" : "失败")")
-            if !ok {
-                // 写不进去 = 显示器现在接在别的设备上（本机 USB-C 这路 DDC 断了）。
+            // 判定不能看 IOAVServiceWriteI2C 的返回值 —— 见 DDCDisplay.switchInput。
+            let r = target?.switchInput(code) ?? .unreachable
+            Log.w("切换 -> \(hex)：\(r == .done ? "本机切成功" : "本机够不着")")
+            if r == .unreachable {
+                // 显示器现在接在别的设备上（本机这路 DDC 断了）。
                 // 托对端代切，它一按显示器就转过来了。
                 Link.requestSwitch(code: code)
-            } else {
-                self.settleDesktop(away: (wasSelf != 0 && code != wasSelf))
             }
 
             // 切完再通知，不是切之前。先喊一声的话 Windows 会在显示器还没
@@ -1490,42 +1562,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// 切走之后 macOS 有可能仍然认为外接屏在（USB-C 的 DP Alt Mode 不会因为
-    /// 显示器换了输入就断），桌面于是继续扩到一块看不见的屏上，表现就是
-    /// "Mac 这边没把屏幕关掉"。等一秒确认它还活着，就镜像回内建屏把桌面收回来。
+    /// 每 4 秒看一眼：现在显示器到底在哪一路。
     ///
-    /// 单独开一条线程做，不挡住后面的联动通知。
-    private func settleDesktop(away: Bool) {
+    /// 除了更新面板，还负责一件事 —— USB-C 的 DP Alt Mode 不会因为显示器换了输入
+    /// 就断开，macOS 于是一直把那块屏当成可用的，桌面继续扩过去，看起来就像
+    /// "Mac 这边没把屏幕关掉"。所以只要"外接屏在、但 DDC 读不到"，就镜像回内建屏。
+    private func startTicking() {
+        tickTimer?.invalidate()
+        tickTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+    }
+
+    private func tick() {
+        if displays.isEmpty { displays = DisplayScanner.scan() }
+        guard let d = current, !refreshing else { return }
+        refreshing = true
+
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            Thread.sleep(forTimeInterval: 1.4)
+            let code = d.currentInput
             DispatchQueue.main.async {
                 guard let self else { return }
-                let n = DisplayMirror.activeDisplays().count
-                if away {
-                    if n > 1 && !DisplayMirror.isMirrored {
-                        if DisplayMirror.set(true) {
-                            self.autoMirrored = true
-                            Log.w("已镜像外接屏：切走后桌面不该再扩到那块屏上")
-                        }
-                    }
-                } else if self.autoMirrored {
-                    DisplayMirror.set(false)
-                    self.autoMirrored = false
-                    Log.w("已恢复扩展桌面")
+                self.refreshing = false
+                if let c = code {
+                    self.lastKnownInput = c
+                    Link.selfPort = self.effectiveSelfPort(c)
+                }
+                self.syncMirror(ddcOK: code != nil)
+                if let v = self.panelView {
+                    v.apply(currentCode: code,
+                            label: code.map { self.title(for: $0) } ?? "不在这一路",
+                            animated: false)
                 }
             }
+        }
+    }
+
+    /// 外接屏在，但 DDC 读不到 = 它现在显示的是另一台设备的画面。
+    /// 连续两次读不到才动手，避免链路抖动时来回镜像。
+    private func syncMirror(ddcOK: Bool) {
+        if ddcOK { darkTicks = 0 } else { darkTicks += 1 }
+        let hasExt = DisplayMirror.external != nil
+        guard hasExt else { return }
+
+        if !ddcOK && darkTicks >= 2 && !DisplayMirror.isMirrored {
+            if DisplayMirror.set(true) {
+                autoMirrored = true
+                Log.w("DDC 读不到，已镜像外接屏（桌面不再扩到那块看不见的屏上）")
+            }
+        } else if ddcOK && autoMirrored {
+            DisplayMirror.set(false)
+            autoMirrored = false
+            Log.w("DDC 恢复正常，已还原扩展桌面")
         }
     }
 
     /// 对端托我们切（Windows 那一路的 DDC 断了的时候）
     private func applyRemoteSwitch(_ code: UInt16) {
         guard let d = current else { return }
-        let wasSelf = Link.selfPort
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let ok = d.setInput(code)
-            Log.w("对端托切 -> 0x\(String(format: "%02X", Int(code))) 写入\(ok ? "成功" : "失败")")
-            if ok { self.settleDesktop(away: (wasSelf != 0 && code != wasSelf)) }
+            let r = d.switchInput(code)
+            Log.w("对端托切 -> 0x\(String(format: "%02X", Int(code)))：\(r == .done ? "已切过去" : "没切动")")
             Thread.sleep(forTimeInterval: 1.0)
             DispatchQueue.main.async {
                 self.displays = DisplayScanner.scan()
@@ -1550,16 +1648,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func handleRow(_ kind: RowKind) {
         switch kind {
-        case .mirror:
-            DisplayMirror.set(!DisplayMirror.isMirrored)
-            var m = panelView?.model
-            m?.mirrorOn = DisplayMirror.isMirrored
-            if let m { panelView?.refresh(model: m) }
-        case .autostart:
-            Autostart.set(!Autostart.isEnabled)
-            var m = panelView?.model
-            m?.autostartOn = Autostart.isEnabled
-            if let m { panelView?.refresh(model: m) }
         case .settings:
             closePanel()
             showSettings()
