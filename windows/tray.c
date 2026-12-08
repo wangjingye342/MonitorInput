@@ -16,6 +16,7 @@
 #include "display.h"
 #include "link.h"
 #include "update.h"
+#include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
 #define APP_REG_NAME    L"MonitorInputSwitcher"
@@ -25,6 +26,7 @@
 // 外部触发：向本程序窗口 PostMessage(WM_SWITCH_REQ, 输入源代码, 0) 即可切换
 #define WM_SWITCH_REQ   (WM_APP + 5)
 #define WM_UPDATE_READY (WM_APP + 6)   // 发现同目录下有待替换的新版本
+#define WM_CMD          (WM_APP + 7)   // 外部按 id 触发一个菜单动作（--cmd）
 
 #define ID_INPUT_BASE   1000
 #define ID_PREV         2001
@@ -32,6 +34,17 @@
 #define ID_AUTOSTART    2003
 #define ID_ABOUT        2004
 #define ID_EXIT         2005
+
+// 设置窗口里的动作 id
+#define SID_RENAME_MON   100   // + 显示器下标
+#define SID_SELF         200   // + 显示器下标
+#define SID_AUTOSTART    400
+#define SID_LINK         401
+#define SID_PAIR         402
+#define SID_EDITCFG      403
+#define SID_UPDATE       404
+#define SID_ABOUT        405
+#define SID_RENAME_ITEM  500
 
 // ---------------- DDC/CI ----------------
 typedef struct { HANDLE h; WCHAR desc[128]; } PHYSICAL_MONITOR;
@@ -93,7 +106,8 @@ static BOOL   g_autoHide = TRUE;       // 切走后是否把该屏幕从桌面�
 static int    g_linkPort = LINK_DEFAULT_PORT;   // 联动 UDP 端口
 static DWORD  g_defSelf = 0;           // [*] 段的 self=
 static BOOL   g_hasDefSelf = FALSE;
-static BOOL   g_pickMode = FALSE;      // TRUE = 面板只用来挑端口（改名用）
+static DWORD  g_peerSelfPort = 0;      // 配对设备接在哪一路（0 = 未知）
+static BOOL   g_linkOn = TRUE;         // 联动开关
 static WCHAR  g_updateSkip[MAX_PATH] = L"";   // 用户已经拒绝过的新版，不再重复问
 static DWORD  g_hiddenSelfPort = 0;    // 挂起时本机端口，联动恢复时用来判断对方是否切回了本机
 
@@ -107,8 +121,10 @@ static volatile LONG g_rescan  = 0;
 
 static DWORD g_cur = 0;
 static BOOL  g_curOk = FALSE;
+static int   g_curMon = -1;    // g_cur 是哪台显示器的读数（切换显示器时不能混用）
 static DWORD g_prev = 0;
 static BOOL  g_hasPrev = FALSE;
+static int   g_prevMon = -1;
 
 static WCHAR g_exePath[MAX_PATH];
 
@@ -135,6 +151,11 @@ static BOOL loadSelfPort(const WCHAR *key, DWORD *out);
 static void loadConfig(void);
 static void nameMonitors(void);
 static void showMenu(void);
+static void savePeerIp(const char *ip);
+static void savePeerPort(DWORD port);
+static void refreshSettings(void);
+static void onSettingsAction(int id, int index);
+static void showAbout(void);
 static void checkUpdateQuietly(void);
 static void promptUpdate(void);
 
@@ -235,13 +256,93 @@ static int itemsFor(int monIdx, INPUT_ITEM **out) {
     return g_defCount;
 }
 
-// 本机接在哪一路输入：配置 self= > 自动识别的注册表值 > [*] 的 self=
+// 端口名里是否含某个词（大小写不敏感）
+static BOOL labelHas(int monIdx, DWORD code, const WCHAR *needle) {
+    INPUT_ITEM *its = NULL;
+    int n = itemsFor(monIdx, &its);
+    for (int i = 0; i < n; i++) {
+        if (its[i].code != code) continue;
+        const WCHAR *p = its[i].label;
+        size_t nl = wcslen(needle);
+        for (; *p; p++) if (_wcsnicmp(p, needle, nl) == 0) return TRUE;
+        return FALSE;
+    }
+    return FALSE;
+}
+
+// 按名字找一路端口，优先小编码（HDMI 1 在 HDMI 2 前面）
+static DWORD portByName(int monIdx, const WCHAR *needle) {
+    INPUT_ITEM *its = NULL;
+    int n = itemsFor(monIdx, &its);
+    DWORD best = 0;
+    for (int i = 0; i < n; i++) {
+        const WCHAR *p = its[i].label;
+        size_t nl = wcslen(needle);
+        BOOL hit = FALSE;
+        for (; *p; p++) if (_wcsnicmp(p, needle, nl) == 0) { hit = TRUE; break; }
+        if (!hit) continue;
+        if (!best || its[i].code < best) best = its[i].code;
+    }
+    return best;
+}
+
+// 这台屏在 Windows 上是插在哪种接口上。
+// 只问系统拓扑，不碰 DDC——所以屏幕被切到别的设备之后照样查得到。
+// 返回 0 表示判断不出来。
+static DWORD techPortHint(int monIdx) {
+    if (monIdx < 0 || monIdx >= g_monTotal) return 0;
+    int tech = Disp_OutputTech(g_mons[monIdx].devName);
+    if (tech < 0) return 0;
+
+    if (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL ||
+        tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED) {
+        DWORD p = portByName(monIdx, L"DisplayPort");
+        if (!p) p = portByName(monIdx, L"DP");
+        return p;
+    }
+    if (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI) {
+        DWORD p = portByName(monIdx, L"HDMI");
+        return p;
+    }
+    return 0;
+}
+
+// 存下来的本机端口和实际插的线对不对得上。
+// 只在"明显矛盾"时返回 FALSE，别把用户自己填的值误判掉：
+//   DP 线却记成 HDMI，或者 HDMI 线却记成 DP / USB-C。
+static BOOL portMatchesTech(int monIdx, DWORD port) {
+    if (!port) return FALSE;
+    int tech = Disp_OutputTech(g_mons[monIdx].devName);
+    if (tech < 0) return TRUE;                 // 查不到就不下结论
+
+    if (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI)
+        return !(labelHas(monIdx, port, L"DP") || labelHas(monIdx, port, L"DisplayPort") ||
+                 labelHas(monIdx, port, L"USB-C") || labelHas(monIdx, port, L"Type-C"));
+
+    if (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL ||
+        tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED)
+        return !labelHas(monIdx, port, L"HDMI");
+
+    return TRUE;
+}
+
+// 本机接在哪一路输入：配置 self= > 自动识别的注册表值 > 接口类型推断 > [*] 的 self=
 static DWORD selfPortFor(int monIdx) {
     if (monIdx >= 0 && monIdx < g_monTotal) {
         MON_CFG *c = findCfg(g_mons[monIdx].key);
-        if (c && c->hasSelf) return c->selfPort;
+        if (c && c->hasSelf) return c->selfPort;   // 手动指定，最高优先级
+
         DWORD v = 0;
-        if (loadSelfPort(g_mons[monIdx].key, &v)) return v;
+        BOOL have = loadSelfPort(g_mons[monIdx].key, &v) && v != 0;
+        if (have && !portMatchesTech(monIdx, v)) {
+            // 记的和实际插的线对不上——多半是以前 DDC 读不到时留下的旧值
+            dbglog("本机端口 0x%02lX 与接口类型矛盾，改用拓扑推断", v);
+            have = FALSE;
+        }
+        if (have) return v;
+
+        DWORD hint = techPortHint(monIdx);
+        if (hint) return hint;
     }
     return g_hasDefSelf ? g_defSelf : 0;
 }
@@ -327,6 +428,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
         if (InterlockedExchange(&g_rescan, 0)) {
             releaseMonitor();
             scanMonitors();
+            Link_SetSelfPort(selfPortFor(g_monSel));
         }
 
         LONG pend = InterlockedExchange(&g_pending, -1);
@@ -336,7 +438,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
         if (pend >= 0) {
             want = (DWORD)pend;
             EnterCriticalSection(&g_cs);
-            if (g_curOk) { g_prev = g_cur; g_hasPrev = TRUE; }
+            if (g_curOk) { g_prev = g_cur; g_hasPrev = TRUE; g_prevMon = g_curMon; }
             LeaveCriticalSection(&g_cs);
             if (openSelected()) {
                 SetLastError(0);
@@ -357,18 +459,41 @@ static DWORD WINAPI workerProc(LPVOID unused) {
 
         if (didSwitch) dbglog("切换后回读 ok=%d 值=0x%02lX", ok, cur);
 
-        // 配置里没写 self= 时，用第一次读到的输入源当"本机端口"并记住
-        if (ok && !didSwitch && selfPortFor(g_monSel) == 0 &&
+        // DDC 只有"当前正显示的那一路"能读通。既然读到了，就说明这块屏此刻
+        // 就接在本机这一路上，读到的值就是本机端口——直接采信，顺便把以前
+        // 可能记错的旧值改掉。配置里手写了 self= 的除外（用户说了算）。
+        if (ok && !didSwitch && cur >= 0x01 && cur <= 0x20 &&
             g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0]) {
-            saveSelfPort(g_mons[g_monSel].key, cur);
-            dbglog("自动识别本机端口 0x%02lX（显示器 %d）", cur, g_monSel + 1);
+            MON_CFG *c = findCfg(g_mons[g_monSel].key);
+            DWORD known = 0;
+            BOOL have = loadSelfPort(g_mons[g_monSel].key, &known);
+            if (!(c && c->hasSelf) && (!have || known != cur)) {
+                saveSelfPort(g_mons[g_monSel].key, cur);
+                dbglog("识别本机端口 0x%02lX（显示器 %d，原记录 0x%02lX）",
+                       cur, g_monSel + 1, have ? known : 0);
+            }
         }
 
         // 切到「不是本机」的端口后，把这块屏从桌面拓扑里摘掉。
         // 否则 Windows 仍会往那块看不见的屏上扩展，窗口就丢了。
         if (didSwitch && g_autoHide) {
             DWORD self = selfPortFor(g_monSel);
-            if (self && want != self) {
+
+            // 有些显示器切到别的输入后就断 DDC，本机端口永远读不到。
+            // 这时用"切换前最后一次读到的值"兜底——用户就是从那儿切走的。
+            // 注意必须是同一台屏的读数，否则会把另一台屏的端口记到这台头上。
+            if (!self) {
+                EnterCriticalSection(&g_cs);
+                if (g_curOk && g_cur && g_curMon == g_monSel) self = g_cur;
+                LeaveCriticalSection(&g_cs);
+                if (self && g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0]) {
+                    saveSelfPort(g_mons[g_monSel].key, self);
+                    dbglog("用切换前的读数补上本机端口 0x%02lX", self);
+                }
+            }
+
+            // self 还是未知就一律挂起：用户主动切走，就是要去别的设备了
+            if (!self || want != self) {
                 WCHAR dev[64];
                 wcsncpy(dev, g_mons[g_monSel].devName, 63);
                 dev[63] = 0;
@@ -387,7 +512,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
 
         EnterCriticalSection(&g_cs);
         g_curOk = ok;
-        if (ok) g_cur = cur;
+        if (ok) { g_cur = cur; g_curMon = g_monSel; }
         LeaveCriticalSection(&g_cs);
 
         // 每 6 次（约 30 秒）看一眼同目录有没有丢进来的新版本
@@ -969,26 +1094,6 @@ static void refreshAfterRename(void) {
     refreshIcon();
 }
 
-static void doRenameMonitor(void) {
-    if (g_monSel < 0 || g_monSel >= g_monTotal) return;
-    if (!g_mons[g_monSel].key[0]) {
-        MessageBoxW(g_hwnd, L"这块屏没识别出型号，配置里没有它的段，暂时改不了名。",
-                    APP_TITLE, MB_ICONINFORMATION);
-        return;
-    }
-    WCHAR out[64];
-    if (!RenameBox(g_hwnd, L"重命名显示器",
-                   L"显示在面板顶部，例如「主屏」「竖屏」",
-                   g_mons[g_monSel].name, out, 64)) return;
-    if (cfgSetName(g_mons[g_monSel].key, out)) {
-        refreshAfterRename();
-        showMenu();          // 重开面板，让用户马上看见改完的样子
-    } else {
-        MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
-                    APP_TITLE, MB_ICONWARNING);
-    }
-}
-
 static void doRenameInput(int idx) {
     INPUT_ITEM *its = NULL;
     int n = itemsFor(g_monSel, &its);
@@ -1036,7 +1141,27 @@ static void doRestore(void) {    BOOL did = Disp_IsHidden() ? Disp_Restore() : D
 }
 
 // 联动线程回调：Mac 切回本机端口前广播，收到就恢复
-static void onLinkRestore(unsigned int port) {
+static void onLinkEvent(const char *verb, const char *fromIp, unsigned int port) {
+    if (!g_linkOn) return;
+
+    // ---- 配对：记住对方是谁、接在哪一路 ----
+    if (verb && !strcmp(verb, "HELLO")) {
+        BOOL changed = FALSE;
+        if (fromIp && fromIp[0] && strcmp(Link_PeerIp(), fromIp) != 0) {
+            Link_SetPeerIp(fromIp);
+            savePeerIp(fromIp);
+            changed = TRUE;
+            dbglog("联动：已与 %s 配对", fromIp);
+        }
+        if (port && g_peerSelfPort != port) {
+            g_peerSelfPort = port;
+            savePeerPort(port);
+            changed = TRUE;
+        }
+        if (changed && g_hwnd) PostMessageW(g_hwnd, WM_DONE, 0, 0);
+        return;
+    }
+
     if (!Disp_Pending()) return;      // 本机没挂起任何屏，不用理会
 
     // 报文里的目标端口不是本机端口，说明对方切到别的设备去了，别把屏恢复出来
@@ -1101,6 +1226,316 @@ static void checkUpdateQuietly(void) {
     if (!Update_FindNew(newPath, MAX_PATH)) return;
     if (g_updateSkip[0] && !_wcsicmp(g_updateSkip, newPath)) return;
     if (g_hwnd) PostMessageW(g_hwnd, WM_UPDATE_READY, 0, 0);
+}
+
+// ---------------- 配对信息（注册表） ----------------
+static void savePeerIp(const char *ip) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\MonitorInputSwitcher",
+                        0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS) return;
+    WCHAR w[64] = L"";
+    if (ip && ip[0]) MultiByteToWideChar(CP_UTF8, 0, ip, -1, w, 64);
+    RegSetValueExW(k, L"PeerIp", 0, REG_SZ, (const BYTE *)w,
+                   (DWORD)((wcslen(w) + 1) * sizeof(WCHAR)));
+    RegCloseKey(k);
+}
+
+static void savePeerPort(DWORD port) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\MonitorInputSwitcher",
+                        0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS) return;
+    RegSetValueExW(k, L"PeerPort", 0, REG_DWORD, (const BYTE *)&port, sizeof(port));
+    RegCloseKey(k);
+}
+
+static void loadPeerInfo(void) {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\MonitorInputSwitcher",
+                      0, KEY_READ, &k) != ERROR_SUCCESS) return;
+
+    WCHAR w[64] = L"";
+    DWORD sz = sizeof(w), t = 0;
+    if (RegQueryValueExW(k, L"PeerIp", NULL, &t, (LPBYTE)w, &sz) == ERROR_SUCCESS && w[0]) {
+        char ip[64] = "";
+        WideCharToMultiByte(CP_UTF8, 0, w, -1, ip, 64, NULL, NULL);
+        Link_SetPeerIp(ip);
+    }
+    DWORD v = 0;
+    sz = sizeof(v);
+    if (RegQueryValueExW(k, L"PeerPort", NULL, &t, (LPBYTE)&v, &sz) == ERROR_SUCCESS)
+        g_peerSelfPort = v;
+    RegCloseKey(k);
+}
+
+// 指定显示器某一路输入的短名
+static const WCHAR *labelOfFor(int monIdx, DWORD code) {
+    INPUT_ITEM *its = NULL;
+    int n = itemsFor(monIdx, &its);
+    for (int i = 0; i < n; i++) if (its[i].code == code) return its[i].shortName;
+    static WCHAR tmp[32];
+    swprintf(tmp, 32, L"0x%02lX", code);
+    return tmp;
+}
+
+// 把本机端口写进配置（port = 0 表示改回自动识别）
+static BOOL cfgSetSelf(const WCHAR *key, DWORD port) {
+    if (!key || !key[0]) return FALSE;
+    char k[64] = "";
+    WideCharToMultiByte(CP_UTF8, 0, key, -1, k, 64, NULL, NULL);
+
+    char line[32];
+    if (port) snprintf(line, sizeof(line), "self=%02lX", (unsigned long)port);
+    else      strcpy(line, "; self=");
+
+    INIBUF b;
+    if (!iniLoad(&b)) return FALSE;
+    BOOL ok = iniSetInSection(&b, k, "self=", line) && iniSave(&b);
+    iniFree(&b);
+    if (!ok) return FALSE;
+
+    // 同时把注册表里自动识别的值改掉，否则清不掉
+    if (port) {
+        saveSelfPort(key, port);
+    } else {
+        HKEY hk;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\MonitorInputSwitcher",
+                          0, KEY_SET_VALUE, &hk) == ERROR_SUCCESS) {
+            WCHAR name[48];
+            swprintf(name, 48, L"Self_%s", key);
+            RegDeleteValueW(hk, name);
+            RegCloseKey(hk);
+        }
+    }
+    return TRUE;
+}
+
+// ---------------- 设置窗口 ----------------
+static ULONGLONG g_pairUntil = 0;     // 配对中的截止时间
+
+static void setRow(SetRow *r, int kind, int id, int index, const WCHAR *label, const WCHAR *value) {
+    ZeroMemory(r, sizeof(*r));
+    r->kind = kind;
+    r->id = id;
+    r->index = index;
+    r->enabled = TRUE;
+    if (label) wcsncpy(r->label, label, 63);
+    if (value) wcsncpy(r->value, value, 71);
+}
+
+static void buildSettingsRows(SetRow *rows, int *pn) {
+    int n = 0;
+
+    // ---- 显示器与输入源 ----
+    setRow(&rows[n++], SR_GROUP, 0, 0, L"显示器与输入源", NULL);
+
+    for (int i = 0; i < g_monTotal && i < 4; i++) {
+        WCHAR lbl[64];
+        wcsncpy(lbl, g_mons[i].name, 63);
+        lbl[63] = 0;
+        setRow(&rows[n++], SR_ROW, SID_RENAME_MON + i, i, lbl, L"重命名");
+
+        DWORD self = selfPortFor(i);
+        WCHAR val[72];
+        if (self) {
+            swprintf(val, 72, L"%s", labelOfFor(i, self));
+        } else {
+            wcscpy(val, L"未识别");
+        }
+        if (g_monTotal > 1) swprintf(lbl, 64, L"%s 本机端口", g_mons[i].name);
+        else wcscpy(lbl, L"本机端口");
+        setRow(&rows[n++], SR_ROW, SID_SELF + i, i, lbl, val);
+    }
+
+    setRow(&rows[n++], SR_ROW, SID_RENAME_ITEM, 0, L"重命名输入源…", L"选择端口");
+
+    // 说明一下滑块上那两个点的含义（只读行）
+    setRow(&rows[n++], SR_ROW, 0, 0, L"滑块上的圆点", L"实心=本机 空心=对端");
+    rows[n - 1].enabled = FALSE;
+
+    // ---- 局域网联动 ----
+    setRow(&rows[n++], SR_GROUP, 0, 0, L"局域网联动", NULL);
+
+    setRow(&rows[n], SR_SWITCH, SID_LINK, 0, L"启用联动", NULL);
+    rows[n].on = g_linkOn;
+    n++;
+
+    WCHAR pairVal[96];
+    if (!g_linkOn) {
+        wcscpy(pairVal, L"已关闭");
+    } else if (Link_PeerIp()[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, Link_PeerIp(), -1, pairVal, 96);
+        pairVal[95] = 0;
+    } else if (g_pairUntil && GetTickCount64() < g_pairUntil) {
+        wcscpy(pairVal, L"正在配对…");
+    } else if (g_pairUntil) {
+        wcscpy(pairVal, L"没找到，检查防火墙");
+    } else {
+        wcscpy(pairVal, L"未配对，点此配对");
+    }
+    setRow(&rows[n++], SR_ROW, SID_PAIR, 0, L"配对设备", pairVal);
+
+    WCHAR addr[96];
+    MultiByteToWideChar(CP_UTF8, 0, Link_LocalIp(), -1, addr, 96);
+    addr[95] = 0;
+    WCHAR addrFull[128];
+    swprintf(addrFull, 128, L"%s:%d", addr, g_linkPort);
+    setRow(&rows[n++], SR_ROW, 0, 0, L"本机地址", addrFull);
+    rows[n - 1].enabled = FALSE;
+
+    // ---- 其它 ----
+    setRow(&rows[n++], SR_GROUP, 0, 0, L"其它", NULL);
+
+    setRow(&rows[n], SR_SWITCH, SID_AUTOSTART, 0, L"开机自动启动", NULL);
+    rows[n].on = autostartEnabled();
+    n++;
+
+    setRow(&rows[n++], SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
+    setRow(&rows[n++], SR_ROW, SID_UPDATE, 0, L"检查更新", L"GitHub");
+    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.5.0");
+
+    *pn = n;
+}
+
+static void refreshSettings(void) {
+    if (!SettingsIsOpen()) return;
+    SetRow rows[40];
+    int n = 0;
+    buildSettingsRows(rows, &n);
+    SettingsUpdate(rows, n);
+}
+
+static void openSettings(void) {
+    PopupDismiss();
+    SetRow rows[40];
+    int n = 0;
+    buildSettingsRows(rows, &n);
+    SettingsShow(g_hwnd, rows, n, onSettingsAction);
+}
+
+// 设置窗口里点了某一行
+static void onSettingsAction(int id, int index) {
+    // ---- 给显示器改名 ----
+    if (id >= SID_RENAME_MON && id < SID_RENAME_MON + 8) {
+        int i = id - SID_RENAME_MON;
+        if (i < 0 || i >= g_monTotal) return;
+        if (!g_mons[i].key[0]) {
+            MessageBoxW(g_hwnd, L"这块屏没识别出型号，配置里没有它的段，暂时改不了名。",
+                        APP_TITLE, MB_ICONINFORMATION);
+            return;
+        }
+        WCHAR out[64];
+        if (!RenameBox(g_hwnd, L"重命名显示器", L"显示在面板顶部的显示器选择条上",
+                       g_mons[i].name, out, 64)) return;
+        if (cfgSetName(g_mons[i].key, out)) {
+            loadConfig();
+            nameMonitors();
+            refreshIcon();
+        } else {
+            MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
+                        APP_TITLE, MB_ICONWARNING);
+        }
+        refreshSettings();
+        return;
+    }
+
+    // ---- 指定某台显示器的本机端口 ----
+    if (id >= SID_SELF && id < SID_SELF + 8) {
+        int i = id - SID_SELF;
+        if (i < 0 || i >= g_monTotal) return;
+        if (!g_mons[i].key[0]) {
+            MessageBoxW(g_hwnd, L"这块屏没识别出型号，配置里没有它的段，暂时改不了。",
+                        APP_TITLE, MB_ICONINFORMATION);
+            return;
+        }
+
+        INPUT_ITEM *its = NULL;
+        int cnt = itemsFor(i, &its);
+        const WCHAR *items[10];
+        items[0] = L"自动识别";
+        for (int k = 0; k < cnt && k < 8; k++) items[k + 1] = its[k].label;
+
+        DWORD cur = selfPortFor(i);
+        int sel = 0;
+        for (int k = 0; k < cnt; k++) if (its[k].code == cur) sel = k + 1;
+
+        int pick = PickBox(g_hwnd, L"这台电脑接在哪一路？", items, cnt + 1, sel);
+        if (pick < 0) return;
+        DWORD port = (pick == 0) ? 0 : its[pick - 1].code;
+        if (!cfgSetSelf(g_mons[i].key, port))
+            MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
+                        APP_TITLE, MB_ICONWARNING);
+        loadConfig();
+        refreshSettings();
+        return;
+    }
+
+    // ---- 重命名输入源：先选哪一路 ----
+    if (id == SID_RENAME_ITEM) {
+        if (g_monSel < 0 || g_monSel >= g_monTotal) return;
+        if (!g_mons[g_monSel].key[0]) {
+            MessageBoxW(g_hwnd, L"这块屏没识别出型号，配置里没有它的段，暂时改不了名。",
+                        APP_TITLE, MB_ICONINFORMATION);
+            return;
+        }
+        INPUT_ITEM *its = NULL;
+        int cnt = itemsFor(g_monSel, &its);
+        if (cnt <= 0) return;
+
+        const WCHAR *items[8];
+        for (int k = 0; k < cnt && k < 8; k++) items[k] = its[k].label;
+        int pick = PickBox(g_hwnd, L"给哪一路输入改名？", items, cnt, 0);
+        if (pick < 0) return;
+
+        WCHAR out[24];
+        WCHAR title[96];
+        swprintf(title, 96, L"重命名「%s」", its[pick].label);
+        if (!RenameBox(g_hwnd, title, L"面板标题和滑块上都会用这个名字，建议 6 字以内",
+                       its[pick].shortName, out, 24)) return;
+
+        if (cfgSetItem(g_mons[g_monSel].key, its, cnt, pick, out)) {
+            loadConfig();
+            nameMonitors();
+        } else {
+            MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
+                        APP_TITLE, MB_ICONWARNING);
+        }
+        refreshSettings();
+        return;
+    }
+
+    switch (id) {
+    case SID_AUTOSTART:
+        setAutostart(!autostartEnabled());
+        refreshSettings();
+        break;
+
+    case SID_LINK:
+        g_linkOn = !g_linkOn;
+        refreshSettings();
+        break;
+
+    case SID_PAIR:
+        if (!g_linkOn) break;
+        Link_SendHello();
+        g_pairUntil = GetTickCount64() + 8000;
+        dbglog("开始配对，本机 %s:%d", Link_LocalIp(), g_linkPort);
+        refreshSettings();
+        break;
+
+    case SID_EDITCFG:
+        openConfigFile();
+        break;
+
+    case SID_UPDATE:
+        ShellExecuteW(NULL, L"open",
+                      L"https://github.com/wangjingye342/MonitorInput/releases/latest",
+                      NULL, NULL, SW_SHOWNORMAL);
+        break;
+
+    case SID_ABOUT:
+        showAbout();
+        break;
+    }
 }
 
 static void showAbout(void) {
@@ -1220,8 +1655,8 @@ static void showMenu(void) {
     }
     SetForegroundWindow(g_hwnd);
     PopupShow(g_hwnd, pt, mons, mn, g_monSel, items, n, cur, ok,
-              autostartEnabled(), Disp_IsHidden(), g_pickMode,
-              selfPortFor(g_monSel));
+              Disp_IsHidden(),
+              selfPortFor(g_monSel), g_peerSelfPort);
 }
 
 static void handleCommand(int id) {
@@ -1247,35 +1682,25 @@ static void handleCommand(int id) {
     } else if (id == ID_PREV) {
         EnterCriticalSection(&g_cs);
         DWORD prev = g_prev;
+        BOOL sameMon = (g_prevMon == g_monSel);
         LeaveCriticalSection(&g_cs);
-        doSet(prev);
+        if (sameMon) doSet(prev);
     } else if (id == ID_RESCAN) {
         InterlockedExchange(&g_rescan, 1);
         SetEvent(g_evtWork);
     } else if (id == ID_RESTORE) {
         doRestore();
     } else if (id >= ID_RENAME_BASE && id < ID_RENAME_BASE + n) {
+        // 右键滑块上的端口，直接改名
         doRenameInput(id - ID_RENAME_BASE);
-    } else if (id == ID_RENAME_MON) {
-        doRenameMonitor();
-    } else if (id == ID_RENAME_IN) {
-        // 复用面板挑端口：pickMode 下点一下就回来改名，不再走切换
-        g_pickMode = TRUE;
-        showMenu();
-        g_pickMode = FALSE;
-    } else if (id == ID_EDITCFG) {
-        openConfigFile();
-    } else if (id == ID_UPDATE) {
-        // 下载页：新版 exe 丢进本程序同目录，30 秒内会自动提示替换
-        ShellExecuteW(NULL, L"open",
-                      L"https://github.com/wangjingye342/MonitorInput/releases/latest",
-                      NULL, NULL, SW_SHOWNORMAL);
-    } else if (id == ID_AUTOSTART) {
-        setAutostart(!autostartEnabled());
-    } else if (id == ID_ABOUT) {
-        showAbout();
+    } else if (id == ID_SETTINGS) {
+        openSettings();
     } else if (id == ID_EXIT) {
         DestroyWindow(g_hwnd);
+    } else if (id >= 100 && id < 1000) {
+        // 设置窗口里的动作（SID_*）。正常走 setProc 的点击回调，
+        // 这里只是让 --cmd 也能触发，方便自动化验证。
+        onSettingsAction(id, g_monSel < 0 ? 0 : g_monSel);
     }
 }
 
@@ -1295,6 +1720,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DONE:
         updateTooltip();
+        refreshSettings();
         if (g_reopen) {
             g_reopen = FALSE;
             showMenu();          // 换完显示器，把面板重新弹出来
@@ -1302,6 +1728,10 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_POPUP_RESULT:
+        handleCommand((int)wp);
+        return 0;
+
+    case WM_CMD:
         handleCommand((int)wp);
         return 0;
 
@@ -1409,6 +1839,18 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     }
     if (argv) LocalFree(argv);
 
+    // 命令行：--cmd <id>  （按动作 id 触发一次，等价于点面板里的那一行）
+    // 给自动化和热键工具用：MonitorInput.exe --cmd 2011 就是打开设置
+    argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && argc >= 3 && !_wcsicmp(argv[1], L"--cmd")) {
+        HWND w = FindWindowW(L"MonitorInputSwitcherWnd", NULL);
+        int id = (int)wcstol(argv[2], NULL, 10);
+        LocalFree(argv);
+        if (w) { PostMessageW(w, WM_CMD, (WPARAM)id, 0); return 0; }
+        return 1;
+    }
+    if (argv) LocalFree(argv);
+
     // 命令行：--hide \\.\DISPLAY12 / --show  （把某块屏摘掉 / 恢复）
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 2) {
@@ -1476,7 +1918,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     CreateThread(NULL, 0, workerProc, NULL, 0, NULL);
 
     // 局域网联动：Mac 切回本机端口前会广播 RESTORE，收到就把屏幕恢复
-    if (!Link_Start(g_linkPort, onLinkRestore))
+    loadPeerInfo();
+    Link_SetSelfPort(selfPortFor(g_monSel));
+
+    if (!Link_Start(g_linkPort, onLinkEvent))
         dbglog("联动监听启动失败（端口 %d 可能被占用或被防火墙拦截）", g_linkPort);
     else
         dbglog("联动监听已启动，端口 %d", g_linkPort);

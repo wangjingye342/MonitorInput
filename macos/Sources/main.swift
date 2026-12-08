@@ -231,8 +231,7 @@ enum Link {
     }
 
     /// 通知同网段的 Windows：我要切到 code 这一路了，你该把屏恢复出来了
-    static func announceRestore(code: UInt16) {
-        let msg = String(format: "MONITORINPUT/1 RESTORE - %02X", Int(code))
+    static func announceRestore(code: UInt16) {        let msg = String(format: "MONITORINPUT/1 RESTORE - %02X", Int(code))
         guard let data = msg.data(using: .utf8) else { return }
         let p = port
 
@@ -263,6 +262,89 @@ enum Link {
         send(in_addr(s_addr: INADDR_BROADCAST.bigEndian))
         // 再补一份回环：Windows 装在虚拟机里、或者本机双系统时也能收到
         send(in_addr(s_addr: inet_addr("127.0.0.1")))
+    }
+
+    // MARK: 配对（被动）
+
+    /// 本机接在这块屏的哪一路，回 HELLO 时带上，Windows 就能在滑块上打空心点
+    static var selfPort: UInt16 = 0
+
+    /// 配对到的对端地址。存 UserDefaults，跨启动也能记住，顺便避开跨线程读写 String。
+    static var peerIp: String {
+        get { UserDefaults.standard.string(forKey: "PeerIp") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "PeerIp") }
+    }
+
+    private static var listening = false
+
+    /// 监听同一个 UDP 端口。Windows 点「配对设备」时会广播 HELLO，
+    /// 这里回一条自己的，对面就能把 IP 记下来——这就是全部的配对流程。
+    static func startListening() {
+        if listening { return }
+        listening = true
+        let p = port
+
+        DispatchQueue.global(qos: .utility).async {
+            let fd = socket(AF_INET, SOCK_DGRAM, 0)
+            guard fd >= 0 else { listening = false; return }
+            defer { close(fd) }
+
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = p.bigEndian
+            addr.sin_addr = in_addr(s_addr: INADDR_ANY)
+
+            let bound = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bound == 0 else { listening = false; return }
+
+            var buf = [UInt8](repeating: 0, count: 512)
+            while true {
+                var from = sockaddr_in()
+                var fl = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &from) { fp in
+                    fp.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        recvfrom(fd, &buf, buf.count, 0, sa, &fl)
+                    }
+                }
+                if n <= 0 { continue }
+                guard let text = String(bytes: buf[0..<n], encoding: .utf8) else { continue }
+
+                if text.hasPrefix("MONITORINPUT/1 HELLO") {
+                    var a = from.sin_addr
+                    var ipbuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    inet_ntop(AF_INET, &a, &ipbuf, socklen_t(INET_ADDRSTRLEN))
+                    let ip = String(cString: ipbuf)
+                    if !ip.isEmpty { peerIp = ip }
+                    replyHello(to: from, fd: fd)
+                }
+                // RESTORE 是 Windows 发给我们的（它切走时挂起了屏），
+                // Mac 这边没有要恢复的东西，忽略即可。
+            }
+        }
+    }
+
+    /// 单播回一条 HELLO，直接回到发送方的地址，比广播可靠
+    private static func replyHello(to peer: sockaddr_in, fd: Int32) {
+        let msg = String(format: "MONITORINPUT/1 HELLO %02X", Int(selfPort))
+        guard let data = msg.data(using: .utf8) else { return }
+        var addr = peer
+        addr.sin_port = port.bigEndian
+        withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                _ = data.withUnsafeBytes { buf in
+                    sendto(fd, buf.baseAddress, buf.count, 0, sa,
+                           socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
     }
 }
 
@@ -940,6 +1022,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         Autostart.repair()
         displays = DisplayScanner.scan()
+        Link.startListening()
     }
 
     // MARK: 面板
@@ -1056,7 +1139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.refreshing = false
-                if let c = code { self.lastKnownInput = c }
+                if let c = code { self.lastKnownInput = c; Link.selfPort = c }
                 self.panelView?.apply(currentCode: code,
                                       label: code.map { self.title(for: $0) } ?? "未响应",
                                       animated: true)
@@ -1068,6 +1151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func commitInput(_ code: UInt16) {
         lastKnownInput = code
+        Link.selfPort = code
         closePanel()
         guard let d = current else { return }
         // 先喊一声再切：Windows 那边收到就会把之前摘掉的屏恢复回来，
@@ -1126,6 +1210,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         info += "\n\n切换时会向局域网广播一次联动通知，\n"
         info += "Windows 端收到后会把之前摘掉的屏恢复回原样。\n"
         info += "联动端口：\(Link.port)（可在配置文件的 port= 里改）"
+        info += "\n\nWindows 端在「设置 → 配对设备」点一下就能把两端配上，\n"
+        info += "本机会自动应答（无需在这里操作）。"
+        if !Link.peerIp.isEmpty {
+            info += "\n已配对：\(Link.peerIp)"
+        }
         info += "\n\n配置文件（可选）：\n~/Library/Application Support/MonitorInput/inputs.conf"
         alert.informativeText = info
         alert.alertStyle = .informational

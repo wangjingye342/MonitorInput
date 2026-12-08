@@ -121,8 +121,8 @@ static WCHAR     g_curName[64] = L"未响应";
 static PopupItem g_mons[4];
 static int       g_monCount = 0;
 static BOOL      g_restorePending = FALSE;
-static BOOL      g_pickMode = FALSE;   // TRUE = 只挑端口（用于改名），不切换
-static DWORD     g_selfCode = 0;       // 本机端口，滑块上标个小圆点
+static DWORD     g_selfCode = 0;       // 本机端口，滑块上标实心点
+static DWORD     g_peerCode = 0;       // 配对设备的端口，标空心点
 static int       g_monSel = 0;
 static int       g_monHover = -1;
 static RectF     g_chipRc[4];
@@ -184,7 +184,7 @@ static float SegX(int idx) {
 }
 
 // ---------------- 构建 ----------------
-static void BuildRows(BOOL autostart) {
+static void BuildRows(void) {
     g_rowCount = 0;
     Row *r;
 
@@ -193,13 +193,6 @@ static void BuildRows(BOOL autostart) {
 
     r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
     r->kind = RK_SEP;
-
-    // 改名模式：只给端口滑块，别的都不要
-    if (g_pickMode) {
-        r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-        r->kind = RK_SEG; r->enabled = TRUE;
-        return;
-    }
 
     if (g_monCount > 1) {
         r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
@@ -225,47 +218,9 @@ static void BuildRows(BOOL autostart) {
     }
 
     r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_FOOTER; r->id = ID_AUTOSTART;
-    wcscpy(r->text, L"开机自动启动");
-    wcscpy(r->glyph, L"\xE7E8");
-    r->enabled = TRUE;
-    r->current = autostart;
-
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_SEP;
-
-    // 改名：显示器名一个入口，端口名一个入口
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_FOOTER; r->id = ID_RENAME_MON;
-    wcscpy(r->text, L"重命名显示器");
-    wcscpy(r->glyph, L"\xE8AC");
-    r->enabled = TRUE;
-
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_FOOTER; r->id = ID_RENAME_IN;
-    wcscpy(r->text, L"重命名输入源");
-    wcscpy(r->glyph, L"\xE8AC");
-    r->enabled = TRUE;
-
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_SEP;
-
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_FOOTER; r->id = ID_EDITCFG;
-    wcscpy(r->text, L"编辑配置文件");
-    wcscpy(r->glyph, L"\xE70F");
-    r->enabled = TRUE;
-
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_FOOTER; r->id = ID_UPDATE;
-    wcscpy(r->text, L"检查更新");
-    wcscpy(r->glyph, L"\xE72C");
-    r->enabled = TRUE;
-
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_FOOTER; r->id = ID_ABOUT;
-    wcscpy(r->text, L"关于");
-    wcscpy(r->glyph, L"\xE946");
+    r->kind = RK_FOOTER; r->id = ID_SETTINGS;
+    wcscpy(r->text, L"设置…");
+    wcscpy(r->glyph, L"\xE713");
     r->enabled = TRUE;
 
     r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
@@ -412,15 +367,6 @@ static void Render(void) {
             if (r->kind != RK_HEADER) continue;
             RectF rc = r->rc;
 
-            if (g_pickMode) {
-                DrawText2(g, L"给哪个端口改名？", &fLabel, RectF(rc.X + 10, rc.Y, 140, rc.Height),
-                          g_theme.textFaint, StringAlignmentNear);
-                DrawText2(g, (g_monCount > 0 && g_monSel < g_monCount) ? g_mons[g_monSel].shortName : L"",
-                          &fValue, RectF(rc.X, rc.Y, rc.Width - 12, rc.Height),
-                          g_theme.textMain, StringAlignmentFar);
-                break;
-            }
-
             DrawText2(g, L"当前输入", &fLabel, RectF(rc.X + 10, rc.Y, 90, rc.Height),
                       g_theme.textFaint, StringAlignmentNear);
 
@@ -483,13 +429,19 @@ static void Render(void) {
                           on ? &fSegOn : &fSeg, sr,
                           on ? g_theme.onAccent : g_theme.textSub, StringAlignmentCenter);
 
-                // 本机接的那一路：右上角点一个点，一眼看出"这台电脑在哪"
+                // 右上角两个小点：实心 = 本机接在这路；空心 = 局域网里配对的那台设备接在这路
+                // 颜色要跟背景反着来：选中段是橙底，点就得是深色，否则白点糊在橙底上看不见
+                float dy = g_track.Y + 8;
+                float dx = SegX(i) + g_segW - 13;
                 if (g_selfCode && g_segs[i].code == g_selfCode) {
-                    Color dc = on ? g_theme.onAccent : g_theme.accentText;
+                    Color dc = on ? g_theme.panelTop : g_theme.accent;
                     SolidBrush db(dc);
-                    float dx = SegX(i) + g_segW - 9;
-                    float dy = g_track.Y + 9;
                     g.FillEllipse(&db, (REAL)dx, (REAL)dy, (REAL)5, (REAL)5);
+                }
+                if (g_peerCode && g_segs[i].code == g_peerCode && g_segs[i].code != g_selfCode) {
+                    Color dc = on ? g_theme.panelTop : g_theme.textSub;
+                    Pen dp(dc, 1.0f);
+                    g.DrawEllipse(&dp, (REAL)dx, (REAL)dy, (REAL)5, (REAL)5);
                 }
             }
         }
@@ -646,11 +598,6 @@ static void ChooseRow(int idx) {
 
 static void ChooseSeg(int idx) {
     if (idx < 0 || idx >= g_segCount) return;
-    if (g_pickMode) {
-        PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_RENAME_BASE + idx), 0);
-        DestroyWindow(g_popup);
-        return;
-    }
     if (idx == g_selSeg) {
         // 点的是当前输入，没必要动
         PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_INPUT_BASE + idx), 0);
@@ -761,8 +708,8 @@ extern "C" void PopupShow(HWND owner, POINT pt,
                           const PopupItem *mons, int monCount, int monSel,
                           const PopupItem *items, int itemCount,
                           DWORD curCode, BOOL curOk,
-                          BOOL autostart, BOOL restorePending, BOOL pickMode,
-                          DWORD selfCode) {
+                          BOOL restorePending,
+                          DWORD selfCode, DWORD peerCode) {
     EnsureClass();
     if (g_popup) { DestroyWindow(g_popup); g_popup = NULL; }
 
@@ -771,8 +718,8 @@ extern "C" void PopupShow(HWND owner, POINT pt,
     g_monHover = -1;
     g_pendingSeg = -1;
     g_restorePending = restorePending;
-    g_pickMode = pickMode;
     g_selfCode = selfCode;
+    g_peerCode = peerCode;
 
     g_monCount = monCount > 4 ? 4 : (monCount < 0 ? 0 : monCount);
     for (int i = 0; i < g_monCount; i++) g_mons[i] = mons[i];
@@ -796,7 +743,7 @@ extern "C" void PopupShow(HWND owner, POINT pt,
         if (g_selSeg < 0) swprintf(g_curName, 64, L"0x%02lX", curCode);
     }
 
-    BuildRows(autostart);
+    BuildRows();
     Layout();
 
     g_popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,

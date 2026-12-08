@@ -1,13 +1,34 @@
-// link.h — 局域网联动：Mac 切回本机端口前广播一个 UDP 包，
-//          Windows 收到后把之前摘掉的屏幕恢复回来。
+// link.h — 局域网联动（UDP 广播）
+//
+// 报文（纯文本，方便抓包调试）：
+//   MONITORINPUT/1 RESTORE - <目标输入源代码>     我要切到这一路了，你把屏恢复出来
+//   MONITORINPUT/1 HELLO <本机所在端口>            配对用：我在这，你记一下
+//
+// 端口默认 47823，两端要一致。
 #pragma once
 #include <windows.h>
 
-typedef void (*LinkCallback)(unsigned int targetPort);
+// verb: "RESTORE" 或 "HELLO"
+// fromIp: 来源地址；port: RESTORE 是目标端口，HELLO 是对方的 self 端口
+typedef void (*LinkCallback)(const char *verb, const char *fromIp, unsigned int port);
 
-// 启动 UDP 监听（非阻塞线程）。port 传 0 用默认 47823
-BOOL Link_Start(int port, LinkCallback onRestore);
+BOOL Link_Start(int port, LinkCallback cb);
 void Link_Stop(void);
 
-// 默认端口
+// 本机接在哪一路（HELLO 报文里带上，配对后对方就能在滑块上标出来）
+void Link_SetSelfPort(unsigned int port);
+
+// 广播一条 HELLO，请对方回一条
+BOOL Link_SendHello(void);
+
+// 广播一条 RESTORE（Mac 端切换前用）
+BOOL Link_SendRestore(unsigned int targetPort);
+
+// 已配对设备的 IP（未配对返回空串）
+const char *Link_PeerIp(void);
+void Link_SetPeerIp(const char *ip);
+
+// 本机在局域网里的地址，取不到返回 "0.0.0.0"
+const char *Link_LocalIp(void);
+
 #define LINK_DEFAULT_PORT 47823

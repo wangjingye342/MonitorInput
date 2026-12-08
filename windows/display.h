@@ -21,3 +21,8 @@ BOOL Disp_RecoverIfNeeded(void);
 
 // 挂起的是哪台（GDI 名），供 UI 显示
 const WCHAR *Disp_HiddenName(void);
+
+// 这块屏接在哪种接口上（DISPLAYCONFIG_OUTPUT_TECHNOLOGY_*，如
+// DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL / _HDMI / _DISPLAYPORT_EMBEDDED）。
+// 返回 -1 表示查不到。和 DDC 无关，屏幕被切走之后照样能查。
+int Disp_OutputTech(const WCHAR *gdiName);

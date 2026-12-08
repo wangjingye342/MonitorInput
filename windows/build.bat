@@ -18,14 +18,16 @@ gcc -O2 -c update.c    -o update.o
 if errorlevel 1 goto fail
 g++ -O2 -c popup.cpp -o popup.o
 if errorlevel 1 goto fail
+g++ -O2 -c settings.cpp -o settings.o
+if errorlevel 1 goto fail
 
 echo [3/3] 链接...
 g++ -O2 -s -mwindows -o MonitorInput.exe ^
-    tray.o popup.o renamebox.o display.o link.o update.o app.res ^
-    -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -luxtheme
+    tray.o popup.o settings.o renamebox.o display.o link.o update.o app.res ^
+    -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -liphlpapi -luxtheme
 if errorlevel 1 goto fail
 
-del /q tray.o popup.o renamebox.o display.o link.o update.o app.res 2>nul
+del /q tray.o popup.o settings.o renamebox.o display.o link.o update.o app.res 2>nul
 echo.
 echo 编译完成: MonitorInput.exe
 pause

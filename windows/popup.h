@@ -20,6 +20,7 @@ extern "C" {
 #define ID_RENAME_MON 2008   // 给当前显示器改名
 #define ID_RENAME_IN  2009   // 进入"选择要改名的端口"模式
 #define ID_UPDATE     2010   // 打开下载页
+#define ID_SETTINGS   2011   // 打开设置窗口
 
 typedef struct {
     DWORD code;
@@ -28,13 +29,14 @@ typedef struct {
 } PopupItem;
 
 // mons 为多显示器列表（monCount > 1 时面板上会多出一行显示器选择）
-// pickMode = TRUE 时面板只留端口滑块，点一下就返回 ID_RENAME_BASE+n
+// selfCode  = 本机接的端口，滑块上打实心点；0 = 未知
+// peerCode  = 局域网里配对设备的端口，滑块上打空心点；0 = 未知
 void PopupShow(HWND owner, POINT pt,
                const PopupItem *mons, int monCount, int monSel,
                const PopupItem *items, int itemCount,
                DWORD curCode, BOOL curOk,
-               BOOL autostart, BOOL restorePending, BOOL pickMode,
-               DWORD selfCode);   // 本机接的端口，滑块上会打个点；0 = 未知
+               BOOL restorePending,
+               DWORD selfCode, DWORD peerCode);
 
 void PopupDismiss(void);
 

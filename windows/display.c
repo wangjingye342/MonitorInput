@@ -244,3 +244,39 @@ void Disp_Forget(void) {
 }
 
 const WCHAR *Disp_HiddenName(void) { return g_hiddenName; }
+
+// ---------------- 连接方式 ----------------
+//
+// 这块屏是插在哪种接口上的（DP / HDMI / USB-C...）。
+// 只问 Windows，不问显示器——DDC 在切走之后就断了，
+// 但拓扑里的 outputTechnology 一直有效，正好用来判断"本机端口"。
+int Disp_OutputTech(const WCHAR *gdiName) {
+    if (!gdiName || !gdiName[0]) return -1;
+
+    DISPLAYCONFIG_PATH_INFO *paths = NULL;
+    DISPLAYCONFIG_MODE_INFO *modes = NULL;
+    UINT32 nPath = 0, nMode = 0;
+    if (!queryAll(&paths, &nPath, &modes, &nMode)) return -1;
+
+    int tech = -1;
+    for (UINT32 i = 0; i < nPath; i++) {
+        WCHAR gdi[64];
+        gdiNameOf(&paths[i], gdi, 64);
+        if (!gdi[0] || _wcsicmp(gdi, gdiName) != 0) continue;
+
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tn;
+        ZeroMemory(&tn, sizeof(tn));
+        tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tn.header.size = sizeof(tn);
+        tn.header.adapterId = paths[i].targetInfo.adapterId;
+        tn.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&tn.header) == ERROR_SUCCESS) {
+            tech = (int)tn.outputTechnology;
+            break;
+        }
+    }
+
+    free(paths);
+    free(modes);
+    return tech;
+}
