@@ -971,9 +971,13 @@ static void doRenameMonitor(void) {
     if (!RenameBox(g_hwnd, L"重命名显示器",
                    L"显示在面板顶部，例如「主屏」「竖屏」",
                    g_mons[g_monSel].name, out, 64)) return;
-    if (cfgSetName(g_mons[g_monSel].key, out)) refreshAfterRename();
-    else MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
-                     APP_TITLE, MB_ICONWARNING);
+    if (cfgSetName(g_mons[g_monSel].key, out)) {
+        refreshAfterRename();
+        showMenu();          // 重开面板，让用户马上看见改完的样子
+    } else {
+        MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
+                    APP_TITLE, MB_ICONWARNING);
+    }
 }
 
 static void doRenameInput(int idx) {
@@ -989,9 +993,13 @@ static void doRenameInput(int idx) {
     if (!RenameBox(g_hwnd, L"重命名输入源",
                    L"同时用于标题和滑块，建议 6 字以内",
                    its[idx].shortName, out, 24)) return;
-    if (cfgSetItem(g_mons[g_monSel].key, its, n, idx, out)) refreshAfterRename();
-    else MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
-                     APP_TITLE, MB_ICONWARNING);
+    if (cfgSetItem(g_mons[g_monSel].key, its, n, idx, out)) {
+        refreshAfterRename();
+        showMenu();
+    } else {
+        MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
+                    APP_TITLE, MB_ICONWARNING);
+    }
 }
 
 // 用记事本打开 inputs.ini（改名、改端口、设 self 都在这里）
