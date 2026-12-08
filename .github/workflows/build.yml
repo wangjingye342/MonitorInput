@@ -36,6 +36,21 @@ jobs:
           ./make-dmg.sh
           ls -lh MonitorInputMac-arm64.dmg
 
+      - name: Verify dmg
+        run: |
+          cd macos
+          MNT=$(mktemp -d)
+          hdiutil attach MonitorInputMac-arm64.dmg -nobrowse -readonly -mountpoint "$MNT"
+          echo "--- 卷内容 ---"
+          ls -la "$MNT"
+          echo "--- 可执行文件架构 ---"
+          file "$MNT/MonitorInputMac.app/Contents/MacOS/MonitorInputMac"
+          test -d "$MNT/MonitorInputMac.app" || { echo "::error::DMG 里没有 app"; exit 1; }
+          test -L "$MNT/Applications"          || { echo "::error::缺少 Applications 软链接"; exit 1; }
+          lipo -archs "$MNT/MonitorInputMac.app/Contents/MacOS/MonitorInputMac" | grep -q arm64 \
+            || { echo "::error::不是 arm64"; exit 1; }
+          hdiutil detach "$MNT" -quiet
+
       - uses: actions/upload-artifact@v4
         with:
           name: MonitorInputMac-arm64
