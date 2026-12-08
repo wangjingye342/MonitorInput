@@ -103,6 +103,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var pairTimer: Timer?
     private var diagView: NSTextView?
     private var verLabel: NSTextField?
+    private var selfPortLabel: NSTextField?
 
     private let padX: CGFloat = 22
     private let padY: CGFloat = 20
@@ -231,6 +232,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         legend.font = NSFont.systemFont(ofSize: 12)
         legend.textColor = .secondaryLabelColor
         addRow(stack, "滑块上的圆点", legend)
+
+        // 和 Windows 那行「本机端口」对齐：一眼看出这台机器现在站在哪个输入口上
+        let selfLabel = NSTextField(labelWithString: selfPortText())
+        selfLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        selfLabel.textColor = .secondaryLabelColor
+        selfPortLabel = selfLabel
+        addRow(stack, "本机端口", selfLabel)
 
         // ================= 局域网联动 =================
         addSection(stack, "局域网联动")
@@ -511,6 +519,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     @objc private func doRefreshDiag() {
         diagView?.string = Log.tail(24)
         verLabel?.stringValue = versionText()
+        selfPortLabel?.stringValue = selfPortText()
+    }
+
+    /// 本机端口：和 Windows 设置里那行同名同义
+    private func selfPortText() -> String {
+        let p = Link.selfPort
+        guard p != 0 else { return "未识别" }
+        if let name = Config.inputs.first(where: { $0.code == p })?.title {
+            return String(format: "0x%02X  ", Int(p)) + name
+        }
+        return String(format: "0x%02X", Int(p))
     }
 
     @objc private func openLogFile() {
