@@ -143,6 +143,8 @@ static float g_indX = 0, g_indFrom = 0, g_indTo = 0;
 static float g_fade = 1.0f;
 static DWORD g_animStart = 0, g_animDur = 0, g_fadeStart = 0, g_fadeDur = 0;
 static BOOL  g_indAnim = FALSE, g_fadeAnim = FALSE;
+// 点击后等待滑块滑到位再提交的段索引（-1 表示没有待提交的点击）
+static int   g_pendingSeg = -1;
 
 static void RoundRectPath(GraphicsPath *p, RectF r, float rad) {
     float d = rad * 2;
@@ -494,7 +496,16 @@ static void TickAnim(void) {
     }
 
     Render();
-    if (!more) KillTimer(g_popup, 1);
+    if (!more) {
+        KillTimer(g_popup, 1);
+        // 滑块已停稳，这时才提交点击，避免"还没滑过去就切走了"
+        if (g_pendingSeg >= 0) {
+            int idx = g_pendingSeg;
+            g_pendingSeg = -1;
+            PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_INPUT_BASE + idx), 0);
+            DestroyWindow(g_popup);
+        }
+    }
 }
 
 static void ChooseRow(int idx) {
@@ -507,24 +518,25 @@ static void ChooseRow(int idx) {
 
 static void ChooseSeg(int idx) {
     if (idx < 0 || idx >= g_segCount) return;
-    PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_INPUT_BASE + idx), 0);
-    DestroyWindow(g_popup);
+    if (idx == g_selSeg) {
+        // 点的是当前输入，没必要动
+        PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_INPUT_BASE + idx), 0);
+        DestroyWindow(g_popup);
+        return;
+    }
+    // 先把滑块滑到点中的那一格，滑到位再真正提交，点击才有落点感
+    g_selSeg = idx;
+    g_pendingSeg = idx;
+    AnimateIndicator(idx, FALSE);
 }
 
 // ---------------- 窗口过程 ----------------
 static LRESULT CALLBACK popupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_MOUSEMOVE: {
-        int seg = HitSeg(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        // 只更新底部按钮的悬停高亮；滑块不跟随鼠标，点了才滑
         int row = HitRow(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        BOOL changed = FALSE;
-        if (row != g_hoverRow) { g_hoverRow = row; changed = TRUE; }
-        if (seg >= 0 && seg != g_selSeg && !g_indAnim) { AnimateIndicator(seg, FALSE); }
-        else if (seg < 0 && !g_indAnim) {
-            int back = (g_selSeg >= 0) ? g_selSeg : 0;
-            if (fabs(g_indX - SegX(back)) > 0.5f) AnimateIndicator(back, FALSE);
-        }
-        if (changed) Render();
+        if (row != g_hoverRow) { g_hoverRow = row; Render(); }
         return 0;
     }
     case WM_LBUTTONUP: {
@@ -599,6 +611,7 @@ extern "C" void PopupShow(HWND owner, POINT pt,
 
     g_owner = owner;
     g_hoverRow = -1;
+    g_pendingSeg = -1;
 
     g_segCount = itemCount > 4 ? 4 : itemCount;
     for (int i = 0; i < g_segCount; i++) g_segs[i] = items[i];
