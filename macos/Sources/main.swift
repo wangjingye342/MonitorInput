@@ -1546,6 +1546,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 Link.requestSwitch(code: code)
             }
 
+            // 切走之后要把桌面收拢回内建屏 —— 见 watchAndCollapse。
+            // 放在这里而不是等 tick：tick 是 4 秒一轮、还要连续两轮才动手，
+            // 用户体感就是"切走了但屏幕没关"。
+            self.watchAndCollapse(target)
+
             // 切完再通知，不是切之前。先喊一声的话 Windows 会在显示器还没
             // 切到 DP 的时候就去恢复，那时 DP 那头根本没信号，恢复出来是黑屏。
             // 多发几次：对面恢复成功后会忽略重复，没成功还能再赶上一次。
@@ -1614,6 +1619,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DisplayMirror.set(false)
             autoMirrored = false
             Log.w("DDC 恢复正常，已还原扩展桌面")
+        }
+    }
+
+    /// 切完之后盯住 DDC，一旦读不到就把桌面收拢回内建屏。
+    ///
+    /// USB-C 的 DP Alt Mode 不会因为显示器换了输入就断开，macOS 一直把那块屏
+    /// 当成可用设备，桌面继续扩过去 —— 那块屏上现在是 Windows 的画面，
+    /// 用户看到的就只是"Mac 没把屏幕关掉、窗口全丢了"。所以必须主动镜像。
+    private func watchAndCollapse(_ target: DDCDisplay?) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // 对端代切要等它按下去，最多给 10 秒
+            let deadline = Date().addingTimeInterval(10)
+            while Date() < deadline {
+                if target?.currentInput == nil {
+                    DispatchQueue.main.async { self?.mirrorNow() }
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.4)
+            }
+        }
+    }
+
+    /// 收拢桌面（幂等，已经在镜像里就不动）
+    private func mirrorNow() {
+        guard DisplayMirror.external != nil, !DisplayMirror.isMirrored else { return }
+        if DisplayMirror.set(true) {
+            autoMirrored = true
+            darkTicks = 2
+            Log.w("画面已不在本机这一路，桌面收拢回内建屏")
+        } else {
+            Log.w("收拢桌面失败（可能只有一块屏）")
         }
     }
 
