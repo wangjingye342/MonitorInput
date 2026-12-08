@@ -1441,7 +1441,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         m.currentCode = lastKnownInput
         if let c = lastKnownInput {
             m.currentLabel = title(for: c)
-        } else if displays.isEmpty {
+        } else if displays.isEmpty || darkTicks >= 1 {
+            // 屏在，但 DDC 连续读不到 —— 画面已经不在本机这一路。
+            // 一直挂「读取中…」会让人以为程序卡死了。
             m.currentLabel = "不在这一路"
         } else {
             m.currentLabel = "读取中…"
