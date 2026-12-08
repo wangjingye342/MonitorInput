@@ -6,10 +6,15 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# 打 tag 时要把产物挂到 Release 上，需要写权限
+permissions:
+  contents: write
+
 jobs:
   macos:
     name: macOS (Apple Silicon)
-    runs-on: macos-14
+    # 用 Intel runner 交叉编译到 arm64（同一套 Xcode 工具链，产物就是 arm64）
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
