@@ -26,3 +26,6 @@ const WCHAR *Disp_HiddenName(void);
 // DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL / _HDMI / _DISPLAYPORT_EMBEDDED）。
 // 返回 -1 表示查不到。和 DDC 无关，屏幕被切走之后照样能查。
 int Disp_OutputTech(const WCHAR *gdiName);
+
+// 最近一次 SetDisplayConfig 的返回码（排查挂起失败用）
+LONG Disp_LastError(void);

@@ -122,9 +122,12 @@ static volatile LONG g_rescan  = 0;
 static DWORD g_cur = 0;
 static BOOL  g_curOk = FALSE;
 static int   g_curMon = -1;    // g_cur 是哪台显示器的读数（切换显示器时不能混用）
+static WCHAR g_curDev[64] = L"";   // 上面那个下标对应的输出名，摘屏后下标会错位，用它才稳
 static DWORD g_prev = 0;
 static BOOL  g_hasPrev = FALSE;
 static int   g_prevMon = -1;
+static WCHAR g_prevDev[64] = L"";
+static int   g_darkTicks = 0;      // 连续几次读不到（判断"用户按显示器按键切走了"）
 
 static WCHAR g_exePath[MAX_PATH];
 
@@ -438,7 +441,11 @@ static DWORD WINAPI workerProc(LPVOID unused) {
         if (pend >= 0) {
             want = (DWORD)pend;
             EnterCriticalSection(&g_cs);
-            if (g_curOk) { g_prev = g_cur; g_hasPrev = TRUE; g_prevMon = g_curMon; }
+            if (g_curOk) {
+                g_prev = g_cur; g_hasPrev = TRUE;
+                g_prevMon = g_curMon;
+                wcsncpy(g_prevDev, g_curDev, 63); g_prevDev[63] = 0;
+            }
             LeaveCriticalSection(&g_cs);
             if (openSelected()) {
                 SetLastError(0);
@@ -476,15 +483,18 @@ static DWORD WINAPI workerProc(LPVOID unused) {
 
         // 切到「不是本机」的端口后，把这块屏从桌面拓扑里摘掉。
         // 否则 Windows 仍会往那块看不见的屏上扩展，窗口就丢了。
-        if (didSwitch && g_autoHide) {
+        if (g_autoHide) {
             DWORD self = selfPortFor(g_monSel);
 
             // 有些显示器切到别的输入后就断 DDC，本机端口永远读不到。
             // 这时用"切换前最后一次读到的值"兜底——用户就是从那儿切走的。
-            // 注意必须是同一台屏的读数，否则会把另一台屏的端口记到这台头上。
+            // 必须核对输出名：摘屏之后下标会错位，用下标会把 A 屏的端口记到 B 屏头上。
             if (!self) {
                 EnterCriticalSection(&g_cs);
-                if (g_curOk && g_cur && g_curMon == g_monSel) self = g_cur;
+                BOOL same = g_curOk && g_cur && g_curDev[0] &&
+                            g_monSel >= 0 && g_monSel < g_monTotal &&
+                            !_wcsicmp(g_curDev, g_mons[g_monSel].devName);
+                if (same) self = g_cur;
                 LeaveCriticalSection(&g_cs);
                 if (self && g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0]) {
                     saveSelfPort(g_mons[g_monSel].key, self);
@@ -492,8 +502,21 @@ static DWORD WINAPI workerProc(LPVOID unused) {
                 }
             }
 
-            // self 还是未知就一律挂起：用户主动切走，就是要去别的设备了
-            if (!self || want != self) {
+            // 情况一：用户点了「不是本机」的那一路。
+            // 这时候 SetVCP 发没发成功都无所谓——显示器要是压根不答 DDC，
+            // 说明它早就不在本机这一路上了，指令本来就送不进去，
+            // 但"把这块屏从桌面摘掉"这个结果还是得给到。
+            BOOL askedAway = (pend >= 0) && (!self || want != self);
+
+            // 情况二：没人点，但这块屏本来读得到、后来连续几次读不到了
+            // ——用户是按显示器上的按键切走的。连 3 次（约 15 秒）才认，免得一次偶发失败就误摘。
+            BOOL sameAsCur = (g_monSel >= 0 && g_monSel < g_monTotal) &&
+                             g_curDev[0] && !_wcsicmp(g_curDev, g_mons[g_monSel].devName);
+            if (!ok && sameAsCur && g_curOk) g_darkTicks++;
+            else if (ok) g_darkTicks = 0;
+            BOOL wentDark = (pend < 0) && !ok && g_darkTicks >= 3;
+
+            if (askedAway || wentDark) {
                 WCHAR dev[64];
                 wcsncpy(dev, g_mons[g_monSel].devName, 63);
                 dev[63] = 0;
@@ -501,18 +524,29 @@ static DWORD WINAPI workerProc(LPVOID unused) {
                 if (Disp_Hide(dev)) {
                     char nb[128] = "";
                     WideCharToMultiByte(CP_UTF8, 0, dev, -1, nb, 127, NULL, NULL);
-                    dbglog("已挂起 %s（切到 0x%02lX，本机是 0x%02lX）", nb, want, self);
+                    dbglog("已挂起 %s（%s，切到 0x%02lX，本机是 0x%02lX）",
+                           nb, askedAway ? "点了别的端口" : "屏幕自己断了", want, self);
+                    g_hiddenSelfPort = self;
                     ok = FALSE;
+                    g_darkTicks = 0;
                     scanMonitors();      // 该屏已不在，重新枚举
                 } else {
-                    dbglog("挂起失败：%s", dev[0] ? "SetDisplayConfig 拒绝" : "无输出名");
+                    dbglog("挂起失败：%s（dev=%ls，SetDisplayConfig err=%ld）",
+                           dev[0] ? "SetDisplayConfig 拒绝" : "无输出名", dev, Disp_LastError());
                 }
             }
         }
 
         EnterCriticalSection(&g_cs);
         g_curOk = ok;
-        if (ok) { g_cur = cur; g_curMon = g_monSel; }
+        if (ok) {
+            g_cur = cur;
+            g_curMon = g_monSel;
+            if (g_monSel >= 0 && g_monSel < g_monTotal) {
+                wcsncpy(g_curDev, g_mons[g_monSel].devName, 63);
+                g_curDev[63] = 0;
+            }
+        }
         LeaveCriticalSection(&g_cs);
 
         // 每 6 次（约 30 秒）看一眼同目录有没有丢进来的新版本
@@ -1682,7 +1716,9 @@ static void handleCommand(int id) {
     } else if (id == ID_PREV) {
         EnterCriticalSection(&g_cs);
         DWORD prev = g_prev;
-        BOOL sameMon = (g_prevMon == g_monSel);
+        BOOL sameMon = (g_prevMon == g_monSel) &&
+                       g_prevDev[0] && g_monSel >= 0 && g_monSel < g_monTotal &&
+                       !_wcsicmp(g_prevDev, g_mons[g_monSel].devName);
         LeaveCriticalSection(&g_cs);
         if (sameMon) doSet(prev);
     } else if (id == ID_RESCAN) {

@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <wchar.h>
 #include <string.h>
+#include <limits.h>
 #include "display.h"
 
 static DISPLAYCONFIG_PATH_INFO g_origActive[16];
@@ -25,6 +26,7 @@ static UINT32 g_nOrigModes = 0;
 
 static BOOL   g_hidden = FALSE;
 static WCHAR  g_hiddenName[64] = L"";
+static LONG   g_lastErr = 0;      // 最近一次 SetDisplayConfig 的返回码，便于排查
 
 // ---------------- 快照落盘 ----------------
 //
@@ -168,6 +170,7 @@ BOOL Disp_Hide(const WCHAR *gdiName) {
     UINT32 nPath = 0, nMode = 0;
     if (!queryAll(&paths, &nPath, &modes, &nMode)) return FALSE;
 
+
     // 先把当前活动路径存成快照
     freeSnapshot();
     for (UINT32 i = 0; i < nPath && g_nOrigActive < 16; i++) {
@@ -194,11 +197,65 @@ BOOL Disp_Hide(const WCHAR *gdiName) {
         return FALSE;
     }
 
-    LONG r = SetDisplayConfig(nKeep, keep, nMode, modes,
-                              SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+    // 摘掉的要是主屏（摆在 0,0 的那块），剩下的必须有人挪到 0,0，
+    // 否则 Windows 会以 ERROR_INVALID_PARAMETER(87) 直接拒绝——
+    // 因为虚拟桌面的原点是主屏左上角，没有 (0,0) 的屏就没有原点。
+    // 只在真需要时改位置，别去动本来好好的排布。
+    DISPLAYCONFIG_MODE_INFO *callModes = modes;
+    DISPLAYCONFIG_MODE_INFO *shifted = NULL;
+
+    BOOL removedAtOrigin = FALSE;
+    for (UINT32 i = 0; i < g_nOrigActive; i++) {
+        WCHAR gdi[64];
+        gdiNameOf(&g_origActive[i], gdi, 64);
+        if (!gdi[0] || _wcsicmp(gdi, gdiName) != 0) continue;
+        UINT32 mi = g_origActive[i].sourceInfo.modeInfoIdx;
+        if (mi != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && mi < nMode &&
+            modes[mi].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+            POINTL p = modes[mi].sourceMode.position;
+            removedAtOrigin = (p.x == 0 && p.y == 0);
+        }
+        break;
+    }
+
+    if (removedAtOrigin && nKeep > 0) {
+        int minx = INT_MAX, miny = INT_MAX;
+        for (UINT32 i = 0; i < nKeep; i++) {
+            UINT32 mi = keep[i].sourceInfo.modeInfoIdx;
+            if (mi == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || mi >= nMode) continue;
+            if (modes[mi].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+            if (modes[mi].sourceMode.position.x < minx) minx = modes[mi].sourceMode.position.x;
+            if (modes[mi].sourceMode.position.y < miny) miny = modes[mi].sourceMode.position.y;
+        }
+        if (minx != INT_MAX && (minx != 0 || miny != 0)) {
+            shifted = (DISPLAYCONFIG_MODE_INFO *)calloc(nMode, sizeof(DISPLAYCONFIG_MODE_INFO));
+            if (shifted) {
+                memcpy(shifted, modes, nMode * sizeof(DISPLAYCONFIG_MODE_INFO));
+                for (UINT32 i = 0; i < nKeep; i++) {
+                    UINT32 mi = keep[i].sourceInfo.modeInfoIdx;
+                    if (mi == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || mi >= nMode) continue;
+                    if (shifted[mi].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+                    shifted[mi].sourceMode.position.x -= minx;
+                    shifted[mi].sourceMode.position.y -= miny;
+                }
+                callModes = shifted;
+            }
+        }
+    }
+
+    // 先按"完全照我给的来"提交。带 SDC_ALLOW_CHANGES 时 Windows 可能自作主张
+    // 换掉剩下的屏的分辨率（实测会把 3840x1620 打回 2560x1080），所以能用就不带。
+    LONG r = SetDisplayConfig(nKeep, keep, nMode, callModes,
+                              SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG);
+    if (r != ERROR_SUCCESS) {
+        r = SetDisplayConfig(nKeep, keep, nMode, callModes,
+                             SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+    }
+    free(shifted);
     free(paths);
     free(modes);
 
+    g_lastErr = r;
     if (r != ERROR_SUCCESS) { freeSnapshot(); return FALSE; }
 
     g_hidden = TRUE;
@@ -213,6 +270,7 @@ BOOL Disp_Restore(void) {
 
     LONG r = SetDisplayConfig(g_nOrigActive, g_origActive, g_nOrigModes, g_origModes,
                               SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+    g_lastErr = r;
     if (r != ERROR_SUCCESS) {
         // 快照失效时的兜底：让 Windows 按数据库里的排布重新扩展
         r = SetDisplayConfig(0, NULL, 0, NULL, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
@@ -280,3 +338,5 @@ int Disp_OutputTech(const WCHAR *gdiName) {
     free(modes);
     return tech;
 }
+
+LONG Disp_LastError(void) { return g_lastErr; }
