@@ -77,6 +77,8 @@ static WCHAR  g_monDesc[128] = L"";
 static WCHAR  g_devName[64] = L"";
 static WCHAR  g_monitorMatch[64] = L"";
 static BOOL   g_reopen = FALSE;        // 切换显示器后自动重新弹出面板
+static POINT  g_anchor = {0, 0};       // 面板锚点（首次点击时的光标位置）
+static BOOL   g_hasAnchor = FALSE;     // 为 TRUE 时重开面板沿用 g_anchor
 
 static HWND   g_hwnd;
 static HICON  g_icon;
@@ -741,8 +743,17 @@ static void showMenu(void) {
         items[i].shortName[23] = 0;
     }
 
+    // 锚点只在用户点托盘图标时取一次。换显示器后面板会自动重弹，
+    // 那时桌面拓扑刚变过，系统可能已经把光标挪到别的屏上；
+    // 若重新取 GetCursorPos，面板就会跟着跑到别的屏幕上。
     POINT pt;
-    GetCursorPos(&pt);
+    if (g_hasAnchor) {
+        pt = g_anchor;
+    } else {
+        GetCursorPos(&pt);
+        g_anchor = pt;
+        g_hasAnchor = TRUE;
+    }
     SetForegroundWindow(g_hwnd);
     PopupShow(g_hwnd, pt, mons, mn, g_monSel, items, n, cur, ok, autostartEnabled());
 }
@@ -789,6 +800,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_TRAY:
         if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU || LOWORD(lp) == WM_LBUTTONUP) {
+            g_hasAnchor = FALSE;   // 用户主动点图标，重新取光标位置作锚点
             showMenu();
         }
         return 0;
