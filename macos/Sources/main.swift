@@ -1352,9 +1352,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .settings:
             closePanel()
             showSettings()
-        case .about:
-            closePanel()
-            showAbout()
         case .quit:
             NSApp.terminate(nil)
         }
