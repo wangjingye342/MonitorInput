@@ -1425,7 +1425,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
 
     setRow(&rows[n++], SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
     setRow(&rows[n++], SR_ROW, SID_UPDATE, 0, L"检查更新", L"GitHub");
-    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.5.0");
+    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.5.1");
 
     *pn = n;
 }
