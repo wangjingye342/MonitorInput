@@ -432,10 +432,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                         switch result {
                         case .success:
                             NSApp.terminate(nil)
-                        case .failure(let msg):
+                        case .failure(let err):
                             let e = NSAlert()
                             e.messageText = "更新失败"
-                            e.informativeText = msg
+                            e.informativeText = err.message
                             e.addButton(withTitle: "好")
                             e.runModal()
                         }

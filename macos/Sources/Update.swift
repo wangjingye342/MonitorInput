@@ -17,6 +17,11 @@ enum Update {
 
     static let repo = "wangjingye342/MonitorInput"
 
+    /// 失败原因。String 不满足 Error，得包一层
+    struct Failed: Error {
+        let message: String
+    }
+
     struct Info {
         let tag: String
         let version: String
@@ -81,24 +86,24 @@ enum Update {
 
     // MARK: 装
 
-    static func install(_ info: Info, _ done: @escaping (Result<Void, String>) -> Void) {
+    static func install(_ info: Info, _ done: @escaping (Result<Void, Failed>) -> Void) {
         let dest = Bundle.main.bundlePath
         if dest.hasPrefix("/Volumes/") {
-            done(.failure("现在是从 DMG 里直接运行的，没法自我替换。\n"
-                          + "请先把 MonitorInput 拖进「应用程序」再更新。"))
+            done(.failure(Failed(message: "现在是从 DMG 里直接运行的，没法自我替换。\n"
+                                    + "请先把 MonitorInput 拖进「应用程序」再更新。")))
             return
         }
 
         URLSession.shared.downloadTask(with: info.zip) { tmp, _, err in
             guard let tmp else {
-                done(.failure(err?.localizedDescription ?? "下载失败"))
+                done(.failure(Failed(message: err?.localizedDescription ?? "下载失败")))
                 return
             }
             do {
                 try apply(zip: tmp, dest: dest)
                 done(.success(()))
             } catch {
-                done(.failure("\(error)"))
+                done(.failure(Failed(message: error.localizedDescription)))
             }
         }.resume()
     }
