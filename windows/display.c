@@ -105,6 +105,19 @@ BOOL Disp_RecoverIfNeeded(void) {
               ReadFile(h, modes, szMode, &rd, NULL) && rd == szMode;
     CloseHandle(h);
 
+    // 先看看现在是不是真的少了屏。快照里的活动路径数不比现在多，
+    // 说明桌面是齐的——这时候再照快照重放一遍，等于把用户后来手动改过的
+    // 分辨率和排布按老样子覆盖回去。宁可不动。
+    if (ok) {
+        UINT32 curPaths = 0, curModes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &curPaths, &curModes) == ERROR_SUCCESS &&
+            curPaths >= hdr.nActive) {
+            free(paths); free(modes);
+            deleteSnapshotFile();
+            return FALSE;
+        }
+    }
+
     BOOL done = FALSE;
     if (ok) {
         LONG r = SetDisplayConfig(hdr.nActive, paths, hdr.nMode, modes,

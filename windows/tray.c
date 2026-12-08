@@ -1177,6 +1177,8 @@ static void doRestore(void) {    BOOL did = Disp_IsHidden() ? Disp_Restore() : D
 // 联动线程回调：Mac 切回本机端口前广播，收到就恢复
 static void onLinkEvent(const char *verb, const char *fromIp, unsigned int port) {
     if (!g_linkOn) return;
+    dbglog("联动收到 %s（来自 %s，端口 0x%02X，挂起=%d）",
+           verb ? verb : "?", fromIp ? fromIp : "?", port, Disp_Pending());
 
     // ---- 配对：记住对方是谁、接在哪一路 ----
     if (verb && !strcmp(verb, "HELLO")) {
@@ -1425,7 +1427,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
 
     setRow(&rows[n++], SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
     setRow(&rows[n++], SR_ROW, SID_UPDATE, 0, L"检查更新", L"GitHub");
-    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.5.1");
+    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.0");
 
     *pn = n;
 }

@@ -26,21 +26,45 @@ static char          g_peer[64] = "";
 static char          g_localIp[64] = "0.0.0.0";
 static DWORD         g_lastReply = 0;
 
-// 广播目标
-static void broadcast(const char *msg) {
-    if (g_sock == INVALID_SOCKET) return;
+// 本机在局域网里的各个网段（ip 是主机序）
+#define LINK_MAX_NET 8
+static DWORD g_netIp[LINK_MAX_NET];
+static int   g_netBits[LINK_MAX_NET];
+static int   g_netCount = 0;
 
+static void sendRaw(const char *msg, DWORD ipHostOrder) {
     struct sockaddr_in to;
     ZeroMemory(&to, sizeof(to));
     to.sin_family = AF_INET;
     to.sin_port = htons((u_short)g_port);
-
-    // 先发受限广播，再发一份回环（对方装在虚拟机里也能收到）
-    to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    to.sin_addr.s_addr = htonl(ipHostOrder);
     sendto(g_sock, msg, (int)strlen(msg), 0, (struct sockaddr *)&to, sizeof(to));
+}
 
-    to.sin_addr.s_addr = inet_addr("127.0.0.1");
-    sendto(g_sock, msg, (int)strlen(msg), 0, (struct sockaddr *)&to, sizeof(to));
+// 广播目标
+static void broadcast(const char *msg) {
+    if (g_sock == INVALID_SOCKET) return;
+
+    // 只发 255.255.255.255 是不够的：这个地址按路由表选出口，本机要是插着
+    // 跃点数更低的虚拟网卡（Meta/Quest 的 198.18.0.x 就是 0，WLAN 是 35），
+    // 包会从那张网卡出去，永远到不了家里的局域网 —— 表现就是"配对永远失败、
+    // 联动永远收不到"。所以每个网段单独算一个定向广播地址各发一遍。
+    for (int i = 0; i < g_netCount; i++) {
+        int bits = g_netBits[i];
+        DWORD mask = (bits <= 0) ? 0u : (bits >= 32 ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - bits)));
+        sendRaw(msg, (g_netIp[i] & mask) | ~mask);
+    }
+
+    sendRaw(msg, (DWORD)INADDR_BROADCAST);   // 兜底
+
+    // 已经配对过就直接单播，最可靠，也不怕交换机隔离广播
+    if (g_peer[0]) {
+        struct in_addr ia;
+        ia.s_addr = inet_addr(g_peer);
+        if (ia.s_addr != INADDR_NONE && ia.s_addr != 0) sendRaw(msg, ntohl(ia.s_addr));
+    }
+
+    sendRaw(msg, 0x7F000001u);               // 回环：同机双系统/虚拟机
 }
 
 BOOL Link_SendHello(void) {
@@ -104,6 +128,7 @@ static void resolveLocalIp(void) {
 
     int best = -1;
     DWORD bestIp = 0;
+    g_netCount = 0;
     for (IP_ADAPTER_ADDRESSES *a = buf; a; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp) continue;
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
@@ -117,6 +142,15 @@ static void resolveLocalIp(void) {
             DWORD ip = ntohl(((struct sockaddr_in *)u->Address.lpSockaddr)->sin_addr.s_addr);
             int sc = ipScore(ip) + bonus;
             if (sc > best) { best = sc; bestIp = ip; }
+
+            // 顺便记下网段，广播时要按网段各发一份
+            if (sc > 0 && g_netCount < LINK_MAX_NET) {
+                int bits = u->OnLinkPrefixLength;
+                if (bits <= 0 || bits > 32) bits = 24;
+                g_netIp[g_netCount] = ip;
+                g_netBits[g_netCount] = bits;
+                g_netCount++;
+            }
         }
     }
     if (buf) free(buf);
@@ -183,7 +217,9 @@ static DWORD WINAPI linkThread(LPVOID param) {
             }
         }
 
-        // 自己发的广播也会回到自己这里，跳过
+        // 自己发的广播也会回到自己这里，跳过；回环那份也要跳过，
+        // 否则会把自己的 HELLO 当成对端，把 PeerIp 记成 127.0.0.1
+        if (!strncmp(fromIp, "127.", 4)) continue;
         if (g_localIp[0] != '0' && !strcmp(fromIp, g_localIp)) continue;
 
         if (strncmp(buf, "MONITORINPUT/1 RESTORE", 22) == 0) {

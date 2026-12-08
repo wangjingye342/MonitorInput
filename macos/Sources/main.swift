@@ -129,7 +129,8 @@ enum DisplayScanner {
                 continue
             }
             idx += 1
-            result.append(DDCDisplay(service: av, name: "显示器 \(idx)"))
+            // 序号从 0 开始，显示名在设置里能改
+            result.append(DDCDisplay(service: av, name: Store.displayName(idx - 1)))
         }
         return result
     }
@@ -160,39 +161,111 @@ struct InputSource {
     }
 }
 
+// MARK: - 设置存储
+//
+// 存 UserDefaults。显示器按序号（1、2…）索引 —— Mac 的 DDC 通道拿不到 Windows
+// 那种稳定的 MONITOR\XXXX DeviceID，序号是唯一能用又不折腾的办法。
+// 老版本那个 ~/Library/Application Support/MonitorInput/inputs.conf 仍然会读，
+// 只是改东西不再往那儿写了。
+
+enum Store {
+    private static var ud: UserDefaults { UserDefaults.standard }
+
+    static func monKey(_ index: Int) -> String { "mon\(index + 1)" }
+
+    static func displayName(_ index: Int) -> String {
+        ud.string(forKey: monKey(index) + ".name") ?? "显示器 \(index + 1)"
+    }
+    static func setDisplayName(_ v: String, _ index: Int) {
+        let t = v.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty { ud.removeObject(forKey: monKey(index) + ".name") }
+        else { ud.set(t, forKey: monKey(index) + ".name") }
+    }
+
+    /// 本机接在这块屏的哪一路。0 = 没指定
+    static func selfPort(_ index: Int) -> UInt16 {
+        let v = ud.integer(forKey: monKey(index) + ".self")
+        return (v > 0 && v <= 0xFF) ? UInt16(v) : 0
+    }
+    static func setSelfPort(_ v: UInt16, _ index: Int) {
+        ud.set(Int(v), forKey: monKey(index) + ".self")
+    }
+
+    /// "0F" -> "USB-C|USB-C"
+    static var inputOverrides: [String: String] {
+        get { (ud.dictionary(forKey: "InputNames") as? [String: String]) ?? [:] }
+        set { ud.set(newValue, forKey: "InputNames") }
+    }
+    static func setInput(_ code: UInt16, title: String, short: String) {
+        var d = inputOverrides
+        let k = String(format: "%02X", Int(code))
+        let s = short.trimmingCharacters(in: .whitespaces)
+        d[k] = s.isEmpty ? title : "\(title)|\(s)"
+        inputOverrides = d
+    }
+
+    static var linkPort: UInt16 {
+        get {
+            let v = ud.integer(forKey: "LinkPort")
+            return (v > 0 && v <= 65535) ? UInt16(v) : Link.defaultPort
+        }
+        set { ud.set(Int(newValue), forKey: "LinkPort") }
+    }
+
+    static var autostartMigrated: Bool {
+        get { ud.bool(forKey: "AutostartMigrated") }
+        set { ud.set(newValue, forKey: "AutostartMigrated") }
+    }
+}
+
 enum Config {
     /// 与 Windows 版一致：10=DP, 11=HDMI1, 12=HDMI2, 0F=USB-C
     static var inputs: [InputSource] {
-        let defaults: [InputSource] = [
+        var base: [InputSource] = [
             InputSource(code: 0x10, title: "DisplayPort", short: "DP"),
             InputSource(code: 0x11, title: "HDMI 1", short: "HDMI1"),
             InputSource(code: 0x12, title: "HDMI 2", short: "HDMI2"),
             InputSource(code: 0x0F, title: "USB-C", short: "USB-C")
         ]
-        // 可选：~/Library/Application Support/MonitorInput/inputs.conf
-        // 每行 "十六进制值=名称" 或 "十六进制值=全名|短名"，存在时覆盖默认表
+
+        // 老的 inputs.conf 仍然生效（只在 UserDefaults 里没有对应项时兜底）
         let path = ("~/Library/Application Support/MonitorInput/inputs.conf" as NSString)
             .expandingTildeInPath
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return defaults }
-
-        var parsed: [InputSource] = []
-        for raw in text.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix(";") || line.hasPrefix("#") { continue }
-            let parts = line.split(separator: "=", maxSplits: 1).map {
-                $0.trimmingCharacters(in: .whitespaces)
+        if let text = try? String(contentsOfFile: path, encoding: .utf8) {
+            var parsed: [InputSource] = []
+            for raw in text.components(separatedBy: .newlines) {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if line.isEmpty || line.hasPrefix(";") || line.hasPrefix("#") { continue }
+                let parts = line.split(separator: "=", maxSplits: 1).map {
+                    $0.trimmingCharacters(in: .whitespaces)
+                }
+                guard parts.count == 2, let code = UInt16(parts[0], radix: 16), !parts[1].isEmpty else { continue }
+                let nameParts = parts[1].split(separator: "|", maxSplits: 1).map {
+                    $0.trimmingCharacters(in: .whitespaces)
+                }
+                let title = nameParts[0]
+                guard !title.isEmpty else { continue }
+                let short = nameParts.count > 1 && !nameParts[1].isEmpty ? nameParts[1] : nil
+                parsed.append(InputSource(code: code, title: title, short: short))
             }
-            guard parts.count == 2, let code = UInt16(parts[0], radix: 16), !parts[1].isEmpty else { continue }
-
-            let nameParts = parts[1].split(separator: "|", maxSplits: 1).map {
-                $0.trimmingCharacters(in: .whitespaces)
-            }
-            let title = nameParts[0]
-            let short = nameParts.count > 1 && !nameParts[1].isEmpty ? nameParts[1] : nil
-            guard !title.isEmpty else { continue }
-            parsed.append(InputSource(code: code, title: title, short: short))
+            if !parsed.isEmpty { base = parsed }
         }
-        return parsed.isEmpty ? defaults : parsed
+
+        // 设置窗口里改过的名字优先
+        let over = Store.inputOverrides
+        if !over.isEmpty {
+            for i in base.indices {
+                let k = String(format: "%02X", Int(base[i].code))
+                guard let v = over[k] else { continue }
+                let parts = v.split(separator: "|", maxSplits: 1).map {
+                    $0.trimmingCharacters(in: .whitespaces)
+                }
+                guard let t = parts.first, !t.isEmpty else { continue }
+                let short = parts.count > 1 && !parts[1].isEmpty ? parts[1] : nil
+                base[i] = InputSource(code: base[i].code, title: t, short: short)
+            }
+        }
+        return base
     }
 }
 
@@ -213,6 +286,10 @@ enum Link {
 
     /// 配置文件里的 port=，缺省 47823（要和 Windows 的 port= 一致）
     static var port: UInt16 {
+        // 设置窗口里改的优先
+        let stored = Store.linkPort
+        if stored != defaultPort { return stored }
+
         let path = ("~/Library/Application Support/MonitorInput/inputs.conf" as NSString)
             .expandingTildeInPath
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return defaultPort }
@@ -230,8 +307,47 @@ enum Link {
         return defaultPort
     }
 
-    /// 通知同网段的 Windows：我要切到 code 这一路了，你该把屏恢复出来了
-    static func announceRestore(code: UInt16) {        let msg = String(format: "MONITORINPUT/1 RESTORE - %02X", Int(code))
+    /// 每个网段的定向广播地址。
+    ///
+    /// 只发 255.255.255.255 会按路由表挑出口：Mac 上只要有 utun（VPN / 代理）
+    /// 抢了默认路由，包就进了隧道，永远到不了局域网。Windows 那边更典型 ——
+    /// 插着 Meta Quest 的虚拟网卡（跃点数 0，WLAN 是 35），广播全从那张网卡出去。
+    /// 所以按每张网卡算出 x.x.x.255 各发一份，路由表就没得挑了。
+    static func directedBroadcasts() -> [in_addr] {
+        var out: [in_addr] = []
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return out }
+        defer { freeifaddrs(first) }
+
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let p = cur {
+            defer { cur = p.pointee.ifa_next }
+            let flags = UInt32(p.pointee.ifa_flags)
+            if flags & UInt32(IFF_LOOPBACK) != 0 { continue }
+            if flags & UInt32(IFF_UP) == 0 { continue }
+            if flags & UInt32(IFF_BROADCAST) == 0 { continue }
+            guard let sa = p.pointee.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+            guard let nm = p.pointee.ifa_netmask, nm.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+
+            let ip = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+            }
+            let mask = nm.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+            }
+            if mask == 0 { continue }
+            if (ip >> 24) == 127 { continue }                       // 回环
+            if (ip >> 16) == 0xA9FE { continue }                    // 169.254 自动私有
+            if (ip >> 16) == 0xC612 || (ip >> 16) == 0xC613 { continue }  // 198.18/19 TUN
+
+            let bc = (ip & mask) | ~mask
+            out.append(in_addr(s_addr: bc.bigEndian))
+        }
+        return out
+    }
+
+    /// 发一份报文：各网段定向广播 + 受限广播 + 已配对的对端单播 + 回环
+    static func send(_ msg: String) {
         guard let data = msg.data(using: .utf8) else { return }
         let p = port
 
@@ -241,11 +357,10 @@ enum Link {
 
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var ttl: Int32 = 1          // 只在本网段，别往路由器外面跑
-        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, socklen_t(MemoryLayout<Int32>.size))
 
-        func send(_ ip: in_addr) {
+        func sendTo(_ ip: in_addr) {
             var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
             addr.sin_port = p.bigEndian
             addr.sin_addr = ip
@@ -259,9 +374,26 @@ enum Link {
             }
         }
 
-        send(in_addr(s_addr: INADDR_BROADCAST.bigEndian))
-        // 再补一份回环：Windows 装在虚拟机里、或者本机双系统时也能收到
-        send(in_addr(s_addr: inet_addr("127.0.0.1")))
+        for bc in directedBroadcasts() { sendTo(bc) }
+        sendTo(in_addr(s_addr: INADDR_BROADCAST))
+
+        // 已经配过对就直接单播，最可靠，也不怕路由器隔离广播
+        if !peerIp.isEmpty {
+            var a = in_addr()
+            if inet_pton(AF_INET, peerIp, &a) == 1 { sendTo(a) }
+        }
+
+        sendTo(in_addr(s_addr: inet_addr("127.0.0.1")))
+    }
+
+    /// 通知同网段的 Windows：我要切到 code 这一路了，你该把屏恢复出来了
+    static func announceRestore(code: UInt16) {
+        send(String(format: "MONITORINPUT/1 RESTORE - %02X", Int(code)))
+    }
+
+    /// 主动找对端：广播一条 HELLO，对方回了就记住 IP
+    static func pair() {
+        send(String(format: "MONITORINPUT/1 HELLO %02X", Int(selfPort)))
     }
 
     // MARK: 配对（被动）
@@ -317,18 +449,43 @@ enum Link {
                 if n <= 0 { continue }
                 guard let text = String(bytes: buf[0..<n], encoding: .utf8) else { continue }
 
+                var a = from.sin_addr
+                var ipbuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                inet_ntop(AF_INET, &a, &ipbuf, socklen_t(INET_ADDRSTRLEN))
+                let ip = String(cString: ipbuf)
+
+                // 自己发的广播会绕回来，别把自己的地址当成对端
+                if ip.isEmpty || isSelf(ip) { continue }
+
                 if text.hasPrefix("MONITORINPUT/1 HELLO") {
-                    var a = from.sin_addr
-                    var ipbuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                    inet_ntop(AF_INET, &a, &ipbuf, socklen_t(INET_ADDRSTRLEN))
-                    let ip = String(cString: ipbuf)
-                    if !ip.isEmpty { peerIp = ip }
+                    if peerIp != ip { peerIp = ip }
                     replyHello(to: from, fd: fd)
+                } else if text.hasPrefix("MONITORINPUT/1 RESTORE") {
+                    // Windows 切走时也会喊一声。顺手记下它的地址，下次就能单播
+                    if peerIp != ip { peerIp = ip }
                 }
                 // RESTORE 是 Windows 发给我们的（它切走时挂起了屏），
                 // Mac 这边没有要恢复的东西，忽略即可。
             }
         }
+    }
+
+    /// 这个地址是不是本机自己的
+    static func isSelf(_ ip: String) -> Bool {
+        if ip.hasPrefix("127.") { return true }
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return false }
+        defer { freeifaddrs(first) }
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let p = cur {
+            defer { cur = p.pointee.ifa_next }
+            guard let sa = p.pointee.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var a = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            if inet_ntop(AF_INET, &a, &buf, socklen_t(INET_ADDRSTRLEN)) != nil,
+               String(cString: buf) == ip { return true }
+        }
+        return false
     }
 
     /// 单播回一条 HELLO，直接回到发送方的地址，比广播可靠
@@ -536,13 +693,13 @@ struct PanelModel {
 }
 
 enum RowKind: Int, CaseIterable {
-    case mirror, autostart, about, quit
+    case mirror, autostart, settings, quit
 
     var title: String {
         switch self {
         case .mirror:    return "镜像到内建屏幕"
         case .autostart: return "开机自动启动"
-        case .about:     return "关于"
+        case .settings:  return "设置…"
         case .quit:      return "退出"
         }
     }
@@ -846,7 +1003,7 @@ final class PanelView: NSView {
                 drawSwitch(model.mirrorOn, in: switchRect(in: r))
             case .autostart:
                 drawSwitch(model.autostartOn, in: switchRect(in: r))
-            case .about, .quit:
+            case .settings, .quit:
                 break
             }
         }
@@ -1154,11 +1311,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Link.selfPort = code
         closePanel()
         guard let d = current else { return }
-        // 先喊一声再切：Windows 那边收到就会把之前摘掉的屏恢复回来，
-        // 等显示器真的切过去时，桌面已经摆好原样了
         DispatchQueue.global(qos: .userInitiated).async {
-            Link.announceRestore(code: code)
             d.setInput(code)
+            // 切完再通知，不是切之前。先喊一声的话 Windows 会在显示器还没
+            // 切到 DP 的时候就去恢复，那时 DP 那头根本没信号，恢复出来是黑屏。
+            // 多发几次：对面恢复成功后会忽略重复，没成功还能再赶上一次。
+            for i in 0..<4 {
+                Thread.sleep(forTimeInterval: i == 0 ? 0.8 : 1.2)
+                Link.announceRestore(code: code)
+            }
         }
     }
 
@@ -1188,6 +1349,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             var m = panelView?.model
             m?.autostartOn = Autostart.isEnabled
             if let m { panelView?.refresh(model: m) }
+        case .settings:
+            closePanel()
+            showSettings()
         case .about:
             closePanel()
             showAbout()
@@ -1196,26 +1360,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // MARK: 设置
+
+    private var settingsWC: SettingsWindowController?
+
+    private func showSettings() {
+        if settingsWC == nil {
+            let c = SettingsWindowController()
+            c.displayCount = { [weak self] in self?.displays.count ?? 0 }
+            c.inputList = { Config.inputs }
+            c.onChanged = { [weak self] in
+                guard let self else { return }
+                // 改完名字要重新扫一遍，显示名是从 Store 里取的
+                self.displays = DisplayScanner.scan()
+                self.panelView?.refresh(model: self.buildModel())
+            }
+            c.onAbout = { [weak self] in self?.showAbout() }
+            settingsWC = c
+        }
+        settingsWC?.show()
+    }
+
     private func title(for code: UInt16) -> String {
         Config.inputs.first { $0.code == code }?.title ?? String(format: "0x%02X", code)
     }
 
     private func showAbout() {
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
         let alert = NSAlert()
-        alert.messageText = "MonitorInput"
+        alert.messageText = "MonitorInput \(ver)"
         var info = "通过 DDC/CI 协议（VCP 0x60）切换显示器输入源。\n"
         if let cur = lastKnownInput {
             info += "\n当前输入：\(title(for: cur))"
         }
-        info += "\n\n切换时会向局域网广播一次联动通知，\n"
-        info += "Windows 端收到后会把之前摘掉的屏恢复回原样。\n"
-        info += "联动端口：\(Link.port)（可在配置文件的 port= 里改）"
-        info += "\n\nWindows 端在「设置 → 配对设备」点一下就能把两端配上，\n"
-        info += "本机会自动应答（无需在这里操作）。"
-        if !Link.peerIp.isEmpty {
-            info += "\n已配对：\(Link.peerIp)"
+        info += "\n\n局域网联动端口：\(Link.port)"
+        if Link.peerIp.isEmpty {
+            info += "（尚未配对，可在设置里点「查找对端」）"
+        } else {
+            info += "（已配对：\(Link.peerIp)）"
         }
-        info += "\n\n配置文件（可选）：\n~/Library/Application Support/MonitorInput/inputs.conf"
+        info += "\n\nMac 切回 Windows 那一路时，会先切再连发几次通知，"
+        info += "Windows 收到就把之前摘掉的屏恢复成原来的排布。"
         alert.informativeText = info
         alert.alertStyle = .informational
         alert.addButton(withTitle: "好")
