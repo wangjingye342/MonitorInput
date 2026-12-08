@@ -240,6 +240,18 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         selfPortLabel = selfLabel
         addRow(stack, "本机端口", selfLabel)
 
+        // 默认关：这个动作会改用户的显示器布局，必须用户自己点开
+        let collapse = ClosureSwitch(title: "切走后把桌面收拢到内建屏", on: Store.collapseDesktop)
+        collapse.onToggle = { on in
+            Store.collapseDesktop = on
+            self.onChanged()
+        }
+        addArranged(stack, collapse)
+
+        addNote(stack, "打开后，切到别的设备时会把外接屏镜像到内建屏，窗口不会跑到"
+                     + "看不见的地方。默认关闭 —— 它只应该在点了切换之后发生一次，"
+                     + "不应该因为读不到显示器就反复动你的布局。")
+
         // ================= 局域网联动 =================
         addSection(stack, "局域网联动")
 

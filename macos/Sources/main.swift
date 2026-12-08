@@ -310,6 +310,20 @@ enum Store {
         set { ud.set(newValue, forKey: "LinkEnabled") }
     }
 
+    /// 切走之后把桌面收拢回内建屏。
+    ///
+    /// 默认**关**。这个动作会直接改用户的显示器布局，不该在用户没同意的时候自动做 ——
+    /// 之前一版把它写成了「DDC 读不到就镜像」的常驻状态机，DDC 抖动一下就把屏
+    /// 镜像掉，用户在系统设置里改回扩展也会被 4 秒后又镜像回去，等于改不动。
+    /// 现在改成用户自己开，开了才动。
+    static var collapseDesktop: Bool {
+        get {
+            if ud.object(forKey: "CollapseDesktop") == nil { return false }
+            return ud.bool(forKey: "CollapseDesktop")
+        }
+        set { ud.set(newValue, forKey: "CollapseDesktop") }
+    }
+
     static var autostartMigrated: Bool {
         get { ud.bool(forKey: "AutostartMigrated") }
         set { ud.set(newValue, forKey: "AutostartMigrated") }
@@ -1636,12 +1650,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// 外接屏在，但 DDC 读不到 = 它现在显示的是另一台设备的画面。
-    /// 连续两次读不到才动手，避免链路抖动时来回镜像。
+    /// 外接屏在，但 DDC 读不到 = 它现在可能显示的是另一台设备的画面。
+    ///
+    /// 注意：DDC 读不到 **不等于** 画面不在本机这一路 —— 通道抖动、显示器省电、
+    /// IOAVService 句柄失效都会读不到。所以这个动作只在用户明确打开开关时才做，
+    /// 关着的时候这里只负责把以前镜像过的还原回去，绝不去动用户的布局。
     private func syncMirror(ddcOK: Bool) {
         if ddcOK { darkTicks = 0 } else { darkTicks += 1 }
         let hasExt = DisplayMirror.external != nil
         guard hasExt else { return }
+
+        guard Store.collapseDesktop else {
+            if autoMirrored {
+                DisplayMirror.set(false)
+                autoMirrored = false
+                darkTicks = 0
+                Log.w("自动收拢已关闭，还原扩展桌面")
+            }
+            return
+        }
 
         if !ddcOK && darkTicks >= 2 && !DisplayMirror.isMirrored {
             if DisplayMirror.set(true) {
@@ -1657,10 +1684,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// 切完之后盯住 DDC，一旦读不到就把桌面收拢回内建屏。
     ///
-    /// USB-C 的 DP Alt Mode 不会因为显示器换了输入就断开，macOS 一直把那块屏
-    /// 当成可用设备，桌面继续扩过去 —— 那块屏上现在是 Windows 的画面，
-    /// 用户看到的就只是"Mac 没把屏幕关掉、窗口全丢了"。所以必须主动镜像。
+    /// 只在用户打开了「切走后收拢桌面」时才跑。
     private func watchAndCollapse(_ target: DDCDisplay?) {
+        guard Store.collapseDesktop else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // 对端代切要等它按下去，最多给 10 秒
             let deadline = Date().addingTimeInterval(10)
@@ -1676,6 +1702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// 收拢桌面（幂等，已经在镜像里就不动）
     private func mirrorNow() {
+        guard Store.collapseDesktop else { return }
         guard DisplayMirror.external != nil, !DisplayMirror.isMirrored else { return }
         if DisplayMirror.set(true) {
             autoMirrored = true
