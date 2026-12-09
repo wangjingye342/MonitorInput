@@ -1,19 +1,35 @@
-// update.h — 就地替换旧版本
+// update.h — 在线自动更新 + 本地就地替换
 //
-// 需求：每次更新都叫 MonitorInput，用户把新下载的 exe 丢进同目录就能换掉旧版，
-// 不用先去托盘退出、也不用管"文件正在使用"。
-//
-// 做法：
-//   1. 扫描 exe 同目录，找 MonitorInput*.exe（排除正在运行的那个）
-//   2. 用户确认后，用"新 exe"以 --apply-update <旧进程PID> <旧exe路径>" 启动一个助手进程
-//   3. 主程序立刻退出，助手等旧进程真的没了，再把自己改名成 MonitorInput.exe 并重启
-//
-// 关键点：Windows 不允许覆盖正在运行的 exe，但允许"改名"。
-// 所以助手进程虽然正在运行，仍然能 MoveFile 到自己最终的位置。
+// 1. 在线更新（和 Mac 端 Update.swift 一致）：
+//    - 通过 Windows 原生 WinHTTP 请求 GitHub Releases API 对比版本号
+//    - 优先下载 MonitorInput-Setup-<ver>.exe，下载完成后静默安装并自动重启
+//    - 若 Release 只有单文件 MonitorInput-*.exe，则自动回退到就地替换流程
+// 2. 本地就地替换（兼容手动下载 exe 放进同目录的场景）：
+//    - 扫描同目录 MonitorInput*.exe，通过 --apply-update 助手进程替换并重启
 #pragma once
 #include <windows.h>
 
-// 找到待安装的新版；返回 TRUE 并把完整路径写进 out
+typedef struct {
+    char  version[32];    // 例如 "1.6.9"
+    char  tag[32];        // 例如 "v1.6.9"
+    WCHAR url[512];       // GitHub 附件直链
+    BOOL  isSetup;        // TRUE = 安装包 (MonitorInput-Setup-*.exe)
+    BOOL  hasUpdate;      // TRUE = 远端版本高于当前版本
+} UpdateOnlineInfo;
+
+// 按数字段比较版本号：a > b 返回 1，a < b 返回 -1，相等返回 0
+int Update_CompareVersion(const char *a, const char *b);
+
+// 联网检查 GitHub Releases 最新版本；请求成功返回 TRUE（结果看 out->hasUpdate），网络失败返回 FALSE
+BOOL Update_CheckOnline(const char *currentVersion, UpdateOnlineInfo *out);
+
+// 下载更新文件到本地；成功返回 TRUE 并写入 outPath
+BOOL Update_Download(const UpdateOnlineInfo *info, WCHAR *outPath, int cap);
+
+// 启动已下载的更新（安装包走静默升级并重启，单文件走自替换）；返回 TRUE 表示调用方应立刻退出
+BOOL Update_RunDownloaded(const WCHAR *path, BOOL isSetup);
+
+// 找到同目录下待安装的新版 exe；返回 TRUE 并把完整路径写进 out
 BOOL Update_FindNew(WCHAR *out, int cap);
 
 // 起助手进程并准备替换。返回 TRUE 表示调用方应立刻退出

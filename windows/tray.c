@@ -19,15 +19,17 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "1.6.8"   // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "1.6.9"   // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
 #define WM_SETTLED      (WM_APP + 3)
 // 外部触发：向本程序窗口 PostMessage(WM_SWITCH_REQ, 输入源代码, 0) 即可切换
-#define WM_SWITCH_REQ   (WM_APP + 5)
-#define WM_UPDATE_READY (WM_APP + 6)   // 发现同目录下有待替换的新版本
-#define WM_CMD          (WM_APP + 7)   // 外部按 id 触发一个菜单动作（--cmd）
+#define WM_SWITCH_REQ        (WM_APP + 5)
+#define WM_UPDATE_READY      (WM_APP + 6)   // 发现同目录下有待替换的新版本
+#define WM_CMD               (WM_APP + 7)   // 外部按 id 触发一个菜单动作（--cmd）
+#define WM_ONLINE_CHECK_DONE (WM_APP + 8)   // 联网检查更新完成 (wp=1成功/0失败)
+#define WM_ONLINE_DL_DONE    (WM_APP + 9)   // 联网下载更新完成 (wp=1成功/0失败)
 
 #define ID_INPUT_BASE   1000
 #define ID_PREV         2001
@@ -112,6 +114,13 @@ static DWORD  g_peerSelfPort = 0;      // 配对设备接在哪一路（0 = 未�
 static BOOL   g_linkOn = TRUE;         // 联动开关
 static WCHAR  g_updateSkip[MAX_PATH] = L"";   // 用户已经拒绝过的新版，不再重复问
 static DWORD  g_hiddenSelfPort = 0;    // 挂起时本机端口，联动恢复时用来判断对方是否切回了本机
+
+// 在线自动更新状态：0=空闲 1=检查中 2=发现新版 3=下载中
+static int              g_onlineState = 0;
+static BOOL             g_onlineManual = FALSE;
+static UpdateOnlineInfo g_onlineInfo;
+static WCHAR            g_onlineDlPath[MAX_PATH] = L"";
+static char             g_onlineSkipVer[32] = "";
 
 static HWND   g_hwnd;
 static HICON  g_icon;
@@ -1302,6 +1311,79 @@ static void checkUpdateQuietly(void) {
     if (g_hwnd) PostMessageW(g_hwnd, WM_UPDATE_READY, 0, 0);
 }
 
+static DWORD WINAPI onlineCheckThread(LPVOID param) {
+    BOOL isStartup = (BOOL)(INT_PTR)param;
+    if (isStartup) Sleep(4000);
+    UpdateOnlineInfo info;
+    BOOL ok = Update_CheckOnline(APP_VERSION, &info);
+    if (ok) {
+        EnterCriticalSection(&g_cs);
+        g_onlineInfo = info;
+        LeaveCriticalSection(&g_cs);
+    }
+    if (g_hwnd) PostMessageW(g_hwnd, WM_ONLINE_CHECK_DONE, ok ? 1 : 0, 0);
+    return 0;
+}
+
+static DWORD WINAPI onlineDownloadThread(LPVOID unused) {
+    (void)unused;
+    UpdateOnlineInfo info;
+    EnterCriticalSection(&g_cs);
+    info = g_onlineInfo;
+    LeaveCriticalSection(&g_cs);
+    WCHAR path[MAX_PATH] = L"";
+    BOOL ok = Update_Download(&info, path, MAX_PATH);
+    if (ok) {
+        EnterCriticalSection(&g_cs);
+        wcsncpy(g_onlineDlPath, path, MAX_PATH - 1);
+        g_onlineDlPath[MAX_PATH - 1] = 0;
+        LeaveCriticalSection(&g_cs);
+    }
+    if (g_hwnd) PostMessageW(g_hwnd, WM_ONLINE_DL_DONE, ok ? 1 : 0, 0);
+    return 0;
+}
+
+static void startOnlineCheck(BOOL manual, BOOL isStartup) {
+    if (g_onlineState == 1 || g_onlineState == 3) return;
+    g_onlineState = 1;
+    g_onlineManual = manual;
+    refreshSettings();
+    HANDLE ht = CreateThread(NULL, 0, onlineCheckThread, (LPVOID)(INT_PTR)isStartup, 0, NULL);
+    if (ht) CloseHandle(ht);
+}
+
+static void promptOnlineUpdate(void) {
+    UpdateOnlineInfo info;
+    EnterCriticalSection(&g_cs);
+    info = g_onlineInfo;
+    LeaveCriticalSection(&g_cs);
+    if (!info.hasUpdate) return;
+
+    WCHAR wver[32] = L"", wcur[32] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, info.version, -1, wver, 32);
+    MultiByteToWideChar(CP_UTF8, 0, APP_VERSION, -1, wcur, 32);
+
+    WCHAR msg[512];
+    swprintf(msg, 512,
+        L"发现新版本 v%s（当前 v%s）。\n\n"
+        L"现在下载并自动更新吗？\n\n"
+        L"更新完成后程序会自动重启，配置和设置都会保留。",
+        wver, wcur);
+
+    PopupDismiss();
+    int r = MessageBoxW(g_hwnd, msg, APP_TITLE,
+                        MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
+    if (r != IDYES) {
+        strncpy(g_onlineSkipVer, info.version, sizeof(g_onlineSkipVer) - 1);
+        g_onlineSkipVer[sizeof(g_onlineSkipVer) - 1] = 0;
+        return;
+    }
+    g_onlineState = 3;
+    refreshSettings();
+    HANDLE ht = CreateThread(NULL, 0, onlineDownloadThread, NULL, 0, NULL);
+    if (ht) CloseHandle(ht);
+}
+
 // ---------------- 配对信息（注册表） ----------------
 static void savePeerIp(const char *ip) {
     HKEY k;
@@ -1464,8 +1546,18 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     n++;
 
     setRow(&rows[n++], SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
-    setRow(&rows[n++], SR_ROW, SID_UPDATE, 0, L"检查更新", L"GitHub");
-    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.8");
+    WCHAR updVal[72] = L"检查新版";
+    if (g_onlineState == 1) {
+        wcscpy(updVal, L"正在检查…");
+    } else if (g_onlineState == 3) {
+        wcscpy(updVal, L"正在下载…");
+    } else if (g_onlineState == 2 && g_onlineInfo.version[0]) {
+        WCHAR wv[32] = L"";
+        MultiByteToWideChar(CP_UTF8, 0, g_onlineInfo.version, -1, wv, 32);
+        swprintf(updVal, 72, L"更新到 v%s", wv);
+    }
+    setRow(&rows[n++], SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
+    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.9");
 
     // ---- 诊断（和 Mac 端同一套）----
     setRow(&rows[n++], SR_GROUP, 0, 0, L"诊断", NULL);
@@ -1616,9 +1708,11 @@ static void onSettingsAction(int id, int index) {
         break;
 
     case SID_UPDATE:
-        ShellExecuteW(NULL, L"open",
-                      L"https://github.com/wangjingye342/MonitorInput/releases/latest",
-                      NULL, NULL, SW_SHOWNORMAL);
+        if (g_onlineState == 2 && g_onlineInfo.hasUpdate) {
+            promptOnlineUpdate();
+        } else {
+            startOnlineCheck(TRUE, FALSE);
+        }
         break;
 
     case SID_ABOUT:
@@ -1833,6 +1927,72 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         promptUpdate();
         return 0;
 
+    case WM_ONLINE_CHECK_DONE: {
+        BOOL netOk = (wp != 0);
+        BOOL manual = g_onlineManual;
+        g_onlineManual = FALSE;
+        UpdateOnlineInfo info;
+        EnterCriticalSection(&g_cs);
+        info = g_onlineInfo;
+        LeaveCriticalSection(&g_cs);
+
+        if (netOk && info.hasUpdate) {
+            g_onlineState = 2;
+            refreshSettings();
+            if (manual || strcmp(g_onlineSkipVer, info.version) != 0) {
+                promptOnlineUpdate();
+            }
+        } else {
+            g_onlineState = 0;
+            refreshSettings();
+            if (manual) {
+                if (netOk) {
+                    MessageBoxW(g_hwnd, L"当前已是最新版本。", APP_TITLE, MB_OK | MB_ICONINFORMATION);
+                } else {
+                    int r = MessageBoxW(g_hwnd,
+                        L"检查更新失败（可能是网络暂时无法访问 GitHub）。\n\n"
+                        L"要在浏览器中打开 Releases 页面手动查看吗？",
+                        APP_TITLE, MB_YESNO | MB_ICONWARNING);
+                    if (r == IDYES) {
+                        ShellExecuteW(NULL, L"open",
+                                      L"https://github.com/wangjingye342/MonitorInput/releases/latest",
+                                      NULL, NULL, SW_SHOWNORMAL);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    case WM_ONLINE_DL_DONE: {
+        BOOL ok = (wp != 0);
+        if (ok) {
+            WCHAR dlPath[MAX_PATH];
+            BOOL isSetup;
+            EnterCriticalSection(&g_cs);
+            wcsncpy(dlPath, g_onlineDlPath, MAX_PATH - 1);
+            dlPath[MAX_PATH - 1] = 0;
+            isSetup = g_onlineInfo.isSetup;
+            LeaveCriticalSection(&g_cs);
+            if (Update_RunDownloaded(dlPath, isSetup)) {
+                dbglog("已启动更新安装程序，本进程退出");
+                DestroyWindow(g_hwnd);
+                return 0;
+            }
+        }
+        g_onlineState = 2;
+        refreshSettings();
+        int r = MessageBoxW(g_hwnd,
+            L"下载或启动更新失败。\n\n要在浏览器中打开 Releases 页面手动下载吗？",
+            APP_TITLE, MB_YESNO | MB_ICONWARNING);
+        if (r == IDYES) {
+            ShellExecuteW(NULL, L"open",
+                          L"https://github.com/wangjingye342/MonitorInput/releases/latest",
+                          NULL, NULL, SW_SHOWNORMAL);
+        }
+        return 0;
+    }
+
     case WM_DONE:
         updateTooltip();
         refreshSettings();
@@ -2043,8 +2203,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
         dbglog("联动监听已启动，端口 %d，本机 %s，广播目标 %s",
                g_linkPort, Link_LocalIp(), Link_BroadcastTargets());
 
-    // 启动时如果同目录下已经躺着新版本，先问一句
+    // 启动时如果同目录下已经躺着新版本，先问一句；同时后台静默联网检查新版
     promptUpdate();
+    startOnlineCheck(FALSE, TRUE);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {

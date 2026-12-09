@@ -24,7 +24,7 @@ if errorlevel 1 goto fail
 echo [3/3] 链接...
 g++ -O2 -s -mwindows -o MonitorInput.exe ^
     tray.o popup.o settings.o renamebox.o display.o link.o update.o app.res ^
-    -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -liphlpapi -luxtheme
+    -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -liphlpapi -luxtheme -lwinhttp
 if errorlevel 1 goto fail
 
 del /q tray.o popup.o settings.o renamebox.o display.o link.o update.o app.res 2>nul
