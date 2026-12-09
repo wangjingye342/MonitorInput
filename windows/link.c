@@ -102,19 +102,22 @@ void Link_SetVersion(const char *v) {
     g_ver[sizeof(g_ver) - 1] = 0;
 }
 
-BOOL Link_SendRestore(unsigned int targetPort) {
+BOOL Link_SendRestore(const char *monKey, unsigned int targetPort) {
     char msg[128];
-    snprintf(msg, sizeof(msg), "MONITORINPUT/1 RESTORE - %02X", targetPort & 0xFF);
+    const char *k = (monKey && monKey[0]) ? monKey : "-";
+    snprintf(msg, sizeof(msg), "MONITORINPUT/1 RESTORE %s %02X", k, targetPort & 0xFF);
     broadcast(msg);
     return TRUE;
 }
 
-// 请对端把显示器切到 targetPort。
-// 用在"自己够不着"的时候：显示器接在 DP（本机）上，Mac 那边的 DDC 通道是断的，
-// 它想切到 USB-C 只能托本机代劳。反过来也一样。
-BOOL Link_SendSwitch(unsigned int targetPort) {
+// 请对端把指定显示器切到 targetPort（带上型号码，多显示器下绝不误触其它屏幕）。
+BOOL Link_SendSwitch(const char *monKey, unsigned int targetPort) {
     char msg[128];
-    snprintf(msg, sizeof(msg), "MONITORINPUT/1 SWITCH %02X", targetPort & 0xFF);
+    if (monKey && monKey[0]) {
+        snprintf(msg, sizeof(msg), "MONITORINPUT/1 SWITCH %s %02X", monKey, targetPort & 0xFF);
+    } else {
+        snprintf(msg, sizeof(msg), "MONITORINPUT/1 SWITCH %02X", targetPort & 0xFF);
+    }
     broadcast(msg);
     return TRUE;
 }
@@ -289,24 +292,52 @@ static DWORD WINAPI linkThread(LPVOID param) {
         if (isSelfAddr(fromIp)) continue;
 
         if (strncmp(buf, "MONITORINPUT/1 RESTORE", 22) == 0) {
+            // RESTORE <key|-> <portHex>
+            char monKey[64] = "";
             unsigned int port = 0;
-            char *sp = strrchr(buf, ' ');
-            if (sp && sp[1]) port = (unsigned int)strtoul(sp + 1, NULL, 16);
-            if (g_cb) g_cb("RESTORE", fromIp, port);
+            char *p = buf + 22;
+            while (*p == ' ') p++;
+            char *tok1 = p;
+            while (*p && *p != ' ' && *p != '\r' && *p != '\n') p++;
+            size_t l1 = (size_t)(p - tok1);
+            while (*p == ' ') p++;
+            if (*p && *p != '\r' && *p != '\n') {
+                if (l1 > 0 && l1 < sizeof(monKey) && !(l1 == 1 && tok1[0] == '-')) {
+                    memcpy(monKey, tok1, l1);
+                    monKey[l1] = 0;
+                }
+                port = (unsigned int)strtoul(p, NULL, 16);
+            } else if (l1 > 0) {
+                port = (unsigned int)strtoul(tok1, NULL, 16);
+            }
+            if (g_cb) g_cb("RESTORE", fromIp, monKey, port);
         } else if (strncmp(buf, "MONITORINPUT/1 SWITCH", 21) == 0) {
+            // SWITCH <portHex> 或 SWITCH <key|-> <portHex>
+            char monKey[64] = "";
             unsigned int port = 0;
-            char *sp = strrchr(buf, ' ');
-            if (sp && sp[1]) port = (unsigned int)strtoul(sp + 1, NULL, 16);
-            if (g_cb) g_cb("SWITCH", fromIp, port);
+            char *p = buf + 21;
+            while (*p == ' ') p++;
+            char *tok1 = p;
+            while (*p && *p != ' ' && *p != '\r' && *p != '\n') p++;
+            size_t l1 = (size_t)(p - tok1);
+            while (*p == ' ') p++;
+            if (*p && *p != '\r' && *p != '\n') {
+                if (l1 > 0 && l1 < sizeof(monKey) && !(l1 == 1 && tok1[0] == '-')) {
+                    memcpy(monKey, tok1, l1);
+                    monKey[l1] = 0;
+                }
+                port = (unsigned int)strtoul(p, NULL, 16);
+            } else if (l1 > 0) {
+                port = (unsigned int)strtoul(tok1, NULL, 16);
+            }
+            if (g_cb) g_cb("SWITCH", fromIp, monKey, port);
         } else if (strncmp(buf, "MONITORINPUT/1 HELLO", 20) == 0) {
-            // HELLO <端口> [版本]：端口是第一个 token，版本可选。
-            // 不能用 strrchr —— 带上版本号之后最后一个 token 就不是端口了。
+            // HELLO <端口> [版本]
             unsigned int port = 0;
             char *p2 = buf + 20;
             while (*p2 == ' ') p2++;
             port = (unsigned int)strtoul(p2, NULL, 16);
 
-            // 端口后面还可能跟一个版本号
             char *p3 = p2;
             while (*p3 && *p3 != ' ') p3++;
             while (*p3 == ' ') p3++;
@@ -320,7 +351,7 @@ static DWORD WINAPI linkThread(LPVOID param) {
                 g_peerVer[0] = 0;
             }
 
-            if (g_cb) g_cb("HELLO", fromIp, port);
+            if (g_cb) g_cb("HELLO", fromIp, "", port);
 
             // 回一条，让对方也能记住我（2 秒内只回一次，避免两边互相刷）
             DWORD now = GetTickCount();

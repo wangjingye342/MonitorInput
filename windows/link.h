@@ -1,16 +1,18 @@
 // link.h — 局域网联动（UDP 广播）
 //
-// 报文（纯文本，方便抓包调试）：
-//   MONITORINPUT/1 RESTORE - <目标输入源代码>     我要切到这一路了，你把屏恢复出来
-//   MONITORINPUT/1 HELLO <本机所在端口>            配对用：我在这，你记一下
+// 报文（纯文本，方便抓包调试，向后兼容旧版）：
+//   MONITORINPUT/1 RESTORE <型号码或-> <目标输入源代码>   我要切到这一路了，你把对应屏恢复出来
+//   MONITORINPUT/1 SWITCH <型号码或-> <目标输入源代码>    请对端把指定型号的屏切到目标输入源
+//   MONITORINPUT/1 HELLO <本机所在端口> [版本号]          配对用：我在这，你记一下
 //
 // 端口默认 47823，两端要一致。
 #pragma once
 #include <windows.h>
 
-// verb: "RESTORE" 或 "HELLO"
-// fromIp: 来源地址；port: RESTORE 是目标端口，HELLO 是对方的 self 端口
-typedef void (*LinkCallback)(const char *verb, const char *fromIp, unsigned int port);
+// verb: "RESTORE" / "SWITCH" / "HELLO"
+// fromIp: 来源地址；monKey: 目标显示器型号码（如 "LHC907D"，空串表示未指定）
+// port: RESTORE/SWITCH 是目标端口，HELLO 是对方的 self 端口
+typedef void (*LinkCallback)(const char *verb, const char *fromIp, const char *monKey, unsigned int port);
 
 BOOL Link_Start(int port, LinkCallback cb);
 void Link_Stop(void);
@@ -21,11 +23,11 @@ void Link_SetSelfPort(unsigned int port);
 // 广播一条 HELLO，请对方回一条
 BOOL Link_SendHello(void);
 
-// 广播一条 RESTORE（Mac 端切换前用）
-BOOL Link_SendRestore(unsigned int targetPort);
+// 广播一条 RESTORE（带上目标显示器型号码）
+BOOL Link_SendRestore(const char *monKey, unsigned int targetPort);
 
-// 广播一条 SWITCH：请对端把显示器切到 targetPort（自己够不着的时候用）
-BOOL Link_SendSwitch(unsigned int targetPort);
+// 广播一条 SWITCH：请对端把指定型号的显示器切到 targetPort（自己够不着的时候用）
+BOOL Link_SendSwitch(const char *monKey, unsigned int targetPort);
 
 // 已配对设备的 IP（未配对返回空串）
 const char *Link_PeerIp(void);

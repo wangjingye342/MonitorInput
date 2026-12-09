@@ -83,10 +83,16 @@ private let VCP_INPUT: UInt8 = 0x60
 final class DDCDisplay {
     let service: CFTypeRef
     let name: String
+    /// 与 Windows MONITOR\XXXX 一致的 EDID 型号码（如 "LHC907D"）
+    let key: String
+    /// 对应的 CoreGraphics 外接屏 ID（多屏下只镜像被切走的那一块）
+    let displayID: CGDirectDisplayID?
 
-    init(service: CFTypeRef, name: String) {
+    init(service: CFTypeRef, name: String, key: String = "", displayID: CGDirectDisplayID? = nil) {
         self.service = service
         self.name = name
+        self.key = key
+        self.displayID = displayID
     }
 
     /// VESA DDC/CI 发送校验和：0x6E(目标写地址) ^ 0x51(主机源地址) ^ 报文体各字节
@@ -210,7 +216,65 @@ final class DDCDisplay {
 // MARK: - 显示器枚举
 
 enum DisplayScanner {
-    /// 找到所有外部显示器的 IOAVService（Apple Silicon 走 DCPAVServiceProxy）
+    /// 把 15-bit EDID 厂商号 + 16-bit 型号号拼成与 Windows MONITOR\XXXX 一致的 7 位型号码（如 LHC907D）
+    static func pnpKey(vendor: UInt32, model: UInt32) -> String {
+        guard vendor != 0, model != 0 else { return "" }
+        let c1 = ((vendor >> 10) & 0x1F) + 64
+        let c2 = ((vendor >> 5) & 0x1F) + 64
+        let c3 = (vendor & 0x1F) + 64
+        guard (65...90).contains(c1), (65...90).contains(c2), (65...90).contains(c3),
+              let u1 = UnicodeScalar(c1), let u2 = UnicodeScalar(c2), let u3 = UnicodeScalar(c3) else {
+            return ""
+        }
+        return "\(Character(u1))\(Character(u2))\(Character(u3))" + String(format: "%04X", model & 0xFFFF)
+    }
+
+    /// 从 CoreGraphics 在线外接屏提取 (key, displayID) 列表
+    private static func cgExternalDisplays() -> [(key: String, id: CGDirectDisplayID)] {
+        DisplayMirror.onlineDisplays()
+            .filter { CGDisplayIsBuiltin($0) == 0 }
+            .map { id in
+                let k = pnpKey(vendor: CGDisplayVendorNumber(id), model: CGDisplayModelNumber(id))
+                return (key: k, id: id)
+            }
+    }
+
+    /// 从 IOKit (IOMobileFramebufferShim / AppleCLCD2) 兜底读取外接屏型号码（如 LHC907D）
+    private static func iokitExternalKeys() -> [String] {
+        var keys: [String] = []
+        for cls in ["IOMobileFramebufferShim", "AppleCLCD2"] {
+            let matching = IOServiceMatching(cls)
+            var iter: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else {
+                continue
+            }
+            defer { IOObjectRelease(iter) }
+            var entry = IOIteratorNext(iter)
+            while entry != 0 {
+                defer {
+                    IOObjectRelease(entry)
+                    entry = IOIteratorNext(iter)
+                }
+                guard let attrs = IORegistryEntryCreateCFProperty(entry, "DisplayAttributes" as CFString,
+                                                                  kCFAllocatorDefault, 0)?
+                                    .takeRetainedValue() as? [String: Any],
+                      let prod = attrs["ProductAttributes"] as? [String: Any] else {
+                    continue
+                }
+                if let legacy = prod["LegacyManufacturerID"] as? Int, legacy == 1552 { continue }
+                let mfg = (prod["ManufacturerID"] as? String) ?? ""
+                if mfg.count != 3 { continue }
+                if let pid = prod["ProductID"] as? Int, pid > 0 {
+                    let k = mfg.uppercased() + String(format: "%04X", pid & 0xFFFF)
+                    if !keys.contains(k) { keys.append(k) }
+                }
+            }
+            if !keys.isEmpty { break }
+        }
+        return keys
+    }
+
+    /// 找到所有外部显示器的 IOAVService（Apple Silicon 走 DCPAVServiceProxy）并绑定型号码与 CGDirectDisplayID
     static func scan() -> [DDCDisplay] {
         var result: [DDCDisplay] = []
         let matching = IOServiceMatching("DCPAVServiceProxy")
@@ -220,6 +284,9 @@ enum DisplayScanner {
         }
         defer { IOObjectRelease(iter) }
 
+        let cgList = cgExternalDisplays()
+        let ioKeys = iokitExternalKeys()
+
         var idx = 0
         var svc = IOIteratorNext(iter)
         while svc != 0 {
@@ -227,7 +294,6 @@ enum DisplayScanner {
                 IOObjectRelease(svc)
                 svc = IOIteratorNext(iter)
             }
-            // 只要外接屏
             if let loc = IORegistryEntryCreateCFProperty(svc, "Location" as CFString,
                                                          kCFAllocatorDefault, 0)?
                             .takeRetainedValue() as? String, loc != "External" {
@@ -236,9 +302,17 @@ enum DisplayScanner {
             guard let av = IOAVServiceCreateWithService(kCFAllocatorDefault, svc)?.takeRetainedValue() else {
                 continue
             }
+            let i = idx
             idx += 1
-            // 序号从 0 开始，显示名在设置里能改
-            result.append(DDCDisplay(service: av, name: Store.displayName(idx - 1)))
+            var key = i < cgList.count ? cgList[i].key : ""
+            var did: CGDirectDisplayID? = i < cgList.count ? cgList[i].id : nil
+            if key.isEmpty && i < ioKeys.count {
+                key = ioKeys[i]
+                if let matched = cgList.first(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame }) {
+                    did = matched.id
+                }
+            }
+            result.append(DDCDisplay(service: av, name: Store.displayName(i), key: key, displayID: did))
         }
         return result
     }
@@ -533,10 +607,11 @@ enum Link {
         sendTo(in_addr(s_addr: inet_addr("127.0.0.1")))
     }
 
-    /// 通知同网段的 Windows：我要切到 code 这一路了，你该把屏恢复出来了
-    static func announceRestore(code: UInt16) {
+    /// 通知同网段的 Windows：我要把指定型号的显示器切到 code 这一路了
+    static func announceRestore(code: UInt16, key: String = "") {
         guard Store.linkEnabled else { return }
-        send(String(format: "MONITORINPUT/1 RESTORE - %02X", Int(code)))
+        let k = key.isEmpty ? "-" : key
+        send(String(format: "MONITORINPUT/1 RESTORE %@ %02X", k, Int(code)))
     }
 
     /// 主动找对端：广播一条 HELLO，对方回了就记住 IP
@@ -546,18 +621,18 @@ enum Link {
                     version.isEmpty ? "?" : version))
     }
 
-    /// 请对端把显示器切到 code。
-    ///
-    /// 用在"自己够不着"的时候：显示器正接在 Windows 的 DP 上，本机 USB-C 这一路
-    /// 的 DDC 是断的，写不进去。这时候只能托 Windows 代劳 —— 它一按，显示器
-    /// 就切过来了，本机的画面自然就出来。
-    static func requestSwitch(code: UInt16) {
+    /// 请对端把指定型号的显示器切到 code（带型号码，多显示器下绝不误切其它屏幕）。
+    static func requestSwitch(code: UInt16, key: String = "") {
         guard Store.linkEnabled else { return }
-        send(String(format: "MONITORINPUT/1 SWITCH %02X", Int(code)))
+        if key.isEmpty {
+            send(String(format: "MONITORINPUT/1 SWITCH %02X", Int(code)))
+        } else {
+            send(String(format: "MONITORINPUT/1 SWITCH %@ %02X", key, Int(code)))
+        }
     }
 
-    /// 收到对端的 SWITCH 请求（在收包线程上调，切回主线程再动硬件）
-    static var onSwitchRequest: ((UInt16) -> Void)?
+    /// 收到对端的 SWITCH 请求（目标端口 + 可选显示器型号码，主线程回调）
+    static var onSwitchRequest: ((UInt16, String) -> Void)?
     /// 收到对端 HELLO 更新了配对信息或对端端口（主线程回调）
     static var onPeerUpdated: (() -> Void)?
 
@@ -703,11 +778,19 @@ enum Link {
                     // Windows 切走时也会喊一声。顺手记下它的地址，下次就能单播
                     if peerIp != ip { peerIp = ip }
                 } else if text.hasPrefix("MONITORINPUT/1 SWITCH") {
-                    // 对端够不着显示器，托我们切
+                    // 对端够不着显示器，托我们切：支持 SWITCH <hex> 或 SWITCH <key> <hex>
                     if peerIp != ip { peerIp = ip }
-                    let hex = text.split(separator: " ").last.map(String.init) ?? ""
+                    let parts = text.split(separator: " ").map(String.init)
+                    var key = ""
+                    var hex = ""
+                    if parts.count >= 4 {
+                        key = (parts[2] == "-") ? "" : parts[2]
+                        hex = parts[3]
+                    } else if parts.count == 3 {
+                        hex = parts[2]
+                    }
                     if let code = UInt16(hex, radix: 16) {
-                        DispatchQueue.main.async { Link.onSwitchRequest?(code) }
+                        DispatchQueue.main.async { Link.onSwitchRequest?(code, key) }
                     }
                 }
             }
@@ -821,17 +904,19 @@ enum DisplayMirror {
         onlineDisplays().first { CGDisplayIsBuiltin($0) == 0 }
     }
 
-    /// 外接屏当前是否处于镜像状态
-    static var isMirrored: Bool {
-        guard let ext = external else { return false }
+    /// 指定外接屏（默认第一块）当前是否处于镜像状态
+    static func isMirrored(target: CGDirectDisplayID? = nil) -> Bool {
+        guard let ext = target ?? external else { return false }
         return CGDisplayIsInMirrorSet(ext) != 0
     }
 
-    /// on = true  → 外接屏临时镜像到内建屏（不再扩展，窗口与光标全部收拢回笔记本屏幕）
-    /// on = false → 恢复扩展桌面
+    static var isMirrored: Bool { isMirrored(target: nil) }
+
+    /// on = true  → 将指定外接屏临时镜像到内建屏（多屏时只收拢这一块，不影响其它外接屏）
+    /// on = false → 恢复该外接屏为扩展桌面
     @discardableResult
-    static func set(_ on: Bool) -> Bool {
-        guard let ext = external, let host = builtin else {
+    static func set(_ on: Bool, target: CGDirectDisplayID? = nil) -> Bool {
+        guard let ext = target ?? external, let host = builtin else {
             Log.w("镜像切换跳过：未同时检测到内建屏与外接屏")
             return false
         }
@@ -1656,7 +1741,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         displays = DisplayScanner.scan()
         Link.selfPort = Store.effectiveSelfPort(currentIndex)
         Log.w("启动 v\(Link.version)，扫到 \(displays.count) 块外接屏，本机端口 0x\(String(format: "%02X", Int(Link.selfPort)))")
-        for (i, d) in displays.enumerated() { Log.w("  显示器 \(i + 1)：\(d.name)") }
+        for (i, d) in displays.enumerated() {
+            let k = d.key.isEmpty ? "未知型号" : d.key
+            Log.w("  显示器 \(i + 1)：\(d.name) [\(k)]")
+        }
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -1667,7 +1755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.settingsWC?.refreshDynamicLabels()
             if let v = self.panelView {
                 v.model.canMirror = (DisplayMirror.external != nil && DisplayMirror.builtin != nil)
-                v.model.isMirrored = DisplayMirror.isMirrored
+                v.model.isMirrored = DisplayMirror.isMirrored(target: self.current?.displayID)
                 v.needsDisplay = true
             }
             guard !self.applyingMirror else { return }
@@ -1677,7 +1765,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
-        Link.onSwitchRequest = { [weak self] code in self?.applyRemoteSwitch(code) }
+        Link.onSwitchRequest = { [weak self] code, key in self?.applyRemoteSwitch(code, key: key) }
         Link.onPeerUpdated = { [weak self] in
             guard let self else { return }
             self.settingsWC?.refreshDynamicLabels()
@@ -1874,26 +1962,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func commitInput(_ code: UInt16) {
         closePanel()
 
+        let target = current
+        let targetKey = target?.key ?? ""
+        let targetDid = target?.displayID
         let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
         let switchingAway = (selfP == 0 || code != selfP)
 
-        // 用户主动切回 Mac 自己的端口时，若外接屏正处于镜像态则立刻还原扩展桌面
-        if !switchingAway && DisplayMirror.isMirrored {
-            if setMirror(false) {
+        // 用户主动切回 Mac 自己的端口时，若该外接屏正处于镜像态则立刻还原扩展桌面
+        if !switchingAway && DisplayMirror.isMirrored(target: targetDid) {
+            if setMirror(false, target: targetDid) {
                 autoMirrored = false
                 Log.w("切回本机端口，立即还原扩展桌面")
             }
         }
 
-        let target = current
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let hex = String(format: "0x%02X", Int(code))
 
             let r = target?.switchInput(code) ?? .unreachable
-            Log.w("切换 -> \(hex)：\(r == .done ? "本机切成功" : "本机够不着")")
+            Log.w("切换 [\(targetKey.isEmpty ? "-" : targetKey)] -> \(hex)：\(r == .done ? "本机切成功" : "本机够不着")")
             if r == .unreachable {
-                Link.requestSwitch(code: code)
+                Link.requestSwitch(code: code, key: targetKey)
             }
 
             // 仅在用户主动切走（非切回本机）且开启了 collapseDesktop 时执行一次性收拢
@@ -1903,7 +1993,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
             for i in 0..<4 {
                 Thread.sleep(forTimeInterval: i == 0 ? 0.8 : 1.2)
-                Link.announceRestore(code: code)
+                Link.announceRestore(code: code, key: targetKey)
             }
 
             DispatchQueue.main.async {
@@ -1951,9 +2041,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func setMirror(_ on: Bool) -> Bool {
+    private func setMirror(_ on: Bool, target: CGDirectDisplayID? = nil) -> Bool {
         applyingMirror = true
-        let ok = DisplayMirror.set(on)
+        let ok = DisplayMirror.set(on, target: target ?? current?.displayID)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.applyingMirror = false
         }
@@ -1969,22 +2059,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let isOnMac = ddcOK && (selfP == 0 || currentCode == selfP)
 
         if !Store.collapseDesktop || isOnMac {
-            if setMirror(false) {
+            if setMirror(false, target: current?.displayID) {
                 autoMirrored = false
                 Log.w(Store.collapseDesktop ? "画面已回到本机，自动还原扩展桌面" : "自动收拢已关闭，还原扩展桌面")
             }
         }
     }
 
-    /// 切完之后盯住 DDC，一旦读不到或已切到非本机端口，就把桌面收拢回内建屏（一次性，不重试）。
+    /// 切完之后盯住 DDC，一旦读不到或已切到非本机端口，就把该外接屏收拢回内建屏（一次性，不重试）。
     private func watchAndCollapse(_ target: DDCDisplay?, selfPort: UInt16) {
         guard Store.collapseDesktop else { return }
+        let did = target?.displayID
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let deadline = Date().addingTimeInterval(10)
             while Date() < deadline {
                 let cur = target?.currentInput
                 if cur == nil || (selfPort != 0 && cur != selfPort) {
-                    DispatchQueue.main.async { self?.mirrorNow() }
+                    DispatchQueue.main.async { self?.mirrorNow(target: did) }
                     return
                 }
                 Thread.sleep(forTimeInterval: 0.4)
@@ -1992,11 +2083,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// 收拢桌面（幂等，已经在镜像里就不动，失败不重试）
-    private func mirrorNow() {
+    /// 收拢指定外接屏（幂等，已经在镜像里就不动，失败不重试）
+    private func mirrorNow(target: CGDirectDisplayID? = nil) {
         guard Store.collapseDesktop else { return }
-        guard DisplayMirror.external != nil, !DisplayMirror.isMirrored else { return }
-        if setMirror(true) {
+        let did = target ?? current?.displayID
+        guard (did ?? DisplayMirror.external) != nil, !DisplayMirror.isMirrored(target: did) else { return }
+        if setMirror(true, target: did) {
             autoMirrored = true
             darkTicks = 2
             Log.w("画面已切离本机，外接屏已镜像收拢到内建屏")
@@ -2006,16 +2098,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// 对端托我们切（Windows 那一路的 DDC 断了的时候）
-    private func applyRemoteSwitch(_ code: UInt16) {
-        guard let d = current else { return }
-        let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
+    /// 对端托我们切（Windows 那一路的 DDC 断了的时候；多显示器下严格按型号码匹配）
+    private func applyRemoteSwitch(_ code: UInt16, key: String) {
+        let matchedIdx: Int?
+        if !key.isEmpty {
+            matchedIdx = displays.firstIndex { $0.key.caseInsensitiveCompare(key) == .orderedSame }
+            if matchedIdx == nil {
+                Log.w("对端托切 [\(key)] -> 0x\(String(format: "%02X", Int(code)))，但本机未连接该型号显示器，已忽略")
+                return
+            }
+        } else {
+            matchedIdx = displays.isEmpty ? nil : currentIndex
+        }
+        guard let idx = matchedIdx, idx < displays.count else { return }
+        let d = displays[idx]
+        let selfP = Store.effectiveSelfPort(idx)
         let switchingAway = (selfP == 0 || code != selfP)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let r = d.switchInput(code)
-            Log.w("对端托切 -> 0x\(String(format: "%02X", Int(code)))：\(r == .done ? "已切过去" : "没切动")")
+            Log.w("对端托切 [\(d.key.isEmpty ? "-" : d.key)] -> 0x\(String(format: "%02X", Int(code)))：\(r == .done ? "已切过去" : "没切动")")
             if r == .done && switchingAway {
                 self.watchAndCollapse(d, selfPort: selfP)
             }
