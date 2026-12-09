@@ -158,6 +158,7 @@ final class StatusDotView: NSView {
 final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     var displayCount: () -> Int = { 0 }
+    var displayKey: (Int) -> String = { _ in "" }
     var inputList: () -> [InputSource] = { [] }
     var onChanged: () -> Void = {}
     var onToggleMirrorNow: (() -> Void)?
@@ -177,6 +178,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var pairTimer: Timer?
     private var diagView: NSTextView?
     private var verLabel: NSTextField?
+
+    func reloadForExternalSync() {
+        guard window != nil else { return }
+        if selectedTab == 0 {
+            switchTab(0)
+        } else {
+            refreshDynamicLabels()
+        }
+    }
 
     func show() {
         if let w = window {
@@ -383,7 +393,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 nameField.widthAnchor.constraint(equalToConstant: 210).isActive = true
                 nameField.onCommit = { [weak self] v in
                     Store.setDisplayName(v, i)
-                    self?.onChanged()
+                    if let self {
+                        let k = self.displayKey(i)
+                        if !k.isEmpty, !v.trimmingCharacters(in: .whitespaces).isEmpty {
+                            Link.sendSyncMon(key: k, name: v)
+                        }
+                        self.onChanged()
+                    }
                 }
                 monCard.addRow(makeSettingRow(title: n > 1 ? "显示器 \(i + 1) 名称" : "显示器名称", control: nameField))
 
@@ -444,12 +460,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 shortField.stringValue = src?.short ?? ""
             }
             nameField.onCommit = { [weak self] v in
-                Store.setInput(selCode, title: v, short: shortField.stringValue)
-                self?.onChanged()
+                let s = shortField.stringValue
+                Store.setInput(selCode, title: v, short: s)
+                if let self {
+                    Link.sendSyncInput(code: selCode, title: v, short: s, key: self.displayKey(0))
+                    self.onChanged()
+                }
             }
             shortField.onCommit = { [weak self] v in
-                Store.setInput(selCode, title: nameField.stringValue, short: v)
-                self?.onChanged()
+                let t = nameField.stringValue
+                Store.setInput(selCode, title: t, short: v)
+                if let self {
+                    Link.sendSyncInput(code: selCode, title: t, short: v, key: self.displayKey(0))
+                    self.onChanged()
+                }
             }
 
             inputCard.addRow(makeSettingRow(title: "选择端口", control: pick))

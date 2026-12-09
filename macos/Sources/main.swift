@@ -631,10 +631,42 @@ enum Link {
         }
     }
 
+    /// 同步输入源自定义名称到对端（去换行与竖线，避免破坏协议分隔）
+    static func sendSyncInput(code: UInt16, title: String, short: String, key: String = "") {
+        guard Store.linkEnabled else { return }
+        let cleanTitle = title.replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "|", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        guard !cleanTitle.isEmpty else { return }
+        let rawShort = short.replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "|", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        let cleanShort = rawShort.isEmpty ? cleanTitle : rawShort
+        let k = key.isEmpty ? "-" : key
+        send(String(format: "MONITORINPUT/1 SYNC_INPUT %@ %02X %@|%@",
+                    k, Int(code), cleanTitle, cleanShort))
+    }
+
+    /// 同步显示器自定义名称到对端
+    static func sendSyncMon(key: String, name: String) {
+        guard Store.linkEnabled, !key.isEmpty else { return }
+        let cleanName = name.replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        guard !cleanName.isEmpty else { return }
+        send("MONITORINPUT/1 SYNC_MON \(key) \(cleanName)")
+    }
+
     /// 收到对端的 SWITCH 请求（目标端口 + 可选显示器型号码，主线程回调）
     static var onSwitchRequest: ((UInt16, String) -> Void)?
     /// 收到对端 HELLO 更新了配对信息或对端端口（主线程回调）
     static var onPeerUpdated: (() -> Void)?
+    /// 收到对端输入源名称同步（monKey, portCode, title, short，主线程回调）
+    static var onSyncInput: ((String, UInt16, String, String) -> Void)?
+    /// 收到对端显示器名称同步（monKey, name，主线程回调）
+    static var onSyncMon: ((String, String) -> Void)?
 
     /// 本机版本号，带在 HELLO 里。对面在日志里能直接看出装的是哪一版，
     /// 排查"功能没生效"时先排除掉"版本不对"这一条。
@@ -791,6 +823,34 @@ enum Link {
                     }
                     if let code = UInt16(hex, radix: 16) {
                         DispatchQueue.main.async { Link.onSwitchRequest?(code, key) }
+                    }
+                } else if text.hasPrefix("MONITORINPUT/1 SYNC_INPUT ") {
+                    if peerIp != ip { peerIp = ip }
+                    // MONITORINPUT/1 SYNC_INPUT <key|-> <hex> <title>|<short>
+                    let rest = String(text.dropFirst("MONITORINPUT/1 SYNC_INPUT ".count))
+                    let parts = rest.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+                    if parts.count == 3, let code = UInt16(parts[1], radix: 16) {
+                        let key = (parts[0] == "-") ? "" : String(parts[0])
+                        let payload = String(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let np = payload.split(separator: "|", maxSplits: 1).map {
+                            $0.trimmingCharacters(in: .whitespaces)
+                        }
+                        if let title = np.first, !title.isEmpty {
+                            let short = (np.count > 1 && !np[1].isEmpty) ? np[1] : title
+                            DispatchQueue.main.async { Link.onSyncInput?(key, code, title, short) }
+                        }
+                    }
+                } else if text.hasPrefix("MONITORINPUT/1 SYNC_MON ") {
+                    if peerIp != ip { peerIp = ip }
+                    // MONITORINPUT/1 SYNC_MON <key> <name>
+                    let rest = String(text.dropFirst("MONITORINPUT/1 SYNC_MON ".count))
+                    let parts = rest.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+                    if parts.count == 2 {
+                        let key = String(parts[0])
+                        let name = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if key != "-", !name.isEmpty {
+                            DispatchQueue.main.async { Link.onSyncMon?(key, name) }
+                        }
                     }
                 }
             }
@@ -1775,6 +1835,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 v.needsDisplay = true
             }
         }
+        Link.onSyncInput = { [weak self] key, code, title, short in
+            guard let self else { return }
+            if !key.isEmpty {
+                let knownKeys = self.displays.map(\.key).filter { !$0.isEmpty }
+                if !knownKeys.isEmpty && !knownKeys.contains(where: { $0.caseInsensitiveCompare(key) == .orderedSame }) {
+                    Log.w("忽略非本机显示器 [\(key)] 的输入源改名同步")
+                    return
+                }
+            }
+            Store.setInput(code, title: title, short: short)
+            Log.w("已同步对端输入源名称：0x\(String(format: "%02X", Int(code))) -> \(title)|\(short)")
+            self.panelView?.refresh(model: self.buildModel())
+            self.settingsWC?.reloadForExternalSync()
+        }
+        Link.onSyncMon = { [weak self] key, name in
+            guard let self else { return }
+            let idx: Int?
+            if let hit = self.displays.firstIndex(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame }) {
+                idx = hit
+            } else if self.displays.count == 1 && self.displays[0].key.isEmpty {
+                idx = 0
+            } else {
+                idx = nil
+            }
+            guard let i = idx else {
+                Log.w("忽略非本机显示器 [\(key)] 的显示器改名同步")
+                return
+            }
+            Store.setDisplayName(name, i)
+            self.displays = DisplayScanner.scan()
+            Log.w("已同步对端显示器名称：[\(key)] -> \(name)")
+            self.panelView?.refresh(model: self.buildModel())
+            self.settingsWC?.reloadForExternalSync()
+        }
         Link.startListening()
         if Store.linkEnabled {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) {
@@ -2163,6 +2257,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if settingsWC == nil {
             let c = SettingsWindowController()
             c.displayCount = { [weak self] in self?.displays.count ?? 0 }
+            c.displayKey = { [weak self] i in
+                guard let self, self.displays.indices.contains(i) else { return "" }
+                return self.displays[i].key
+            }
             c.inputList = { Config.inputs }
             c.onChanged = { [weak self] in
                 guard let self else { return }

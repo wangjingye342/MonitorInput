@@ -1,8 +1,9 @@
-// settings.c — 独立的设置窗口
+// settings.cpp — 分页卡片式设置窗口（与 macOS 端统一）
 //
-// 为什么单独开窗口：主面板要一眼看完、点一下就切走，塞十几个设置项会挤成一团。
-// 这里用普通窗口（不是分层窗口），因为要能弹输入框、下拉列表，还要能一直开着。
-// 外观仍然跟主面板一套：同一份主题色、同样的圆角和行高。
+// 三个标签页，结构与 macOS 端一致：
+//   0. 显示器       显示器改名 / 本机端口 / 重命名输入源
+//   1. 局域网联动   启用联动 / 配对状态与搜索 / 本机地址 / 名称同步说明
+//   2. 通用与诊断   开机自启 / 配置文件 / 检查更新 / 关于 / 对端版本 / 调试日志
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <windowsx.h>
@@ -26,28 +27,41 @@ using namespace Gdiplus;
 typedef HRESULT (WINAPI *PFN_DwmSet2)(HWND, DWORD, LPCVOID, DWORD);
 
 // ---------------- 布局常量（DIP） ----------------
-static const int SET_W     = 420;
-static const int HEAD_H    = 54;
-static const int H_GROUP   = 30;
-static const int H_ROW     = 36;
-static const int H_SEP     = 10;
-static const int PAD_X     = 18;
-static const int PAD_BOT   = 14;
-static const int RADIUS    = 12;
+static const int SET_W      = 460;
+static const int TITLE_H    = 44;
+static const int TAB_BAR_H  = 44;
+static const int HEAD_H     = TITLE_H + TAB_BAR_H;  // 88
+static const int H_GROUP    = 24;
+static const int H_ROW      = 40;
+static const int H_SEP      = 10;
+static const int PAD_X      = 18;
+static const int PAD_TOP    = 12;
+static const int PAD_BOT    = 18;
+static const int CARD_GAP   = 14;
+static const int TAB_COUNT  = 3;
+static const int MAX_ROWS   = 48;
+
+static const WCHAR *TAB_NAMES[TAB_COUNT] = {
+    L"显示器",
+    L"局域网联动",
+    L"通用与诊断"
+};
 
 typedef struct {
-    BOOL  used;
-    SetRow rows[40];
+    BOOL   used;
+    SetRow rows[MAX_ROWS];
     int    n;
+    int    tab;            // 当前选中的标签页 0..2
     SetActionFn cb;
     UiTheme th;
     float  scale;
-    int    w, h;          // 像素
-    int    hover;
-    RECT   rcClose;
-    RECT   rc[40];
-    int    order[40];     // 行下标（画的时候用）
-    BOOL   inited;
+    int    w, h;           // 像素
+    int    hover;          // 当前悬停的 rows 下标，-1 = 无
+    int    hoverTab;       // 当前悬停的 tab 下标，-1 = 无
+    BOOL   hoverClose;
+    BOOL   tracking;
+    RECT   rowDip[MAX_ROWS]; // 当前 tab 下每一行的 DIP 区域
+    BOOL   rowVis[MAX_ROWS];
 } SET;
 
 static SET g_set;
@@ -58,8 +72,6 @@ static int S(float v) { return (int)(v * g_set.scale + 0.5f); }
 
 static void computeSize(void);
 
-// 某个监视器自己的 DPI。不要用 owner 窗口的 DPI——弹出窗口可能开在另一块屏上，
-// 两块屏缩放不同就会算错尺寸（150% 的屏上开出 100% 大小的窗）。
 static int dpiOfMon(HMONITOR hm) {
     int d = 96;
     if (hm) {
@@ -77,33 +89,17 @@ static int dpiOfMon(HMONITOR hm) {
     return d;
 }
 
-static int dpiOfWindow(HWND h) {
-    if (!h) return 96;
-    HMONITOR hm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
-    int d = dpiOfMon(hm);
-    if (d <= 0) {
-        d = (int)GetDpiForWindow(h);
-        if (d <= 0) d = 96;
-    }
-    return d;
-}
-
-// WM_DPICHANGED：把窗口挪到新 DPI 的屏上时，重新按新缩放排版。
-// 不做这一步的话，拖到另一块屏上会变成半大不小的样子。
 static void applyDpi(HWND h, int dpi) {
     if (dpi <= 0) dpi = 96;
     g_set.scale = dpi / 96.0f;
     int oldH = g_set.h;
+    int oldW = g_set.w;
     computeSize();
     RECT r;
     GetWindowRect(h, &r);
-    if (g_set.h != oldH) {
+    if (g_set.h != oldH || g_set.w != oldW) {
         SetWindowPos(h, NULL, r.left, r.top, g_set.w, g_set.h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    g_set.rcClose.left = (int)((SET_W - PAD_X - 16) * g_set.scale);
-    g_set.rcClose.right = (int)((SET_W - PAD_X + 8) * g_set.scale);
-    g_set.rcClose.top = (int)((HEAD_H / 2.0f - 12) * g_set.scale);
-    g_set.rcClose.bottom = (int)((HEAD_H / 2.0f + 12) * g_set.scale);
     InvalidateRect(h, NULL, FALSE);
 }
 
@@ -114,7 +110,6 @@ static COLORREF blend(COLORREF a, COLORREF b, float t) {
     return RGB(r, g, bl);
 }
 
-// COLORREF -> GDI+ Color（必须显式补上 alpha，否则默认 alpha=0，画出来是全透明）
 static Color C(COLORREF c) { return Color(255, GetRValue(c), GetGValue(c), GetBValue(c)); }
 
 static void RoundRectPath(GraphicsPath *p, RectF r, float rad) {
@@ -138,18 +133,67 @@ static void Text2(Graphics &g, const WCHAR *s, Font *f, RectF rc, Color c, Strin
     g.DrawString(s, -1, f, rc, &sf, &br);
 }
 
-// ---------------- 高度 ----------------
-static int rowHeight(int kind) {
-    if (kind == SR_GROUP) return H_GROUP;
-    if (kind == SR_SEP)   return H_SEP;
-    return H_ROW;
+// ---------------- 分页布局计算 ----------------
+static RectF tabTrackDip(void) {
+    return RectF((REAL)PAD_X, (REAL)(TITLE_H + 4), (REAL)(SET_W - PAD_X * 2), 32.0f);
+}
+
+static RectF tabItemDip(int t) {
+    RectF tr = tabTrackDip();
+    float pad = 3.0f;
+    float gap = 3.0f;
+    float w = (tr.Width - pad * 2 - gap * (TAB_COUNT - 1)) / TAB_COUNT;
+    return RectF(tr.X + pad + t * (w + gap), tr.Y + pad, w, tr.Height - pad * 2);
+}
+
+static RectF closeBtnDip(void) {
+    return RectF((REAL)(SET_W - PAD_X - 24), (REAL)(TITLE_H / 2.0f - 12), 24.0f, 24.0f);
 }
 
 static void computeSize(void) {
-    int hgt = HEAD_H + PAD_BOT;
-    for (int i = 0; i < g_set.n; i++) hgt += rowHeight(g_set.rows[i].kind);
-    g_set.h = S(hgt);
-    g_set.w = S(SET_W);
+    int y = HEAD_H + PAD_TOP;
+    BOOL anyBefore = FALSE;
+    BOOL inCard = FALSE;
+
+    for (int i = 0; i < g_set.n; i++) {
+        g_set.rowVis[i] = FALSE;
+        ZeroMemory(&g_set.rowDip[i], sizeof(RECT));
+        if (g_set.rows[i].tab != g_set.tab) continue;
+
+        int kind = g_set.rows[i].kind;
+        if (kind == SR_SEP) {
+            if (inCard) { inCard = FALSE; }
+            y += H_SEP;
+            continue;
+        }
+        if (kind == SR_GROUP) {
+            if (anyBefore) y += CARD_GAP;
+            inCard = FALSE;
+            g_set.rowVis[i] = TRUE;
+            g_set.rowDip[i].left = PAD_X;
+            g_set.rowDip[i].top = y;
+            g_set.rowDip[i].right = SET_W - PAD_X;
+            g_set.rowDip[i].bottom = y + H_GROUP;
+            y += H_GROUP + 4;
+            anyBefore = TRUE;
+            continue;
+        }
+
+        // SR_ROW / SR_SWITCH
+        inCard = TRUE;
+        g_set.rowVis[i] = TRUE;
+        g_set.rowDip[i].left = PAD_X;
+        g_set.rowDip[i].top = y;
+        g_set.rowDip[i].right = SET_W - PAD_X;
+        g_set.rowDip[i].bottom = y + H_ROW;
+        y += H_ROW;
+        anyBefore = TRUE;
+    }
+
+    int hgt = y + PAD_BOT;
+    if (hgt < 260) hgt = 260;
+    g_set.h = S((float)hgt);
+    g_set.w = S((float)SET_W);
 }
 
 // ---------------- 绘制 ----------------
@@ -157,23 +201,39 @@ static void drawSwitch(Graphics &g, RECT r, BOOL on) {
     float w = (float)(r.right - r.left), h = (float)(r.bottom - r.top);
     RectF track((REAL)r.left, (REAL)r.top, w, h);
     GraphicsPath p;
-    RoundRectPath(&p, track, h / 2);
+    RoundRectPath(&p, track, h / 2.0f);
 
-    Color trackC = on ? Color(255, GetRValue(g_set.th.accent), GetGValue(g_set.th.accent),
-                              GetBValue(g_set.th.accent))
-                      : (g_set.th.dark ? Color(255, 78, 80, 90) : Color(255, 205, 207, 214));
+    Color trackC = on ? C(g_set.th.accent)
+                      : (g_set.th.dark ? Color(255, 76, 78, 88) : Color(255, 200, 203, 210));
     SolidBrush tb(trackC);
     g.FillPath(&tb, &p);
 
-    float knob = h - 6;
-    float kx = on ? (track.X + w - knob - 3) : (track.X + 3);
+    float pad = 2.5f;
+    float knob = h - pad * 2;
+    float kx = on ? (track.X + w - knob - pad) : (track.X + pad);
     SolidBrush kb(Color(255, 255, 255, 255));
-    g.FillEllipse(&kb, kx, track.Y + 3, knob, knob);
+    g.FillEllipse(&kb, kx, track.Y + pad, knob, knob);
 }
 
-// 实际缩放：永远按"客户区宽度 / 设计宽度"现算。
-// 不缓存 g_set.scale —— 窗口可能被系统按 DPI 调整过大小，缓存值会和实际对不上，
-// 画出来就只有左上角一块。
+static void drawCard(Graphics &g, int topY, int botY) {
+    if (botY <= topY) return;
+    RectF card((REAL)PAD_X, (REAL)topY, (REAL)(SET_W - PAD_X * 2), (REAL)(botY - topY));
+    GraphicsPath p;
+    RoundRectPath(&p, card, 10.0f);
+
+    COLORREF fillRef = g_set.th.dark
+        ? blend(g_set.th.panel, RGB(255, 255, 255), 0.055f)
+        : blend(g_set.th.panel, RGB(255, 255, 255), 0.65f);
+    if (!g_set.th.dark && fillRef == g_set.th.panel)
+        fillRef = blend(g_set.th.panel, RGB(0, 0, 0), 0.028f);
+
+    SolidBrush cb(C(fillRef));
+    g.FillPath(&cb, &p);
+
+    Pen border(g_set.th.dark ? Color(26, 255, 255, 255) : Color(22, 0, 0, 0), 1.0f);
+    g.DrawPath(&border, &p);
+}
+
 static float scOf(HWND h) {
     RECT cr;
     if (!h || !GetClientRect(h, &cr) || cr.right <= 0) return g_set.scale;
@@ -200,9 +260,7 @@ static void paint(HWND h) {
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
         g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
-        // 背景
-        SolidBrush bg(Color(255, GetRValue(g_set.th.panel), GetGValue(g_set.th.panel),
-                            GetBValue(g_set.th.panel)));
+        SolidBrush bg(C(g_set.th.panel));
         g.FillRectangle(&bg, 0, 0, W, H);
 
         g.ScaleTransform(sc, sc);
@@ -212,89 +270,167 @@ static void paint(HWND h) {
         FontFamily ff(fam);
 
         Font fTitle(&ff, 14.0f, FontStyleBold, UnitPixel);
-        Font fGroup(&ff, 11.0f, FontStyleRegular, UnitPixel);
+        Font fTab(&ff, 12.0f, FontStyleRegular, UnitPixel);
+        Font fTabSel(&ff, 12.0f, FontStyleBold, UnitPixel);
+        Font fGroup(&ff, 11.5f, FontStyleBold, UnitPixel);
         Font fRow(&ff, 13.0f, FontStyleRegular, UnitPixel);
         Font fVal(&ff, 12.0f, FontStyleRegular, UnitPixel);
 
-        // 标题
-        Text2(g, L"设置", &fTitle, RectF(PAD_X, 0, 200, HEAD_H), C(g_set.th.textMain),
-              StringAlignmentNear);
+        // ---- 标题栏 ----
+        Text2(g, L"MonitorInput 设置", &fTitle, RectF((REAL)PAD_X, 0, 260, (REAL)TITLE_H),
+              C(g_set.th.textMain), StringAlignmentNear);
 
         // 关闭按钮
         {
-            float cx = SET_W - PAD_X - 9, cy = HEAD_H / 2.0f;
-            Color xc = C(g_set.th.textSub);
-            Pen pen(xc, 1.4f);
+            RectF crClose = closeBtnDip();
+            if (g_set.hoverClose) {
+                GraphicsPath cp;
+                RoundRectPath(&cp, crClose, 6.0f);
+                SolidBrush hb(C(blend(g_set.th.panel,
+                    g_set.th.dark ? RGB(255, 255, 255) : RGB(0, 0, 0), 0.08f)));
+                g.FillPath(&hb, &cp);
+            }
+            float cx = crClose.X + crClose.Width / 2.0f;
+            float cy = crClose.Y + crClose.Height / 2.0f;
+            Pen pen(C(g_set.hoverClose ? g_set.th.textMain : g_set.th.textSub), 1.4f);
             pen.SetStartCap(LineCapRound);
             pen.SetEndCap(LineCapRound);
             g.DrawLine(&pen, (REAL)(cx - 4), (REAL)(cy - 4), (REAL)(cx + 4), (REAL)(cy + 4));
             g.DrawLine(&pen, (REAL)(cx + 4), (REAL)(cy - 4), (REAL)(cx - 4), (REAL)(cy + 4));
         }
 
-        // 顶部细分割
+        // ---- 顶部分段标签栏（显示器 | 局域网联动 | 通用与诊断） ----
         {
-            Pen p(Color(g_set.th.dark ? 22 : 16, 0, 0, 0), 1.0f);
-            g.DrawLine(&p, (REAL)PAD_X, (REAL)(HEAD_H - 0.5f), (REAL)(SET_W - PAD_X), (REAL)(HEAD_H - 0.5f));
+            RectF tr = tabTrackDip();
+            GraphicsPath tp;
+            RoundRectPath(&tp, tr, 8.0f);
+            COLORREF trackRef = blend(g_set.th.panel,
+                g_set.th.dark ? RGB(255, 255, 255) : RGB(0, 0, 0),
+                g_set.th.dark ? 0.065f : 0.055f);
+            SolidBrush tb(C(trackRef));
+            g.FillPath(&tb, &tp);
+
+            for (int t = 0; t < TAB_COUNT; t++) {
+                RectF ir = tabItemDip(t);
+                BOOL sel = (t == g_set.tab);
+                BOOL hov = (t == g_set.hoverTab) && !sel;
+                if (sel) {
+                    GraphicsPath sp;
+                    RoundRectPath(&sp, ir, 6.0f);
+                    COLORREF pillRef = g_set.th.dark
+                        ? blend(g_set.th.panel, RGB(255, 255, 255), 0.16f)
+                        : RGB(255, 255, 255);
+                    SolidBrush sb(C(pillRef));
+                    g.FillPath(&sb, &sp);
+                    Pen bp(g_set.th.dark ? Color(32, 255, 255, 255) : Color(22, 0, 0, 0), 1.0f);
+                    g.DrawPath(&bp, &sp);
+                } else if (hov) {
+                    GraphicsPath hp;
+                    RoundRectPath(&hp, ir, 6.0f);
+                    SolidBrush hb(C(blend(trackRef,
+                        g_set.th.dark ? RGB(255, 255, 255) : RGB(0, 0, 0), 0.06f)));
+                    g.FillPath(&hb, &hp);
+                }
+
+                Text2(g, TAB_NAMES[t], sel ? &fTabSel : &fTab, ir,
+                      C(sel ? g_set.th.textMain : g_set.th.textSub), StringAlignmentCenter);
+            }
         }
 
-        int y = HEAD_H;
-        for (int i = 0; i < g_set.n; i++) {
-            SetRow *r = &g_set.rows[i];
-            int rh = rowHeight(r->kind);
+        // 顶部分割线
+        {
+            Pen p(g_set.th.dark ? Color(24, 255, 255, 255) : Color(18, 0, 0, 0), 1.0f);
+            g.DrawLine(&p, 0.0f, (REAL)(HEAD_H - 0.5f), (REAL)SET_W, (REAL)(HEAD_H - 0.5f));
+        }
 
-            if (r->kind == SR_SEP) {
-                Pen p(g_set.th.dark ? Color(24, 255, 255, 255) : Color(20, 0, 0, 0), 1.0f);
-                float ly = y + rh / 2.0f;
-                g.DrawLine(&p, (REAL)PAD_X, (REAL)ly, (REAL)(SET_W - PAD_X), (REAL)ly);
-                y += rh;
-                continue;
+        // ---- 先画每组连续行的圆角卡片背景 ----
+        {
+            int i = 0;
+            while (i < g_set.n) {
+                if (!g_set.rowVis[i] ||
+                    (g_set.rows[i].kind != SR_ROW && g_set.rows[i].kind != SR_SWITCH)) {
+                    i++;
+                    continue;
+                }
+                int start = i;
+                int topY = g_set.rowDip[i].top;
+                int botY = g_set.rowDip[i].bottom;
+                while (i + 1 < g_set.n && g_set.rowVis[i + 1] &&
+                       (g_set.rows[i + 1].kind == SR_ROW || g_set.rows[i + 1].kind == SR_SWITCH)) {
+                    i++;
+                    botY = g_set.rowDip[i].bottom;
+                }
+                drawCard(g, topY, botY);
+
+                // 卡片内行间细分割线
+                Pen sep(g_set.th.dark ? Color(20, 255, 255, 255) : Color(16, 0, 0, 0), 1.0f);
+                for (int k = start + 1; k <= i; k++) {
+                    float ly = (float)g_set.rowDip[k].top + 0.5f;
+                    g.DrawLine(&sep, (REAL)(PAD_X + 14), ly, (REAL)(SET_W - PAD_X - 14), ly);
+                }
+                i++;
             }
+        }
+
+        // ---- 画各行文字、开关与悬停态 ----
+        for (int i = 0; i < g_set.n; i++) {
+            if (!g_set.rowVis[i]) continue;
+            SetRow *r = &g_set.rows[i];
+            RECT rd = g_set.rowDip[i];
+            int y = rd.top;
+            int rh = rd.bottom - rd.top;
 
             if (r->kind == SR_GROUP) {
-                Text2(g, r->label, &fGroup, RectF(PAD_X, (float)y, SET_W - PAD_X * 2, (float)rh),
-                      Color(255, GetRValue(g_set.th.textSub), GetGValue(g_set.th.textSub),
-                            GetBValue(g_set.th.textSub)),
-                      StringAlignmentNear);
-                y += rh;
+                Text2(g, r->label, &fGroup,
+                      RectF((REAL)(PAD_X + 4), (REAL)y, (REAL)(SET_W - PAD_X * 2 - 8), (REAL)rh),
+                      C(g_set.th.textSub), StringAlignmentNear);
                 continue;
             }
 
-            // 普通行 / 开关行
             BOOL hov = (i == g_set.hover) && r->enabled;
             if (hov) {
                 GraphicsPath hp;
-                RoundRectPath(&hp, RectF(6, (float)y + 2, SET_W - 12, (float)rh - 4), 8);
-                SolidBrush hb(Color(255,
-                    GetRValue(blend(g_set.th.panel, g_set.th.dark ? RGB(255,255,255) : RGB(0,0,0), 0.07f)),
-                    GetGValue(blend(g_set.th.panel, g_set.th.dark ? RGB(255,255,255) : RGB(0,0,0), 0.07f)),
-                    GetBValue(blend(g_set.th.panel, g_set.th.dark ? RGB(255,255,255) : RGB(0,0,0), 0.07f))));
+                RoundRectPath(&hp, RectF((REAL)(PAD_X + 4), (REAL)(y + 3),
+                                         (REAL)(SET_W - PAD_X * 2 - 8), (REAL)(rh - 6)), 7.0f);
+                SolidBrush hb(C(blend(g_set.th.panel,
+                    g_set.th.dark ? RGB(255, 255, 255) : RGB(0, 0, 0),
+                    g_set.th.dark ? 0.11f : 0.055f)));
                 g.FillPath(&hb, &hp);
             }
 
             Color lc = C(r->enabled ? g_set.th.textMain : g_set.th.textSub);
+            float textL = (REAL)(PAD_X + 14);
+            float textR = (REAL)(SET_W - PAD_X - 14);
 
             if (r->kind == SR_SWITCH) {
-                Text2(g, r->label, &fRow, RectF(PAD_X, (float)y, SET_W - PAD_X * 2 - 60, (float)rh),
+                Text2(g, r->label, &fRow, RectF(textL, (REAL)y, textR - textL - 52, (REAL)rh),
                       lc, StringAlignmentNear);
-                // 注意：这里已经在 ScaleTransform 之后，坐标要用 DIP，
-                // 不能再乘一遍 scale，否则 150% 缩放下开关会被画到窗口外面。
                 RECT sw;
-                sw.left = SET_W - PAD_X - 44;
-                sw.right = SET_W - PAD_X;
-                sw.top = (int)(y + (rh - 24) / 2.0f);
-                sw.bottom = (int)(y + (rh + 24) / 2.0f);
+                sw.left = (int)(textR - 38);
+                sw.right = (int)textR;
+                sw.top = (int)(y + (rh - 22) / 2.0f);
+                sw.bottom = (int)(y + (rh + 22) / 2.0f);
                 drawSwitch(g, sw, r->on);
             } else {
-                Text2(g, r->label, &fRow, RectF(PAD_X, (float)y, SET_W - PAD_X * 2 - 130, (float)rh),
+                float valRight = r->enabled ? (textR - 14) : textR;
+                Text2(g, r->label, &fRow, RectF(textL, (REAL)y, 175, (REAL)rh),
                       lc, StringAlignmentNear);
-                if (r->value[0])
-                    Text2(g, r->value, &fVal, RectF(PAD_X + 120, (float)y, SET_W - PAD_X * 2 - 120, (float)rh),
-                          Color(255, GetRValue(g_set.th.textSub), GetGValue(g_set.th.textSub),
-                                GetBValue(g_set.th.textSub)),
-                          StringAlignmentFar);
+                if (r->value[0]) {
+                    Text2(g, r->value, &fVal,
+                          RectF(textL + 135, (REAL)y, valRight - (textL + 135), (REAL)rh),
+                          C(g_set.th.textSub), StringAlignmentFar);
+                }
+                if (r->enabled) {
+                    // 右侧轻提示箭头 ›
+                    float cx = textR - 5.0f;
+                    float cy = y + rh / 2.0f;
+                    Pen cp(C(g_set.th.textSub), 1.3f);
+                    cp.SetStartCap(LineCapRound);
+                    cp.SetEndCap(LineCapRound);
+                    g.DrawLine(&cp, cx - 3.0f, cy - 4.0f, cx + 1.0f, cy);
+                    g.DrawLine(&cp, cx + 1.0f, cy, cx - 3.0f, cy + 4.0f);
+                }
             }
-
-            y += rh;
         }
     }
 
@@ -306,21 +442,50 @@ static void paint(HWND h) {
 }
 
 // ---------------- 命中 ----------------
-static int hitRow(HWND h, int x, int y) {
-    (void)x;
+static int hitTab(HWND h, int x, int y) {
     float sc = scOf(h);
     if (sc <= 0) sc = 1.0f;
-    int yy = HEAD_H;
-    for (int i = 0; i < g_set.n; i++) {
-        int rh = rowHeight(g_set.rows[i].kind);
-        int top = (int)(yy * sc), bot = (int)((yy + rh) * sc);
-        if (y >= top && y < bot) {
-            if (g_set.rows[i].kind == SR_ROW || g_set.rows[i].kind == SR_SWITCH) return i;
-            return -1;
-        }
-        yy += rh;
+    float dx = x / sc, dy = y / sc;
+    for (int t = 0; t < TAB_COUNT; t++) {
+        RectF r = tabItemDip(t);
+        if (dx >= r.X && dx < r.X + r.Width && dy >= r.Y && dy < r.Y + r.Height) return t;
     }
     return -1;
+}
+
+static BOOL hitClose(HWND h, int x, int y) {
+    float sc = scOf(h);
+    if (sc <= 0) sc = 1.0f;
+    float dx = x / sc, dy = y / sc;
+    RectF r = closeBtnDip();
+    return dx >= r.X && dx < r.X + r.Width && dy >= r.Y && dy < r.Y + r.Height;
+}
+
+static int hitRow(HWND h, int x, int y) {
+    float sc = scOf(h);
+    if (sc <= 0) sc = 1.0f;
+    float dx = x / sc, dy = y / sc;
+    for (int i = 0; i < g_set.n; i++) {
+        if (!g_set.rowVis[i]) continue;
+        if (g_set.rows[i].kind != SR_ROW && g_set.rows[i].kind != SR_SWITCH) continue;
+        RECT r = g_set.rowDip[i];
+        if (dx >= r.left && dx < r.right && dy >= r.top && dy < r.bottom) return i;
+    }
+    return -1;
+}
+
+static void switchTab(HWND h, int tab) {
+    if (tab < 0 || tab >= TAB_COUNT || tab == g_set.tab) return;
+    g_set.tab = tab;
+    g_set.hover = -1;
+    int oldH = g_set.h;
+    computeSize();
+    if (g_set.h != oldH) {
+        RECT r;
+        GetWindowRect(h, &r);
+        SetWindowPos(h, NULL, r.left, r.top, g_set.w, g_set.h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    InvalidateRect(h, NULL, FALSE);
 }
 
 // ---------------- 窗口过程 ----------------
@@ -332,21 +497,51 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_MOUSEMOVE: {
-        int i = hitRow(h, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        if (i != g_set.hover) { g_set.hover = i; InvalidateRect(h, NULL, FALSE); }
+        if (!g_set.tracking) {
+            TRACKMOUSEEVENT tme;
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = h;
+            tme.dwHoverTime = 0;
+            TrackMouseEvent(&tme);
+            g_set.tracking = TRUE;
+        }
+        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        int i = hitRow(h, x, y);
+        int t = hitTab(h, x, y);
+        BOOL cl = hitClose(h, x, y);
+        if (i != g_set.hover || t != g_set.hoverTab || cl != g_set.hoverClose) {
+            g_set.hover = i;
+            g_set.hoverTab = t;
+            g_set.hoverClose = cl;
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_set.tracking = FALSE;
+        if (g_set.hover != -1 || g_set.hoverTab != -1 || g_set.hoverClose) {
+            g_set.hover = -1;
+            g_set.hoverTab = -1;
+            g_set.hoverClose = FALSE;
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONDOWN: {
+        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        float sc = scOf(h);
+        if (sc > 0 && y < (int)(TITLE_H * sc) && !hitClose(h, x, y)) {
+            ReleaseCapture();
+            SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            return 0;
+        }
         return 0;
     }
     case WM_LBUTTONUP: {
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-        // 关闭按钮的热区按当前实际缩放现算
-        float sc = scOf(h);
-        RECT rc;
-        rc.left = (int)((SET_W - PAD_X - 16) * sc);
-        rc.right = (int)((SET_W - PAD_X + 8) * sc);
-        rc.top = (int)((HEAD_H / 2.0f - 12) * sc);
-        rc.bottom = (int)((HEAD_H / 2.0f + 12) * sc);
-        POINT pt = { x, y };
-        if (PtInRect(&rc, pt)) { SettingsDismiss(); return 0; }
+        if (hitClose(h, x, y)) { SettingsDismiss(); return 0; }
+        int t = hitTab(h, x, y);
+        if (t >= 0) { switchTab(h, t); return 0; }
         int i = hitRow(h, x, y);
         if (i >= 0 && g_set.rows[i].enabled && g_set.cb) {
             g_set.cb(g_set.rows[i].id, g_set.rows[i].index);
@@ -387,18 +582,20 @@ static void ensureClass(void) {
 // ---------------- 对外接口 ----------------
 void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn) {
     ensureClass();
+    int prevTab = g_set.tab;
     if (g_set.used) SettingsDismiss();
 
     ZeroMemory(&g_set, sizeof(g_set));
     g_set.used = TRUE;
     g_set.cb = fn;
-    g_set.n = (n > 40) ? 40 : n;
+    g_set.tab = (prevTab >= 0 && prevTab < TAB_COUNT) ? prevTab : STAB_DISPLAY;
+    g_set.n = (n > MAX_ROWS) ? MAX_ROWS : n;
     for (int i = 0; i < g_set.n; i++) g_set.rows[i] = rows[i];
     g_set.hover = -1;
+    g_set.hoverTab = -1;
 
     PopupGetTheme(&g_set.th);
 
-    // 先把窗口该落在哪块屏定下来，再按那块屏的 DPI 算尺寸
     int x, y;
     HMONITOR target = NULL;
     if (owner && IsWindow(owner)) {
@@ -416,12 +613,6 @@ void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn) {
     if (dpi <= 0) dpi = 96;
     g_set.scale = dpi / 96.0f;
     computeSize();
-
-    // 关闭按钮热区
-    g_set.rcClose.left = (int)((SET_W - PAD_X - 16) * g_set.scale);
-    g_set.rcClose.right = (int)((SET_W - PAD_X + 8) * g_set.scale);
-    g_set.rcClose.top = (int)((HEAD_H / 2.0f - 12) * g_set.scale);
-    g_set.rcClose.bottom = (int)((HEAD_H / 2.0f + 12) * g_set.scale);
 
     if (target) {
         MONITORINFO mi;
@@ -468,7 +659,7 @@ void SettingsUpdate(const SetRow *rows, int n) {
     HWND h = FindWindowW(SET_CLASS, NULL);
     if (!h) return;
 
-    g_set.n = (n > 40) ? 40 : n;
+    g_set.n = (n > MAX_ROWS) ? MAX_ROWS : n;
     for (int i = 0; i < g_set.n; i++) g_set.rows[i] = rows[i];
     if (g_set.hover >= g_set.n) g_set.hover = -1;
 
@@ -516,7 +707,6 @@ static PICK g_pick;
 
 static int P(float v) { return (int)(v * g_pick.scale + 0.5f); }
 
-// 同 scOf：按客户区宽度现算缩放
 static float psc(HWND h) {
     RECT cr;
     if (!h || !GetClientRect(h, &cr) || cr.right <= 0) return g_pick.scale;
@@ -543,8 +733,7 @@ static void pickPaint(HWND h) {
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
         g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
-        SolidBrush bg(Color(255, GetRValue(g_pick.th.panel), GetGValue(g_pick.th.panel),
-                            GetBValue(g_pick.th.panel)));
+        SolidBrush bg(C(g_pick.th.panel));
         g.FillRectangle(&bg, 0, 0, W, H);
         g.ScaleTransform(sc, sc);
 
@@ -553,7 +742,6 @@ static void pickPaint(HWND h) {
         FontFamily ff(fam);
         Font fTitle(&ff, 13.5f, FontStyleBold, UnitPixel);
         Font fRow(&ff, 13.0f, FontStyleRegular, UnitPixel);
-        Font fMark(&ff, 12.0f, FontStyleBold, UnitPixel);
 
         Text2(g, g_pick.title, &fTitle, RectF(18, 0, 260, 46), C(g_pick.th.textMain),
               StringAlignmentNear);
@@ -563,18 +751,15 @@ static void pickPaint(HWND h) {
             if (i == g_pick.hover) {
                 GraphicsPath hp;
                 RoundRectPath(&hp, RectF(6, y + 1, 300 - 12, 32), 8);
-                SolidBrush hb(Color(255,
-                    GetRValue(blend(g_pick.th.panel, g_pick.th.dark ? RGB(255,255,255) : RGB(0,0,0), 0.07f)),
-                    GetGValue(blend(g_pick.th.panel, g_pick.th.dark ? RGB(255,255,255) : RGB(0,0,0), 0.07f)),
-                    GetBValue(blend(g_pick.th.panel, g_pick.th.dark ? RGB(255,255,255) : RGB(0,0,0), 0.07f))));
+                SolidBrush hb(C(blend(g_pick.th.panel,
+                    g_pick.th.dark ? RGB(255, 255, 255) : RGB(0, 0, 0), 0.07f)));
                 g.FillPath(&hb, &hp);
             }
             BOOL on = (i == g_pick.sel);
             Text2(g, g_pick.items[i], &fRow, RectF(20, y, 240, 34),
                   C(on ? g_pick.th.textMain : g_pick.th.textSub), StringAlignmentNear);
             if (on) {
-                SolidBrush db(Color(255, GetRValue(g_pick.th.accent), GetGValue(g_pick.th.accent),
-                                    GetBValue(g_pick.th.accent)));
+                SolidBrush db(C(g_pick.th.accent));
                 g.FillEllipse(&db, (REAL)(300 - 26), (REAL)(y + 13), (REAL)8, (REAL)8);
             }
         }
@@ -650,7 +835,6 @@ int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, in
     g_pick.hover = -1;
     PopupGetTheme(&g_pick.th);
 
-    // 弹窗跟着鼠标走，所以 DPI 要按鼠标所在的那块屏算
     POINT p;
     GetCursorPos(&p);
     HMONITOR hm = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);

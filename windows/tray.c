@@ -19,7 +19,7 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "1.6.10"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "1.6.11"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -30,6 +30,17 @@
 #define WM_CMD               (WM_APP + 7)   // 外部按 id 触发一个菜单动作（--cmd）
 #define WM_ONLINE_CHECK_DONE (WM_APP + 8)   // 联网检查更新完成 (wp=1成功/0失败)
 #define WM_ONLINE_DL_DONE    (WM_APP + 9)   // 联网下载更新完成 (wp=1成功/0失败)
+#define WM_SYNC_APPLY        (WM_APP + 10)  // 收到对端名称同步，切回主线程写配置并刷新
+
+typedef struct {
+    int   isMon;          // 1 = SYNC_MON, 0 = SYNC_INPUT
+    WCHAR monKey[32];
+    DWORD port;
+    WCHAR title[64];
+    WCHAR shortName[32];
+} SYNC_OP;
+static SYNC_OP g_syncQ[8];
+static int     g_syncCount = 0;
 
 #define ID_INPUT_BASE   1000
 #define ID_PREV         2001
@@ -1145,16 +1156,19 @@ static BOOL cfgSetName(const WCHAR *key, const WCHAR *name) {
     return ok;
 }
 
-// 给某一路输入写 code=名字|短名（段里原本没有这一行时，把整份列表补进去）
-static BOOL cfgSetItem(const WCHAR *key, const INPUT_ITEM *items, int n, int idx, const WCHAR *name) {
-    if (!key || !key[0] || !name || !name[0]) return FALSE;
-    char k[64] = "", v[192] = "";
+// 给某一路输入写 code=全名|短名（段里原本没有这一行时，把整份列表补进去）
+static BOOL cfgSetItemFull(const WCHAR *key, const INPUT_ITEM *items, int n,
+                           DWORD code, const WCHAR *label, const WCHAR *shortName) {
+    if (!key || !key[0] || !label || !label[0]) return FALSE;
+    const WCHAR *sh = (shortName && shortName[0]) ? shortName : label;
+    char k[64] = "", lv[192] = "", sv[96] = "";
     WideCharToMultiByte(CP_UTF8, 0, key, -1, k, 64, NULL, NULL);
-    WideCharToMultiByte(CP_UTF8, 0, name, -1, v, 192, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, label, -1, lv, 192, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, sh, -1, sv, 96, NULL, NULL);
 
-    char prefix[8], line[256];
-    snprintf(prefix, sizeof(prefix), "%02lX=", (unsigned long)items[idx].code);
-    snprintf(line, sizeof(line), "%s%s|%s", prefix, v, v);
+    char prefix[8], line[320];
+    snprintf(prefix, sizeof(prefix), "%02lX=", (unsigned long)code);
+    snprintf(line, sizeof(line), "%s%s|%s", prefix, lv, sv);
 
     INIBUF b;
     if (!iniLoad(&b)) return FALSE;
@@ -1162,7 +1176,6 @@ static BOOL cfgSetItem(const WCHAR *key, const INPUT_ITEM *items, int n, int idx
 
     int s, e;
     if (iniFindSection(&b, k, &s, &e)) {
-        // 先看段里有没有这一路
         BOOL hit = FALSE;
         int pos = s;
         while (pos < e) {
@@ -1176,24 +1189,36 @@ static BOOL cfgSetItem(const WCHAR *key, const INPUT_ITEM *items, int n, int idx
             pos = iniNextLine(b.data, b.len, pos);
         }
         if (!hit) {
-            // 段里一条输入都没有：把完整列表写进去，只把目标那一路换成新名字
-            char block[1536];
-            block[0] = 0;
-            int cnt = 0;
-            for (int i = 0; i < n && i < 8; i++) {
-                char one[192];
-                char lv[96] = "", sv[48] = "";
-                if (i == idx) {
-                    WideCharToMultiByte(CP_UTF8, 0, name, -1, lv, 96, NULL, NULL);
-                    strcpy(sv, lv);
-                } else {
-                    WideCharToMultiByte(CP_UTF8, 0, items[i].label, -1, lv, 96, NULL, NULL);
-                    WideCharToMultiByte(CP_UTF8, 0, items[i].shortName, -1, sv, 48, NULL, NULL);
+            if (items && n > 0) {
+                char block[1536];
+                block[0] = 0;
+                int cnt = 0;
+                BOOL wroteTarget = FALSE;
+                for (int i = 0; i < n && i < 8; i++) {
+                    char one[256];
+                    char ilv[128] = "", isv[64] = "";
+                    if (items[i].code == code) {
+                        strncpy(ilv, lv, sizeof(ilv) - 1);
+                        strncpy(isv, sv, sizeof(isv) - 1);
+                        wroteTarget = TRUE;
+                    } else {
+                        WideCharToMultiByte(CP_UTF8, 0, items[i].label, -1, ilv, sizeof(ilv) - 1, NULL, NULL);
+                        WideCharToMultiByte(CP_UTF8, 0, items[i].shortName, -1, isv, sizeof(isv) - 1, NULL, NULL);
+                    }
+                    snprintf(one, sizeof(one), "%02lX=%s|%s\r\n", (unsigned long)items[i].code, ilv, isv);
+                    if (cnt + (int)strlen(one) < (int)sizeof(block) - 1) { strcat(block, one); cnt += (int)strlen(one); }
                 }
-                snprintf(one, sizeof(one), "%02lX=%s|%s\r\n", (unsigned long)items[i].code, lv, sv);
-                if (cnt + (int)strlen(one) < (int)sizeof(block) - 1) { strcat(block, one); cnt += (int)strlen(one); }
+                if (!wroteTarget) {
+                    char one[256];
+                    snprintf(one, sizeof(one), "%s\r\n", line);
+                    if (cnt + (int)strlen(one) < (int)sizeof(block) - 1) strcat(block, one);
+                }
+                ok = iniReplace(&b, s, s, block);
+            } else {
+                char ins[352];
+                snprintf(ins, sizeof(ins), "%s\r\n", line);
+                ok = iniReplace(&b, s, s, ins);
             }
-            ok = iniReplace(&b, s, s, block);
         } else {
             ok = TRUE;
         }
@@ -1201,6 +1226,28 @@ static BOOL cfgSetItem(const WCHAR *key, const INPUT_ITEM *items, int n, int idx
     }
     iniFree(&b);
     return ok;
+}
+
+static BOOL cfgSetItem(const WCHAR *key, const INPUT_ITEM *items, int n, int idx, const WCHAR *name) {
+    if (!items || idx < 0 || idx >= n) return FALSE;
+    return cfgSetItemFull(key, items, n, items[idx].code, name, name);
+}
+
+static void broadcastInputRename(const WCHAR *monKey, DWORD code, const WCHAR *label, const WCHAR *shortName) {
+    if (!g_linkOn || !label || !label[0]) return;
+    char k[64] = "", lv[192] = "", sv[96] = "";
+    if (monKey && monKey[0]) WideCharToMultiByte(CP_UTF8, 0, monKey, -1, k, 64, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, label, -1, lv, 192, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, (shortName && shortName[0]) ? shortName : label, -1, sv, 96, NULL, NULL);
+    Link_SendSyncInput(k, (unsigned int)code, lv, sv);
+}
+
+static void broadcastMonRename(const WCHAR *monKey, const WCHAR *name) {
+    if (!g_linkOn || !monKey || !monKey[0] || !name || !name[0]) return;
+    char k[64] = "", nv[192] = "";
+    WideCharToMultiByte(CP_UTF8, 0, monKey, -1, k, 64, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, name, -1, nv, 192, NULL, NULL);
+    Link_SendSyncMon(k, nv);
 }
 
 static void refreshAfterRename(void) {
@@ -1218,11 +1265,13 @@ static void doRenameInput(int idx) {
                     APP_TITLE, MB_ICONINFORMATION);
         return;
     }
+    DWORD code = its[idx].code;
     WCHAR out[24];
     if (!RenameBox(g_hwnd, L"重命名输入源",
-                   L"同时用于标题和滑块，建议 6 字以内",
+                   L"同时用于标题和滑块，改名后自动同步到对端（建议 6 字以内）",
                    its[idx].shortName, out, 24)) return;
     if (cfgSetItem(g_mons[g_monSel].key, its, n, idx, out)) {
+        broadcastInputRename(g_mons[g_monSel].key, code, out, out);
         refreshAfterRename();
         showMenu();
     } else {
@@ -1258,7 +1307,8 @@ static void doRestore(void) {
 }
 
 // 联动线程回调：多显示器下严格按显示器型号码（monKey）匹配，绝不误触其它显示器
-static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey, unsigned int port) {
+static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey,
+                        unsigned int port, const char *payload) {
     if (!g_linkOn) return;
     dbglog("联动收到 %s（来自 %s，型号=%s，端口 0x%02X，挂起=%d）",
            verb ? verb : "?", fromIp ? fromIp : "?",
@@ -1281,6 +1331,44 @@ static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey
             changed = TRUE;
         }
         if (changed && g_hwnd) PostMessageW(g_hwnd, WM_DONE, 0, 0);
+        return;
+    }
+
+    // ---- 名称同步：入队交给主线程写配置并刷新 UI ----
+    if (verb && (!strcmp(verb, "SYNC_INPUT") || !strcmp(verb, "SYNC_MON"))) {
+        if (!payload || !payload[0]) return;
+        SYNC_OP op;
+        ZeroMemory(&op, sizeof(op));
+        op.isMon = !strcmp(verb, "SYNC_MON");
+        op.port = (DWORD)port;
+        if (monKey && monKey[0]) {
+            MultiByteToWideChar(CP_UTF8, 0, monKey, -1, op.monKey, 32);
+            op.monKey[31] = 0;
+        }
+        if (op.isMon) {
+            MultiByteToWideChar(CP_UTF8, 0, payload, -1, op.title, 64);
+            op.title[63] = 0;
+        } else {
+            char buf[256];
+            strncpy(buf, payload, sizeof(buf) - 1);
+            buf[sizeof(buf) - 1] = 0;
+            char *bar = strchr(buf, '|');
+            const char *sh = NULL;
+            if (bar) { *bar = 0; sh = bar + 1; }
+            MultiByteToWideChar(CP_UTF8, 0, buf, -1, op.title, 64);
+            op.title[63] = 0;
+            if (sh && sh[0]) {
+                MultiByteToWideChar(CP_UTF8, 0, sh, -1, op.shortName, 32);
+                op.shortName[31] = 0;
+            } else {
+                wcsncpy(op.shortName, op.title, 31);
+                op.shortName[31] = 0;
+            }
+        }
+        EnterCriticalSection(&g_cs);
+        if (g_syncCount < 8) g_syncQ[g_syncCount++] = op;
+        LeaveCriticalSection(&g_cs);
+        if (g_hwnd) PostMessageW(g_hwnd, WM_SYNC_APPLY, 0, 0);
         return;
     }
 
@@ -1569,8 +1657,9 @@ static BOOL cfgSetSelf(const WCHAR *key, DWORD port) {
 // ---------------- 设置窗口 ----------------
 static ULONGLONG g_pairUntil = 0;     // 配对中的截止时间
 
-static void setRow(SetRow *r, int kind, int id, int index, const WCHAR *label, const WCHAR *value) {
+static void setRow(SetRow *r, int tab, int kind, int id, int index, const WCHAR *label, const WCHAR *value) {
     ZeroMemory(r, sizeof(*r));
+    r->tab = tab;
     r->kind = kind;
     r->id = id;
     r->index = index;
@@ -1582,14 +1671,14 @@ static void setRow(SetRow *r, int kind, int id, int index, const WCHAR *label, c
 static void buildSettingsRows(SetRow *rows, int *pn) {
     int n = 0;
 
-    // ---- 显示器与输入源 ----
-    setRow(&rows[n++], SR_GROUP, 0, 0, L"显示器与输入源", NULL);
+    // ==================== 标签 0：显示器 ====================
+    setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"显示器", NULL);
 
     for (int i = 0; i < g_monTotal && i < 4; i++) {
         WCHAR lbl[64];
         wcsncpy(lbl, g_mons[i].name, 63);
         lbl[63] = 0;
-        setRow(&rows[n++], SR_ROW, SID_RENAME_MON + i, i, lbl, L"重命名");
+        setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_RENAME_MON + i, i, lbl, L"重命名");
 
         DWORD self = selfPortFor(i);
         WCHAR val[72];
@@ -1600,19 +1689,19 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         }
         if (g_monTotal > 1) swprintf(lbl, 64, L"%s 本机端口", g_mons[i].name);
         else wcscpy(lbl, L"本机端口");
-        setRow(&rows[n++], SR_ROW, SID_SELF + i, i, lbl, val);
+        setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_SELF + i, i, lbl, val);
     }
 
-    setRow(&rows[n++], SR_ROW, SID_RENAME_ITEM, 0, L"重命名输入源…", L"选择端口");
+    setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"输入源", NULL);
+    setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_RENAME_ITEM, 0, L"重命名输入源…", L"选择端口");
 
-    // 说明一下滑块上那两个点的含义（只读行）
-    setRow(&rows[n++], SR_ROW, 0, 0, L"滑块上的圆点", L"实心=本机 空心=另一台");
+    setRow(&rows[n++], STAB_DISPLAY, SR_ROW, 0, 0, L"滑块上的圆点", L"实心=本机 空心=对端");
     rows[n - 1].enabled = FALSE;
 
-    // ---- 局域网联动 ----
-    setRow(&rows[n++], SR_GROUP, 0, 0, L"局域网联动", NULL);
+    // ==================== 标签 1：局域网联动 ====================
+    setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"局域网联动", NULL);
 
-    setRow(&rows[n], SR_SWITCH, SID_LINK, 0, L"启用联动", NULL);
+    setRow(&rows[n], STAB_LINK, SR_SWITCH, SID_LINK, 0, L"启用联动", NULL);
     rows[n].on = g_linkOn;
     n++;
 
@@ -1629,24 +1718,28 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     } else {
         wcscpy(pairVal, L"还没有配对，点此搜索");
     }
-    setRow(&rows[n++], SR_ROW, SID_PAIR, 0, L"配对的电脑", pairVal);
+    setRow(&rows[n++], STAB_LINK, SR_ROW, SID_PAIR, 0, L"配对的电脑", pairVal);
 
     WCHAR addr[96];
     MultiByteToWideChar(CP_UTF8, 0, Link_LocalIp(), -1, addr, 96);
     addr[95] = 0;
     WCHAR addrFull[128];
     swprintf(addrFull, 128, L"%s:%d", addr, g_linkPort);
-    setRow(&rows[n++], SR_ROW, 0, 0, L"本机地址", addrFull);
+    setRow(&rows[n++], STAB_LINK, SR_ROW, 0, 0, L"本机地址", addrFull);
     rows[n - 1].enabled = FALSE;
 
-    // ---- 其它 ----
-    setRow(&rows[n++], SR_GROUP, 0, 0, L"其它", NULL);
+    setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"跨设备同步", NULL);
+    setRow(&rows[n++], STAB_LINK, SR_ROW, 0, 0, L"自定义命名同步", g_linkOn ? L"已开启 · 改名自动同步" : L"随联动关闭");
+    rows[n - 1].enabled = FALSE;
 
-    setRow(&rows[n], SR_SWITCH, SID_AUTOSTART, 0, L"开机自动启动", NULL);
+    // ==================== 标签 2：通用与诊断 ====================
+    setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"通用", NULL);
+
+    setRow(&rows[n], STAB_GENERAL, SR_SWITCH, SID_AUTOSTART, 0, L"开机自动启动", NULL);
     rows[n].on = autostartEnabled();
     n++;
 
-    setRow(&rows[n++], SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
     WCHAR updVal[72] = L"检查新版";
     if (g_onlineState == 1) {
         wcscpy(updVal, L"正在检查…");
@@ -1657,11 +1750,10 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         MultiByteToWideChar(CP_UTF8, 0, g_onlineInfo.version, -1, wv, 32);
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
-    setRow(&rows[n++], SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.10");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.11");
 
-    // ---- 诊断（和 Mac 端同一套）----
-    setRow(&rows[n++], SR_GROUP, 0, 0, L"诊断", NULL);
+    setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 
     WCHAR pv[64];
     if (Link_PeerVersion()[0]) {
@@ -1670,17 +1762,17 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     } else {
         wcscpy(pv, L"未报版本");
     }
-    setRow(&rows[n++], SR_ROW, 0, 0, L"对端版本", pv);
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, 0, 0, L"对端版本", pv);
     rows[n - 1].enabled = FALSE;
 
-    setRow(&rows[n++], SR_ROW, SID_LOG, 0, L"调试日志", L"点击打开");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_LOG, 0, L"调试日志", L"点击打开");
 
     *pn = n;
 }
 
 static void refreshSettings(void) {
     if (!SettingsIsOpen()) return;
-    SetRow rows[40];
+    SetRow rows[48];
     int n = 0;
     buildSettingsRows(rows, &n);
     SettingsUpdate(rows, n);
@@ -1688,7 +1780,7 @@ static void refreshSettings(void) {
 
 static void openSettings(void) {
     PopupDismiss();
-    SetRow rows[40];
+    SetRow rows[48];
     int n = 0;
     buildSettingsRows(rows, &n);
     SettingsShow(g_hwnd, rows, n, onSettingsAction);
@@ -1706,9 +1798,10 @@ static void onSettingsAction(int id, int index) {
             return;
         }
         WCHAR out[64];
-        if (!RenameBox(g_hwnd, L"重命名显示器", L"显示在面板顶部的显示器选择条上",
+        if (!RenameBox(g_hwnd, L"重命名显示器", L"显示在面板顶部，改名后自动同步到对端",
                        g_mons[i].name, out, 64)) return;
         if (cfgSetName(g_mons[i].key, out)) {
+            broadcastMonRename(g_mons[i].key, out);
             loadConfig();
             nameMonitors();
             refreshIcon();
@@ -1768,13 +1861,15 @@ static void onSettingsAction(int id, int index) {
         int pick = PickBox(g_hwnd, L"给哪一路输入改名？", items, cnt, 0);
         if (pick < 0) return;
 
+        DWORD code = its[pick].code;
         WCHAR out[24];
         WCHAR title[96];
         swprintf(title, 96, L"重命名「%s」", its[pick].label);
-        if (!RenameBox(g_hwnd, title, L"面板标题和滑块上都会用这个名字，建议 6 字以内",
+        if (!RenameBox(g_hwnd, title, L"面板标题和滑块上都会用这个名字，改名后自动同步到对端",
                        its[pick].shortName, out, 24)) return;
 
         if (cfgSetItem(g_mons[g_monSel].key, its, cnt, pick, out)) {
+            broadcastInputRename(g_mons[g_monSel].key, code, out, out);
             loadConfig();
             nameMonitors();
         } else {
@@ -2090,6 +2185,65 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShellExecuteW(NULL, L"open",
                           L"https://github.com/wangjingye342/MonitorInput/releases/latest",
                           NULL, NULL, SW_SHOWNORMAL);
+        }
+        return 0;
+    }
+
+    case WM_SYNC_APPLY: {
+        SYNC_OP ops[8];
+        int cnt = 0;
+        EnterCriticalSection(&g_cs);
+        cnt = g_syncCount;
+        if (cnt > 8) cnt = 8;
+        for (int i = 0; i < cnt; i++) ops[i] = g_syncQ[i];
+        g_syncCount = 0;
+        LeaveCriticalSection(&g_cs);
+
+        BOOL changed = FALSE;
+        for (int i = 0; i < cnt; i++) {
+            SYNC_OP *op = &ops[i];
+            if (op->isMon) {
+                if (!op->monKey[0] || !op->title[0]) continue;
+                if (findMonitorByKey(op->monKey) < 0 && !findCfg(op->monKey)) continue;
+                if (cfgSetName(op->monKey, op->title)) {
+                    dbglog("已同步对端显示器名称：%ls -> %ls", op->monKey, op->title);
+                    changed = TRUE;
+                }
+            } else {
+                if (!op->port || !op->title[0]) continue;
+                const WCHAR *targetKey = NULL;
+                INPUT_ITEM *its = NULL;
+                int n = 0;
+                if (op->monKey[0]) {
+                    int idx = findMonitorByKey(op->monKey);
+                    if (idx >= 0) {
+                        targetKey = g_mons[idx].key;
+                        n = itemsFor(idx, &its);
+                    } else {
+                        MON_CFG *c = findCfg(op->monKey);
+                        if (c) {
+                            targetKey = c->key;
+                            its = (c->itemCount > 0) ? c->items : g_defItems;
+                            n = (c->itemCount > 0) ? c->itemCount : g_defCount;
+                        }
+                    }
+                } else if (g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0]) {
+                    targetKey = g_mons[g_monSel].key;
+                    n = itemsFor(g_monSel, &its);
+                }
+                if (targetKey && cfgSetItemFull(targetKey, its, n, op->port, op->title, op->shortName)) {
+                    dbglog("已同步对端输入源名称：%ls 0x%02lX -> %ls|%ls",
+                           targetKey, op->port, op->title, op->shortName);
+                    changed = TRUE;
+                }
+            }
+        }
+        if (changed) {
+            loadConfig();
+            nameMonitors();
+            refreshIcon();
+            updateTooltip();
+            refreshSettings();
         }
         return 0;
     }

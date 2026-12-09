@@ -13,7 +13,15 @@ enum {
     SR_SEP       // 分隔线
 };
 
+// 设置窗口的标签页（与 macOS 端保持一致）
+enum {
+    STAB_DISPLAY = 0,  // 显示器
+    STAB_LINK    = 1,  // 局域网联动
+    STAB_GENERAL = 2   // 通用与诊断
+};
+
 typedef struct {
+    int   tab;           // 所属标签页：STAB_DISPLAY / STAB_LINK / STAB_GENERAL
     int   kind;
     int   id;            // 点击时回传的动作 id
     int   index;         // 附带索引（哪台显示器 / 哪一路输入）

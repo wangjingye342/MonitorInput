@@ -122,6 +122,39 @@ BOOL Link_SendSwitch(const char *monKey, unsigned int targetPort) {
     return TRUE;
 }
 
+static void sanitizeField(const char *src, char *dst, size_t cap, BOOL stripPipe) {
+    size_t j = 0;
+    if (!src || cap == 0) { if (cap) dst[0] = 0; return; }
+    for (size_t i = 0; src[i] && j + 1 < cap; i++) {
+        char c = src[i];
+        if (c == '\r' || c == '\n') continue;
+        if (stripPipe && c == '|') c = ' ';
+        dst[j++] = c;
+    }
+    dst[j] = 0;
+}
+
+BOOL Link_SendSyncInput(const char *monKey, unsigned int port, const char *title, const char *shortName) {
+    if (!title || !title[0]) return FALSE;
+    char t[128], s[64], msg[320];
+    sanitizeField(title, t, sizeof(t), TRUE);
+    sanitizeField((shortName && shortName[0]) ? shortName : title, s, sizeof(s), TRUE);
+    const char *k = (monKey && monKey[0]) ? monKey : "-";
+    snprintf(msg, sizeof(msg), "MONITORINPUT/1 SYNC_INPUT %s %02X %s|%s",
+             k, port & 0xFF, t, s);
+    broadcast(msg);
+    return TRUE;
+}
+
+BOOL Link_SendSyncMon(const char *monKey, const char *name) {
+    if (!monKey || !monKey[0] || !name || !name[0]) return FALSE;
+    char n[128], msg[256];
+    sanitizeField(name, n, sizeof(n), FALSE);
+    snprintf(msg, sizeof(msg), "MONITORINPUT/1 SYNC_MON %s %s", monKey, n);
+    broadcast(msg);
+    return TRUE;
+}
+
 void Link_SetSelfPort(unsigned int port) { g_selfPort = port & 0xFF; }
 
 // 把算出来的广播目标拼成一行文本，供调试日志用。
@@ -310,7 +343,7 @@ static DWORD WINAPI linkThread(LPVOID param) {
             } else if (l1 > 0) {
                 port = (unsigned int)strtoul(tok1, NULL, 16);
             }
-            if (g_cb) g_cb("RESTORE", fromIp, monKey, port);
+            if (g_cb) g_cb("RESTORE", fromIp, monKey, port, "");
         } else if (strncmp(buf, "MONITORINPUT/1 SWITCH", 21) == 0) {
             // SWITCH <portHex> 或 SWITCH <key|-> <portHex>
             char monKey[64] = "";
@@ -330,7 +363,55 @@ static DWORD WINAPI linkThread(LPVOID param) {
             } else if (l1 > 0) {
                 port = (unsigned int)strtoul(tok1, NULL, 16);
             }
-            if (g_cb) g_cb("SWITCH", fromIp, monKey, port);
+            if (g_cb) g_cb("SWITCH", fromIp, monKey, port, "");
+        } else if (strncmp(buf, "MONITORINPUT/1 SYNC_INPUT", 25) == 0) {
+            // SYNC_INPUT <key|-> <portHex> <title>|<short>
+            char monKey[64] = "";
+            char payload[256] = "";
+            unsigned int port = 0;
+            char *p = buf + 25;
+            while (*p == ' ') p++;
+            char *tok1 = p;
+            while (*p && *p != ' ' && *p != '\r' && *p != '\n') p++;
+            size_t l1 = (size_t)(p - tok1);
+            if (l1 > 0 && l1 < sizeof(monKey) && !(l1 == 1 && tok1[0] == '-')) {
+                memcpy(monKey, tok1, l1);
+                monKey[l1] = 0;
+            }
+            while (*p == ' ') p++;
+            port = (unsigned int)strtoul(p, NULL, 16);
+            while (*p && *p != ' ' && *p != '\r' && *p != '\n') p++;
+            while (*p == ' ') p++;
+            char *pe = p;
+            while (*pe && *pe != '\r' && *pe != '\n') pe++;
+            size_t pl = (size_t)(pe - p);
+            if (pl > 0 && pl < sizeof(payload)) {
+                memcpy(payload, p, pl);
+                payload[pl] = 0;
+            }
+            if (port && payload[0] && g_cb) g_cb("SYNC_INPUT", fromIp, monKey, port, payload);
+        } else if (strncmp(buf, "MONITORINPUT/1 SYNC_MON", 23) == 0) {
+            // SYNC_MON <key> <name>
+            char monKey[64] = "";
+            char payload[128] = "";
+            char *p = buf + 23;
+            while (*p == ' ') p++;
+            char *tok1 = p;
+            while (*p && *p != ' ' && *p != '\r' && *p != '\n') p++;
+            size_t l1 = (size_t)(p - tok1);
+            if (l1 > 0 && l1 < sizeof(monKey) && !(l1 == 1 && tok1[0] == '-')) {
+                memcpy(monKey, tok1, l1);
+                monKey[l1] = 0;
+            }
+            while (*p == ' ') p++;
+            char *pe = p;
+            while (*pe && *pe != '\r' && *pe != '\n') pe++;
+            size_t pl = (size_t)(pe - p);
+            if (pl > 0 && pl < sizeof(payload)) {
+                memcpy(payload, p, pl);
+                payload[pl] = 0;
+            }
+            if (monKey[0] && payload[0] && g_cb) g_cb("SYNC_MON", fromIp, monKey, 0, payload);
         } else if (strncmp(buf, "MONITORINPUT/1 HELLO", 20) == 0) {
             // HELLO <端口> [版本]
             unsigned int port = 0;
@@ -351,7 +432,7 @@ static DWORD WINAPI linkThread(LPVOID param) {
                 g_peerVer[0] = 0;
             }
 
-            if (g_cb) g_cb("HELLO", fromIp, "", port);
+            if (g_cb) g_cb("HELLO", fromIp, "", port, "");
 
             // 回一条，让对方也能记住我（2 秒内只回一次，避免两边互相刷）
             DWORD now = GetTickCount();
