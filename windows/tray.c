@@ -19,7 +19,7 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "1.6.12"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "1.6.13"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -92,6 +92,7 @@ typedef struct {
     WCHAR devName[64];  // \\.\DISPLAYn，显示拓扑操作用
     HMONITOR hmon;
     RECT  rc;
+    BOOL  isHidden;     // TRUE = 已挂起或当前未激活（画面在别的设备上），通过联动代切
 } MON_INFO;
 
 typedef struct {
@@ -181,6 +182,7 @@ static void dbglog(const char *fmt, ...) {
 }
 
 static int itemsFor(int monIdx, INPUT_ITEM **out);   // 前置声明，定义在下面
+static int findMonitorByKey(const WCHAR *key);
 static void saveSelfPort(const WCHAR *key, DWORD port);
 static BOOL loadSelfPort(const WCHAR *key, DWORD *out);
 static void loadConfig(void);
@@ -277,10 +279,40 @@ static void nameMonitors(void) {
 }
 
 static void scanMonitors(void) {
+    WCHAR prevKey[32] = L"";
+    if (g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0]) {
+        wcsncpy(prevKey, g_mons[g_monSel].key, 31);
+        prevKey[31] = 0;
+    }
     g_monTotal = 0;
     EnumDisplayMonitors(NULL, NULL, monScanCB, 0);
     sortMonitors();
+
+    // 把物理已连接但当前未激活/已挂起（画面在 Mac 等对端设备上）的显示器也保留进列表，
+    // 这样在 Windows 上仍能点选它，并通过局域网联动让对端切回 Windows。
+    WCHAR attached[8][32];
+    int an = Disp_ListAttachedKeys(attached, 8);
+    for (int i = 0; i < an && g_monTotal < 8; i++) {
+        if (!attached[i][0] || findMonitorByKey(attached[i]) >= 0) continue;
+        MON_INFO *m = &g_mons[g_monTotal++];
+        ZeroMemory(m, sizeof(*m));
+        wcsncpy(m->key, attached[i], 31);
+        m->key[31] = 0;
+        m->isHidden = TRUE;
+    }
+    if (g_hiddenKey[0] && findMonitorByKey(g_hiddenKey) < 0 && g_monTotal < 8) {
+        MON_INFO *m = &g_mons[g_monTotal++];
+        ZeroMemory(m, sizeof(*m));
+        wcsncpy(m->key, g_hiddenKey, 31);
+        m->key[31] = 0;
+        m->isHidden = TRUE;
+    }
+
     nameMonitors();
+    if (prevKey[0]) {
+        int idx = findMonitorByKey(prevKey);
+        if (idx >= 0) g_monSel = idx;
+    }
     if (g_monSel >= g_monTotal) g_monSel = 0;
 }
 
@@ -324,12 +356,19 @@ static DWORD portByName(int monIdx, const WCHAR *needle) {
     return best;
 }
 
+static int outputTechFor(int monIdx) {
+    if (monIdx < 0 || monIdx >= g_monTotal) return -1;
+    int tech = g_mons[monIdx].devName[0] ? Disp_OutputTech(g_mons[monIdx].devName) : -1;
+    if (tech < 0 && g_mons[monIdx].key[0]) tech = Disp_OutputTechByKey(g_mons[monIdx].key);
+    return tech;
+}
+
 // 这台屏在 Windows 上是插在哪种接口上。
 // 只问系统拓扑，不碰 DDC——所以屏幕被切到别的设备之后照样查得到。
 // 返回 0 表示判断不出来。
 static DWORD techPortHint(int monIdx) {
     if (monIdx < 0 || monIdx >= g_monTotal) return 0;
-    int tech = Disp_OutputTech(g_mons[monIdx].devName);
+    int tech = outputTechFor(monIdx);
     if (tech < 0) return 0;
 
     if (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL ||
@@ -350,7 +389,7 @@ static DWORD techPortHint(int monIdx) {
 //   DP 线却记成 HDMI，或者 HDMI 线却记成 DP / USB-C。
 static BOOL portMatchesTech(int monIdx, DWORD port) {
     if (!port) return FALSE;
-    int tech = Disp_OutputTech(g_mons[monIdx].devName);
+    int tech = outputTechFor(monIdx);
     if (tech < 0) return TRUE;                 // 查不到就不下结论
 
     if (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI)
@@ -364,7 +403,7 @@ static BOOL portMatchesTech(int monIdx, DWORD port) {
     return TRUE;
 }
 
-// 本机接在哪一路输入：配置 self= > 自动识别的注册表值 > 接口类型推断 > [*] 的 self=
+// 本机接在哪一路输入：配置 self= > 自动识别的注册表值 > 接口类型推断 > 挂起记录 > [*] 的 self=
 static DWORD selfPortFor(int monIdx) {
     if (monIdx >= 0 && monIdx < g_monTotal) {
         MON_CFG *c = findCfg(g_mons[monIdx].key);
@@ -381,6 +420,9 @@ static DWORD selfPortFor(int monIdx) {
 
         DWORD hint = techPortHint(monIdx);
         if (hint) return hint;
+
+        if (g_hiddenSelfPort && g_hiddenKey[0] && !_wcsicmp(g_hiddenKey, g_mons[monIdx].key))
+            return g_hiddenSelfPort;
     }
     return g_hasDefSelf ? g_defSelf : 0;
 }
@@ -407,7 +449,7 @@ static BOOL openMonitorAt(int idx) {
     if (g_hMon && g_hMonIdx == idx) return TRUE;
     releaseMonitor();
 
-    if (!pGetVCP || idx < 0 || idx >= g_monTotal) return FALSE;
+    if (!pGetVCP || idx < 0 || idx >= g_monTotal || g_mons[idx].isHidden || !g_mons[idx].hmon) return FALSE;
 
     HMONITOR hm = g_mons[idx].hmon;
     DWORD n = 0;
@@ -507,6 +549,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
 
         DWORD want = 0;
         BOOL didSwitch = FALSE;
+        BOOL didRemoteRestore = FALSE;
         int targetIdx = g_monSel;
         BOOL targetValid = (targetIdx >= 0 && targetIdx < g_monTotal);
 
@@ -519,7 +562,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
                 if (!targetValid) {
                     char kb[64] = "";
                     WideCharToMultiByte(CP_UTF8, 0, pendKey, -1, kb, 63, NULL, NULL);
-                    dbglog("定向切换目标 %s 不在当前活动显示器中，忽略（不误触其它屏）", kb);
+                    dbglog("定向切换目标 %s 不在当前显示器列表中，忽略（不误触其它屏）", kb);
                     pend = -1;
                 }
             }
@@ -541,16 +584,28 @@ static DWORD WINAPI workerProc(LPVOID unused) {
                 Sleep(1300);   // 等显示器切换稳定
                 didSwitch = TRUE;
             } else {
-                dbglog("切换请求 -> 0x%02lX 失败: 显示器 %d(%ls) 无可用 DDC 句柄",
-                       want, targetIdx + 1, g_mons[targetIdx].key);
-                // 本机够不着（显示器现在接在别的设备上），托对端代切（带上型号码）。
+                dbglog("切换请求 -> 0x%02lX: 显示器 %d(%ls) 当前无本地 DDC 句柄（挂起=%d），改走联动代切",
+                       want, targetIdx + 1, g_mons[targetIdx].key, g_mons[targetIdx].isHidden);
+                // 本机够不着（显示器现在接在 Mac 等对端设备上），托对端代切（含切回本机端口）。
                 DWORD selfNow = selfPortFor(targetIdx);
                 BOOL justAsked = (GetTickCount64() - g_lastPeerSwitch) < 5000;
-                if (g_linkOn && !pendRemote && !justAsked && Link_PeerIp()[0] && want != selfNow) {
+                if (g_linkOn && !pendRemote && !justAsked && Link_PeerIp()[0]) {
                     char kb[64] = "";
                     WideCharToMultiByte(CP_UTF8, 0, g_mons[targetIdx].key, -1, kb, 63, NULL, NULL);
                     if (Link_SendSwitch(kb, want))
-                        dbglog("本机够不着，已托对端切 %s 到 0x%02lX", kb[0] ? kb : "-", want);
+                        dbglog("已托对端代切 %s 到 0x%02lX", kb[0] ? kb : "-", want);
+                }
+                // 如果目标是切回本机端口（或恢复一块已挂起的屏），同步把 Windows 桌面拓扑恢复出来
+                if (!pendRemote && ((selfNow && want == selfNow) || (g_mons[targetIdx].isHidden && !selfNow))) {
+                    if (Disp_EnsureExtended()) {
+                        g_hiddenSelfPort = 0;
+                        g_hiddenKey[0] = 0;
+                        didRemoteRestore = TRUE;
+                        dbglog("切回本机端口，已同步恢复 Windows 扩展桌面");
+                        Sleep(800);
+                        releaseMonitor();
+                        scanMonitors();
+                    }
                 }
             }
         }
@@ -577,9 +632,9 @@ static DWORD WINAPI workerProc(LPVOID unused) {
         }
 
         // 切到「不是本机」的端口后，只把目标那一块屏从桌面拓扑里摘掉，绝不波及其它显示器。
-        if (g_autoHide) {
+        if (g_autoHide && !didRemoteRestore) {
             int hideIdx = (pend >= 0 && targetValid) ? targetIdx : g_monSel;
-            if (hideIdx >= 0 && hideIdx < g_monTotal) {
+            if (hideIdx >= 0 && hideIdx < g_monTotal && !g_mons[hideIdx].isHidden) {
                 DWORD self = selfPortFor(hideIdx);
 
                 if (!self && hideIdx == g_monSel) {
@@ -1345,9 +1400,24 @@ static void openConfigFile(void) {
     ShellExecuteW(NULL, L"open", L"notepad.exe", path, NULL, SW_SHOWNORMAL);
 }
 
-// 把之前摘掉的屏幕恢复回来，并重新枚举显示器
+// 把之前摘掉的屏幕恢复回来，并同步托对端切回本机端口
 static void doRestore(void) {
-    BOOL did = Disp_IsHidden() ? Disp_Restore() : Disp_RecoverIfNeeded();
+    if (g_linkOn && Link_PeerIp()[0]) {
+        const WCHAR *tkey = g_hiddenKey[0] ? g_hiddenKey
+                          : ((g_monSel >= 0 && g_monSel < g_monTotal) ? g_mons[g_monSel].key : L"");
+        DWORD tport = g_hiddenSelfPort;
+        if (!tport && tkey[0]) {
+            int ti = findMonitorByKey(tkey);
+            if (ti >= 0) tport = selfPortFor(ti);
+        }
+        if (tport) {
+            char kb[64] = "";
+            if (tkey[0]) WideCharToMultiByte(CP_UTF8, 0, tkey, -1, kb, 63, NULL, NULL);
+            if (Link_SendSwitch(kb, tport))
+                dbglog("恢复屏幕：已通知对端切回 %s -> 0x%02lX", kb[0] ? kb : "-", tport);
+        }
+    }
+    BOOL did = Disp_EnsureExtended();
     g_hiddenSelfPort = 0;
     g_hiddenKey[0] = 0;
     if (did) {
@@ -1369,15 +1439,18 @@ static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey
     if (verb && !strcmp(verb, "HELLO"))
         dbglog("联动：对端版本 %s", Link_PeerVersion());
 
+    // 任何有效报文都顺手更新对端 IP，防止休眠/DHCP 后 IP 变化导致反向代切失联
+    BOOL ipUpdated = FALSE;
+    if (fromIp && fromIp[0] && strcmp(Link_PeerIp(), fromIp) != 0) {
+        Link_SetPeerIp(fromIp);
+        savePeerIp(fromIp);
+        ipUpdated = TRUE;
+        dbglog("联动：已更新对端 IP -> %s", fromIp);
+    }
+
     // ---- 配对：记住对方是谁、接在哪一路 ----
     if (verb && !strcmp(verb, "HELLO")) {
-        BOOL changed = FALSE;
-        if (fromIp && fromIp[0] && strcmp(Link_PeerIp(), fromIp) != 0) {
-            Link_SetPeerIp(fromIp);
-            savePeerIp(fromIp);
-            changed = TRUE;
-            dbglog("联动：已与 %s 配对", fromIp);
-        }
+        BOOL changed = ipUpdated;
         if (port && g_peerSelfPort != port) {
             g_peerSelfPort = port;
             savePeerPort(port);
@@ -1431,7 +1504,9 @@ static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey
         wkey[31] = 0;
     }
 
-    if (!Disp_Pending() && !(verb && !strcmp(verb, "SWITCH"))) return;
+    int matchedIdx = wkey[0] ? findMonitorByKey(wkey) : -1;
+    BOOL hasHiddenTarget = Disp_Pending() || (matchedIdx >= 0 && g_mons[matchedIdx].isHidden);
+    if (!hasHiddenTarget && !(verb && !strcmp(verb, "SWITCH"))) return;
 
     // ---- 对面够不着显示器，托我们切一下 ----
     if (verb && !strcmp(verb, "SWITCH")) {
@@ -1439,9 +1514,8 @@ static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey
         if (!port) return;
 
         if (wkey[0]) {
-            int idx = findMonitorByKey(wkey);
-            if (idx >= 0) {
-                DWORD selfIdx = selfPortFor(idx);
+            if (matchedIdx >= 0 && !g_mons[matchedIdx].isHidden) {
+                DWORD selfIdx = selfPortFor(matchedIdx);
                 if (selfIdx && port == selfIdx) {
                     if (!Disp_Pending()) return;
                 } else {
@@ -1451,13 +1525,13 @@ static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey
                     g_pending = (LONG)port;
                     LeaveCriticalSection(&g_cs);
                     SetEvent(g_evtWork);
-                    dbglog("联动：定向代切 %s 到 0x%02X（显示器 %d）", monKey, port, idx + 1);
+                    dbglog("联动：定向代切 %s 到 0x%02X（显示器 %d）", monKey, port, matchedIdx + 1);
                     return;
                 }
             } else {
-                // 本机当前活动列表里没有这台显示器：只有当它正好是已挂起的那台且切回本机时才恢复，
-                // 其它情况一律忽略，绝不误切另一台显示器！
-                BOOL isHiddenMatch = Disp_Pending() && g_hiddenKey[0] && !_wcsicmp(g_hiddenKey, wkey);
+                // 目标屏当前处于挂起/未激活状态：只有切回本机时才恢复，绝不误切另一台显示器！
+                BOOL isHiddenMatch = (matchedIdx >= 0 && g_mons[matchedIdx].isHidden) ||
+                                     (Disp_Pending() && g_hiddenKey[0] && !_wcsicmp(g_hiddenKey, wkey));
                 if (!isHiddenMatch) {
                     dbglog("联动：本机活动显示器中无 %s，忽略 SWITCH 0x%02X（保护其它显示器）", monKey, port);
                     return;
@@ -1481,20 +1555,23 @@ static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey
         }
     }
 
-    if (!Disp_Pending()) return;
+    if (!hasHiddenTarget) return;
 
-    if (wkey[0] && g_hiddenKey[0] && _wcsicmp(wkey, g_hiddenKey) != 0) {
+    if (wkey[0] && g_hiddenKey[0] && _wcsicmp(wkey, g_hiddenKey) != 0 &&
+        !(matchedIdx >= 0 && g_mons[matchedIdx].isHidden)) {
         dbglog("联动：RESTORE 型号 %s 与已挂起的 %ls 不一致，忽略", monKey, g_hiddenKey);
         return;
     }
 
     // 报文里的目标端口不是本机端口，说明对方切到别的设备去了，别把屏恢复出来
-    if (port && g_hiddenSelfPort && (DWORD)port != g_hiddenSelfPort) {
-        dbglog("联动：目标端口 0x%02X 不是本机 0x%02X，忽略", port, (unsigned)g_hiddenSelfPort);
+    DWORD expectSelf = g_hiddenSelfPort;
+    if (!expectSelf && matchedIdx >= 0) expectSelf = selfPortFor(matchedIdx);
+    if (port && expectSelf && (DWORD)port != expectSelf) {
+        dbglog("联动：目标端口 0x%02X 不是本机 0x%02X，忽略", port, (unsigned)expectSelf);
         return;
     }
 
-    BOOL did = Disp_IsHidden() ? Disp_Restore() : Disp_RecoverIfNeeded();
+    BOOL did = Disp_EnsureExtended();
     if (!did) return;
     g_hiddenSelfPort = 0;
     g_hiddenKey[0] = 0;
@@ -1804,7 +1881,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.12");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.13");
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 
@@ -2110,8 +2187,10 @@ static void showMenu(void) {
         g_hasAnchor = TRUE;
     }
     SetForegroundWindow(g_hwnd);
+    BOOL anyHidden = Disp_IsHidden();
+    for (int i = 0; i < g_monTotal; i++) if (g_mons[i].isHidden) anyHidden = TRUE;
     PopupShow(g_hwnd, pt, mons, mn, g_monSel, items, n, cur, ok,
-              Disp_IsHidden(),
+              anyHidden,
               selfPortFor(g_monSel), g_peerSelfPort);
 }
 

@@ -27,5 +27,14 @@ const WCHAR *Disp_HiddenName(void);
 // 返回 -1 表示查不到。和 DDC 无关，屏幕被切走之后照样能查。
 int Disp_OutputTech(const WCHAR *gdiName);
 
+// 按显示器型号码（如 L"LHC907D"）查接口类型，供未激活/已挂起的显示器使用
+int Disp_OutputTechByKey(const WCHAR *monKey);
+
+// 枚举所有物理已连接（含当前未激活/已挂起）的显示器型号码，去重后写入 outKeys，返回数量
+int Disp_ListAttachedKeys(WCHAR outKeys[][32], int maxKeys);
+
+// 恢复已挂起或被禁用的显示器到扩展桌面（优先用快照，失败或无快照时用 SDC_TOPOLOGY_EXTEND 兜底）
+BOOL Disp_EnsureExtended(void);
+
 // 最近一次 SetDisplayConfig 的返回码（排查挂起失败用）
 LONG Disp_LastError(void);

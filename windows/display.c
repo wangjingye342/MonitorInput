@@ -352,4 +352,99 @@ int Disp_OutputTech(const WCHAR *gdiName) {
     return tech;
 }
 
+// 从 monitorDevicePath 里抠出型号码：
+//   \\?\DISPLAY#LHC907D#5&1234&0&UID4352#{e6f07b5f-...} -> LHC907D
+static void keyFromTargetPath(const WCHAR *path, WCHAR *out, int cap) {
+    out[0] = 0;
+    if (!path || !path[0]) return;
+    const WCHAR *p1 = wcschr(path, L'#');
+    if (!p1) return;
+    p1++;
+    const WCHAR *p2 = wcschr(p1, L'#');
+    size_t len = p2 ? (size_t)(p2 - p1) : wcslen(p1);
+    if (len == 0) return;
+    if (len > (size_t)cap - 1) len = (size_t)cap - 1;
+    wcsncpy(out, p1, len);
+    out[len] = 0;
+}
+
+int Disp_OutputTechByKey(const WCHAR *monKey) {
+    if (!monKey || !monKey[0]) return -1;
+
+    DISPLAYCONFIG_PATH_INFO *paths = NULL;
+    DISPLAYCONFIG_MODE_INFO *modes = NULL;
+    UINT32 nPath = 0, nMode = 0;
+    if (!queryAll(&paths, &nPath, &modes, &nMode)) return -1;
+
+    int tech = -1;
+    for (UINT32 i = 0; i < nPath; i++) {
+        if (!paths[i].targetInfo.targetAvailable) continue;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tn;
+        ZeroMemory(&tn, sizeof(tn));
+        tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tn.header.size = sizeof(tn);
+        tn.header.adapterId = paths[i].targetInfo.adapterId;
+        tn.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&tn.header) == ERROR_SUCCESS) {
+            WCHAR key[32];
+            keyFromTargetPath(tn.monitorDevicePath, key, 32);
+            if (key[0] && _wcsicmp(key, monKey) == 0) {
+                tech = (int)tn.outputTechnology;
+                break;
+            }
+        }
+    }
+
+    free(paths);
+    free(modes);
+    return tech;
+}
+
+int Disp_ListAttachedKeys(WCHAR outKeys[][32], int maxKeys) {
+    if (!outKeys || maxKeys <= 0) return 0;
+
+    DISPLAYCONFIG_PATH_INFO *paths = NULL;
+    DISPLAYCONFIG_MODE_INFO *modes = NULL;
+    UINT32 nPath = 0, nMode = 0;
+    if (!queryAll(&paths, &nPath, &modes, &nMode)) return 0;
+
+    int count = 0;
+    for (UINT32 i = 0; i < nPath && count < maxKeys; i++) {
+        if (!paths[i].targetInfo.targetAvailable) continue;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tn;
+        ZeroMemory(&tn, sizeof(tn));
+        tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tn.header.size = sizeof(tn);
+        tn.header.adapterId = paths[i].targetInfo.adapterId;
+        tn.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&tn.header) != ERROR_SUCCESS) continue;
+
+        WCHAR key[32];
+        keyFromTargetPath(tn.monitorDevicePath, key, 32);
+        if (!key[0]) continue;
+
+        BOOL dup = FALSE;
+        for (int k = 0; k < count; k++) {
+            if (_wcsicmp(outKeys[k], key) == 0) { dup = TRUE; break; }
+        }
+        if (!dup) {
+            wcsncpy(outKeys[count], key, 31);
+            outKeys[count][31] = 0;
+            count++;
+        }
+    }
+
+    free(paths);
+    free(modes);
+    return count;
+}
+
+BOOL Disp_EnsureExtended(void) {
+    if (Disp_IsHidden()) return Disp_Restore();
+    if (Disp_RecoverIfNeeded()) return TRUE;
+    LONG r = SetDisplayConfig(0, NULL, 0, NULL, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+    g_lastErr = r;
+    return (r == ERROR_SUCCESS);
+}
+
 LONG Disp_LastError(void) { return g_lastErr; }

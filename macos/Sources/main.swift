@@ -304,13 +304,18 @@ enum DisplayScanner {
             }
             let i = idx
             idx += 1
-            var key = i < cgList.count ? cgList[i].key : ""
+            // 优先用 IOKit DisplayAttributes 里的 ManufacturerID+ProductID（与 Windows MONITOR\XXXX 严格一致），
+            // 避免 CGDisplayModelNumber 在部分显示器上字节序或哈希不一致导致跨端型号码匹配失败。
+            var key = i < ioKeys.count ? ioKeys[i] : ""
             var did: CGDirectDisplayID? = i < cgList.count ? cgList[i].id : nil
-            if key.isEmpty && i < ioKeys.count {
-                key = ioKeys[i]
+            if !key.isEmpty {
                 if let matched = cgList.first(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame }) {
                     did = matched.id
                 }
+                Store.setLastDisplayKey(key, i)
+            } else if i < cgList.count && !cgList[i].key.isEmpty {
+                key = cgList[i].key
+                Store.setLastDisplayKey(key, i)
             }
             result.append(DDCDisplay(service: av, name: Store.displayName(i), key: key, displayID: did))
         }
@@ -362,6 +367,15 @@ enum Store {
         let t = v.trimmingCharacters(in: .whitespaces)
         if t.isEmpty { ud.removeObject(forKey: monKey(index) + ".name") }
         else { ud.set(t, forKey: monKey(index) + ".name") }
+    }
+
+    /// 最近一次识别到的外接屏型号码（如 "LHC907D"），屏幕切到 Windows 暂时掉线时兜底使用
+    static func lastDisplayKey(_ index: Int) -> String {
+        ud.string(forKey: monKey(index) + ".lastKey") ?? ""
+    }
+    static func setLastDisplayKey(_ v: String, _ index: Int) {
+        guard !v.isEmpty else { return }
+        ud.set(v, forKey: monKey(index) + ".lastKey")
     }
 
     /// 本机接在这块屏的哪一路（用户手动指定）。0 = 自动识别
@@ -2057,7 +2071,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         closePanel()
 
         let target = current
-        let targetKey = target?.key ?? ""
+        let rawKey = target?.key ?? ""
+        let targetKey = rawKey.isEmpty ? Store.lastDisplayKey(currentIndex) : rawKey
         let targetDid = target?.displayID
         let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
         let switchingAway = (selfP == 0 || code != selfP)
@@ -2194,10 +2209,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// 对端托我们切（Windows 那一路的 DDC 断了的时候；多显示器下严格按型号码匹配）
     private func applyRemoteSwitch(_ code: UInt16, key: String) {
+        if displays.isEmpty { displays = DisplayScanner.scan() }
         let matchedIdx: Int?
         if !key.isEmpty {
-            matchedIdx = displays.firstIndex { $0.key.caseInsensitiveCompare(key) == .orderedSame }
-            if matchedIdx == nil {
+            if let hit = displays.firstIndex(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame }) {
+                matchedIdx = hit
+            } else if displays.count == 1 && displays[0].key.isEmpty {
+                matchedIdx = 0
+            } else {
                 Log.w("对端托切 [\(key)] -> 0x\(String(format: "%02X", Int(code)))，但本机未连接该型号显示器，已忽略")
                 return
             }
