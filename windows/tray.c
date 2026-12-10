@@ -19,7 +19,7 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "1.6.11"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "1.6.12"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -31,6 +31,8 @@
 #define WM_ONLINE_CHECK_DONE (WM_APP + 8)   // 联网检查更新完成 (wp=1成功/0失败)
 #define WM_ONLINE_DL_DONE    (WM_APP + 9)   // 联网下载更新完成 (wp=1成功/0失败)
 #define WM_SYNC_APPLY        (WM_APP + 10)  // 收到对端名称同步，切回主线程写配置并刷新
+#define WM_SHOW_EXISTING     (WM_APP + 11)  // 重复点击程序图标时唤醒已有实例并补回托盘图标
+#define TIMER_TRAY_RETRY     1
 
 typedef struct {
     int   isMon;          // 1 = SYNC_MON, 0 = SYNC_INPUT
@@ -138,6 +140,7 @@ static char             g_onlineSkipVer[32] = "";
 
 static HWND   g_hwnd;
 static HICON  g_icon;
+static UINT   g_msgTaskbarCreated = 0;
 static HINSTANCE g_hinst;
 static HANDLE g_evtWork;
 static CRITICAL_SECTION g_cs;
@@ -191,6 +194,8 @@ static void showAbout(void);
 static void openDebugLog(void);
 static void checkUpdateQuietly(void);
 static void promptUpdate(void);
+static BOOL addTrayIcon(void);
+static void ensureTrayIcon(void);
 
 static const WCHAR *labelOf(DWORD code) {
     INPUT_ITEM *its = NULL;
@@ -448,6 +453,7 @@ static BOOL readSelected(DWORD *out) {
 
 // ---------------- 工作线程 ----------------
 static void updateTooltip(void) {
+    if (!g_hwnd) return;
     WCHAR tip[128];
     EnterCriticalSection(&g_cs);
     BOOL ok = g_curOk; DWORD cur = g_cur;
@@ -462,7 +468,14 @@ static void updateTooltip(void) {
     nid.uID = 1;
     nid.uFlags = NIF_TIP;
     wcsncpy(nid.szTip, tip, 127);
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        // 托盘图标丢失（如 Explorer 重启或显示拓扑切换后）时自动补注册
+        if (addTrayIcon()) {
+            KillTimer(g_hwnd, TIMER_TRAY_RETRY);
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+            dbglog("托盘图标丢失，已自动重建");
+        }
+    }
 }
 
 static DWORD WINAPI workerProc(LPVOID unused) {
@@ -723,6 +736,44 @@ static HICON buildIcon(int size) {
     return ic;
 }
 
+static BOOL addTrayIcon(void) {
+    if (!g_hwnd) return FALSE;
+    if (!g_icon) g_icon = buildIcon(32);
+    NOTIFYICONDATAW nid;
+    ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = g_icon;
+    swprintf(nid.szTip, 128, L"%s", APP_TITLE);
+    if (!Shell_NotifyIconW(NIM_ADD, &nid)) return FALSE;
+    nid.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    return TRUE;
+}
+
+static void ensureTrayIcon(void) {
+    if (!g_hwnd) return;
+    if (!g_icon) g_icon = buildIcon(32);
+    NOTIFYICONDATAW nid;
+    ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON;
+    nid.hIcon = g_icon;
+    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        if (addTrayIcon()) {
+            KillTimer(g_hwnd, TIMER_TRAY_RETRY);
+            dbglog("托盘图标已重新注册");
+        } else {
+            SetTimer(g_hwnd, TIMER_TRAY_RETRY, 2000, NULL);
+        }
+    }
+}
+
 static void refreshIcon(void) {
     HICON ni = buildIcon(32);
     if (!ni) return;
@@ -734,7 +785,9 @@ static void refreshIcon(void) {
     nid.uID = 1;
     nid.uFlags = NIF_ICON;
     nid.hIcon = g_icon;
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        addTrayIcon();
+    }
     if (old) DestroyIcon(old);
 }
 
@@ -1751,7 +1804,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.11");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v1.6.12");
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 
@@ -2111,7 +2164,37 @@ static void handleCommand(int id) {
 
 // ---------------- 窗口过程 ----------------
 static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) {
+        // Explorer 重启或任务栏重建后，重新把托盘图标加回去
+        dbglog("收到 TaskbarCreated，重新注册托盘图标");
+        if (addTrayIcon()) {
+            KillTimer(hwnd, TIMER_TRAY_RETRY);
+            updateTooltip();
+        } else {
+            SetTimer(hwnd, TIMER_TRAY_RETRY, 2000, NULL);
+        }
+        return 0;
+    }
+
     switch (msg) {
+    case WM_TIMER:
+        if (wp == TIMER_TRAY_RETRY) {
+            if (addTrayIcon()) {
+                KillTimer(hwnd, TIMER_TRAY_RETRY);
+                updateTooltip();
+                dbglog("定时重试注册托盘图标成功");
+            }
+        }
+        return 0;
+
+    case WM_SHOW_EXISTING:
+        // 后台已运行，用户再次点击软件图标：补回托盘图标并直接弹出切换面板
+        ensureTrayIcon();
+        updateTooltip();
+        g_hasAnchor = FALSE;
+        showMenu();
+        return 0;
+
     case WM_TRAY:
         if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU || LOWORD(lp) == WM_LBUTTONUP) {
             g_hasAnchor = FALSE;   // 用户主动点图标，重新取光标位置作锚点
@@ -2400,7 +2483,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     enableDpi();
 
     HANDLE mutex = CreateMutexW(NULL, TRUE, L"Local\\MonitorInputSwitcher_Instance");
-    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        // 已有实例在后台运行：唤醒它补回托盘图标并直接弹出切换面板
+        HWND existing = FindWindowW(L"MonitorInputSwitcherWnd", NULL);
+        if (existing) {
+            AllowSetForegroundWindow(ASFW_ANY);
+            PostMessageW(existing, WM_SHOW_EXISTING, 0, 0);
+        }
+        CloseHandle(mutex);
+        return 0;
+    }
 
     if (!loadDdc()) {
         MessageBoxW(NULL, L"无法加载 dxva2.dll，系统可能过旧。", APP_TITLE, MB_ICONERROR);
@@ -2414,6 +2506,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     loadConfig();
     nameMonitors();      // 配置里读过 name= 之后再套一次名字（scanMonitors 时配置还没读）
     restoreSelected();
+
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
@@ -2430,19 +2524,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     if (!g_hwnd) return 1;
 
     g_icon = buildIcon(32);
-
-    NOTIFYICONDATAW nid;
-    ZeroMemory(&nid, sizeof(nid));
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = g_hwnd;
-    nid.uID = 1;
-    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = g_icon;
-    swprintf(nid.szTip, 128, L"%s", APP_TITLE);
-    Shell_NotifyIconW(NIM_ADD, &nid);
-    nid.uVersion = NOTIFYICON_VERSION_4;
-    Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    if (!addTrayIcon()) {
+        dbglog("启动时注册托盘图标失败，开启定时重试");
+        SetTimer(g_hwnd, TIMER_TRAY_RETRY, 2000, NULL);
+    }
 
     g_evtWork = CreateEventW(NULL, FALSE, TRUE, NULL);
     CreateThread(NULL, 0, workerProc, NULL, 0, NULL);
