@@ -195,6 +195,7 @@ static void gdiNameOf(const DISPLAYCONFIG_PATH_INFO *p, WCHAR *out, int cap) {
     }
 }
 
+static void keyFromTargetPath(const WCHAR *path, WCHAR *out, int cap);
 BOOL Disp_Hide(const WCHAR *gdiName,const WCHAR *key) {
     if(Disp_Pending())return FALSE;
     if (!gdiName || !gdiName[0]) return FALSE;
@@ -223,7 +224,20 @@ BOOL Disp_Hide(const WCHAR *gdiName,const WCHAR *key) {
     for (UINT32 i = 0; i < g_nOrigActive; i++) {
         WCHAR gdi[64];
         gdiNameOf(&g_origActive[i], gdi, 64);
-        if (gdi[0] && _wcsicmp(gdi, gdiName) == 0) { found = TRUE; continue; }
+        if (gdi[0] && _wcsicmp(gdi,gdiName)==0) {
+            DISPLAYCONFIG_TARGET_DEVICE_NAME tn={0};
+            tn.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            tn.header.size=sizeof tn;
+            tn.header.adapterId=g_origActive[i].targetInfo.adapterId;
+            tn.header.id=g_origActive[i].targetInfo.id;
+            WCHAR actual[32]={0};
+            if(DisplayConfigGetDeviceInfo(&tn.header)==ERROR_SUCCESS)
+                keyFromTargetPath(tn.monitorDevicePath,actual,32);
+            if(found || (key[0] && _wcsicmp(actual,key))) {
+                free(paths);free(modes);freeSnapshot();return FALSE;
+            }
+            found=TRUE;continue;
+        }
         keep[nKeep++] = g_origActive[i];
     }
     if (!found || !nKeep) {

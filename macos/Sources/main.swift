@@ -599,7 +599,7 @@ enum Link {
         return out
     }
 
-    /// 发一份报文：各网段定向广播 + 受限广播 + 已配对的对端单播 + 回环
+    /// Only fresh authenticated HELLO messages imply reachability.
     static var online: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
         return Store.linkEnabled && !Store.shared.isEmpty && lastSeen > 0 && Date().timeIntervalSince1970 - lastSeen < 16
@@ -619,7 +619,7 @@ enum Link {
         guard mi_pack(Store.code, Store.shared, msg, &packet) != 0 else { return false }
         let data = Data(String(cString: packet).utf8)
         lastSent = msg
-        Log.w("→ \(msg)")
+        if !discovery { Log.w("→ \(msg)") }
         let p = port
 
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
@@ -850,7 +850,7 @@ enum Link {
                 if ip.isEmpty || isSelf(ip) { continue }
 
                 lastRecv = "\(ip) \(text)"
-                Log.w("← \(ip) \(text)")
+                if !text.hasPrefix("MONITORINPUT/2 HELLO ") { Log.w("← \(ip) \(text)") }
 
                 if text.hasPrefix("MONITORINPUT/2 HELLO") {
                     // HELLO <端口> [版本]
@@ -1540,7 +1540,7 @@ final class PanelView: NSView {
              size: 10.5, weight: .regular, color: theme.textTertiary)
 
         // 右侧显示配对状态
-        let status = model.peerIp.isEmpty ? "未联机" : "已联机 · \(model.peerIp)"
+        let status = !Store.linkEnabled ? "联动已关闭" : (Store.selectedKey != Store.shared || Store.shared.isEmpty ? "本机独用" : (model.peerIp.isEmpty ? "离线" : "已联机 · \(model.peerIp)"))
         text(status,
              in: NSRect(x: x + 32, y: legendRect.minY, width: legendRect.maxX - (x + 32), height: legendRect.height),
              size: 10.5, weight: .regular, color: theme.textTertiary, align: .right)
@@ -1771,6 +1771,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     /// 是我们自己把外接屏镜像掉的（仅用户主动切走且开了 collapseDesktop 时）。
+    private var manuallyExtended = false
     private var autoMirrored = false
     /// 区分程序自己改镜像与用户在系统设置里手动改布局
     private var applyingMirror = false
@@ -1842,6 +1843,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard !self.applyingMirror else { return }
             if self.autoMirrored {
                 self.autoMirrored = false
+                self.manuallyExtended = true
                 Log.w("检测到用户手动调整了显示布局，停止自动还原/镜像")
             }
         }
@@ -2067,7 +2069,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if idx == self.sharedIndex {
                     self.updateSharedPort()
                     Link.localActive = code != nil && code == Link.sharedPort
-                    if self.displays.count == 1 && code == nil && self.darkTicks >= 1 && Link.online && Link.peerActive &&
+                    if Link.localActive { self.manuallyExtended = false }
+                    if !self.manuallyExtended && self.displays.count == 1 && code == nil && self.darkTicks >= 1 && Link.online && Link.peerActive &&
                         self.pendingTarget == nil && Link.peerPort != 0 && Link.peerPort != Link.sharedPort,
                         let did = d.displayID {
                         self.mirrorNow(target: did)
@@ -2091,6 +2094,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func toggleMirrorManual() {
         let targetOn = !DisplayMirror.isMirrored(target: current?.displayID)
         if setMirror(targetOn) {
+            manuallyExtended = !targetOn
             autoMirrored = false
             Log.w(targetOn ? "手动收拢外接屏到内建屏" : "手动恢复扩展桌面")
             if let v = panelView {
@@ -2198,7 +2202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// 切完之后盯住 DDC，一旦读不到或已切到非本机端口，就把该外接屏收拢回内建屏（一次性，不重试）。
+    /// Called after peer confirmation and repeated local read failures.
     private func mirrorNow(target: CGDirectDisplayID? = nil) {
         guard Store.collapseDesktop else { return }
         let did = target ?? current?.displayID
@@ -2213,7 +2217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// 对端托我们切（Windows 那一路的 DDC 断了的时候；多显示器下严格按型号码匹配）
+    /// Only a uniquely bound display can accept a remote write.
     private func applyRemoteSwitch(_ code: UInt16, key: String) {
         guard !key.isEmpty, key == Store.shared, Store.linkEnabled else { return }
         displays = DisplayScanner.scan()

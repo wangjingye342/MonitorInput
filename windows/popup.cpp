@@ -126,8 +126,7 @@ static DWORD     g_peerCode = 0;       // 配对设备的端口，标空心点
 static int       g_monSel = 0;
 static int       g_monHover = -1;
 static RectF     g_chipRc[4];
-static BOOL      g_panelW = PANEL_W + (g_segCount>4 ? (g_segCount-4)*65 : 0);
-    g_showMons = FALSE;   // 本帧是否真的画了显示器选择条
+static BOOL      g_showMons = FALSE;   // 本帧是否真的画了显示器选择条
 
 static HWND  g_popup = NULL;
 static HWND  g_owner = NULL;

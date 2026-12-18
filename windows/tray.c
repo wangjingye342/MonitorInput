@@ -165,7 +165,7 @@ static int   g_darkTicks = 0;      // 连续几次读不到（判断"用户按�
 
 static WCHAR sharedKey[32];
 static char pairingCode[21];
-static volatile LONG peerActive, restoreRequest;
+static volatile LONG peerActive, restoreRequest, pauseHide;
 static volatile LONG awaiting, awaitingAt;
 static WCHAR popupKey[32];
 static DWORD popupCodes[8];
@@ -467,7 +467,7 @@ static BOOL openMonitorAt(int idx) {
 
     HMONITOR hm = g_mons[idx].hmon;
     DWORD n = 0;
-    if (!pGetNumMons(hm, &n) || n == 0) return FALSE;
+    if (!pGetNumMons(hm, &n) || n != 1) return FALSE;
 
     PHYSICAL_MONITOR tmp[8];
     DWORD cnt = n > 8 ? 8 : n;
@@ -627,7 +627,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
             }
         }
 
-        if (pend >= 0 && targetValid) {
+        if (pend >= 0 && targetValid && pendKey[0]) {
             EnterCriticalSection(&g_cs);
             if (g_curOk && targetIdx == g_monSel) {
                 g_prev = g_cur; g_hasPrev = TRUE;
@@ -690,43 +690,48 @@ static DWORD WINAPI workerProc(LPVOID unused) {
             }
         }
 
-        // 切到「不是本机」的端口后，只把目标那一块屏从桌面拓扑里摘掉，绝不波及其它显示器。
-        if(ok || !sharedAt(reading))g_darkTicks=0;
-        else if(g_darkTicks<100)g_darkTicks++;
-        // Two independent observations are required before removing a path.
-        // A working peer must report its own port, and this machine must lose DDC.
-        BOOL confirmedAway = reading>=0 && reading<g_monTotal && !ok && !didSwitch && reading==targetIdx && g_darkTicks>=2 &&
-            peerActive && g_peerSelfPort && !awaiting && !g_mons[reading].isHidden;
-        if(confirmedAway && g_autoHide && sharedAt(targetIdx) && Link_Online() &&
-           !Disp_Pending()) {
-            DWORD self=selfPortFor(targetIdx);
-            WCHAR dev[64];
-            wcscpy(dev,g_mons[targetIdx].devName);
-            if(self && self!=g_peerSelfPort && dev[0]) {
+        // Probe the binding independently, even while the user views a private screen.
+        int si=uniqueMonitor(sharedKey);
+        BOOL accessible=FALSE;
+        DWORD input=0;
+        if(si>=0 && g_linkOn) {
+            if(reading==si) {accessible=ok;input=cur;}
+            else if(!g_mons[si].isHidden && openMonitorAt(si)) {
+                DWORD type=0,maxv=0;
+                accessible=pGetVCP(g_hMon,0x60,&type,&input,&maxv);
                 releaseMonitor();
-                if(Disp_Hide(dev,pendKey)) {
-                    wcscpy(g_hiddenKey,pendKey);
-                    g_hiddenSelfPort=self;
+            }
+            DWORD local=selfPortFor(si);
+            if(accessible && !didSwitch && knownInput(si,input) && !local) {
+                saveSelfPort(g_mons[si].key,input);
+                local=input;
+            }
+            Link_SetSelfPort(local);
+            Link_SetActive(accessible && local && input==local);
+            if(accessible && input==local)InterlockedExchange(&pauseHide,0);
+            if(accessible && input && input==(DWORD)awaiting) {
+                InterlockedExchange(&awaiting,0);
+                notice(L"已确认共享屏切回本机。");
+            }
+            if(accessible || !Link_Online() || !peerActive || !g_peerSelfPort || awaiting || pauseHide)
+                g_darkTicks=0;
+            else if(g_darkTicks<100)g_darkTicks++;
+            if(g_monTotal>1 && g_darkTicks>=2 && !didSwitch && !g_mons[si].isHidden && g_autoHide &&
+               local && local!=g_peerSelfPort && !Disp_Pending()) {
+                WCHAR dev[64],key[32];
+                wcscpy(dev,g_mons[si].devName);
+                wcscpy(key,g_mons[si].key);
+                releaseMonitor();
+                if(dev[0] && sharedAt(si) && Disp_Hide(dev,key)) {
+                    wcscpy(g_hiddenKey,key);
+                    g_hiddenSelfPort=local;
                     scanMonitors();
                     ok=FALSE;
                 }
             }
-        }
-        int si=uniqueMonitor(sharedKey);
-        if(si>=0 && g_linkOn) {
-            DWORD local=selfPortFor(si);
-            Link_SetSelfPort(local);
-            if(reading==si) Link_SetActive(ok && local && cur==local);
-            else if(!g_mons[si].isHidden && openMonitorAt(si)) {
-                DWORD type=0,port=0,maxv=0;
-                BOOL valid=pGetVCP(g_hMon,0x60,&type,&port,&maxv);
-                Link_SetActive(valid && local && port==local);
-                releaseMonitor();
-            } else Link_SetActive(FALSE);
-            if(ok && reading==si && cur && cur==(DWORD)awaiting) {
-                InterlockedExchange(&awaiting,0);
-                notice(L"已确认共享屏切回本机。");
-            }
+        } else {
+            g_darkTicks=0;
+            Link_SetActive(FALSE);
         }
 
         EnterCriticalSection(&g_cs);
@@ -1487,7 +1492,7 @@ static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey
     int idx=uniqueMonitor(wkey);
     if(idx<0)return;
     if (verb && (!strcmp(verb, "SYNC_INPUT") || !strcmp(verb, "SYNC_MON"))) {
-        if (!payload || !payload[0]) return;
+        if (!payload || !payload[0] || (!strcmp(verb,"SYNC_INPUT") && !knownInput(idx,port))) return;
         SYNC_OP op;
         ZeroMemory(&op, sizeof(op));
         op.isMon = !strcmp(verb, "SYNC_MON");
@@ -1916,6 +1921,7 @@ static void onSettingsAction(int id, int index) {
             MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
                         APP_TITLE, MB_ICONWARNING);
         loadConfig();
+        SetEvent(g_evtWork);
         refreshSettings();
         return;
     }
@@ -2191,6 +2197,7 @@ static void handleCommand(int id) {
         int idx = id - ID_MON_BASE;
         if (idx != g_monSel) {
             g_monSel = idx;
+            g_curOk=FALSE;
             saveSelected();
             InterlockedExchange(&g_rescan, 1);
             g_reopen = TRUE;         // 读完新显示器状态后自动再弹一次面板
@@ -2215,6 +2222,7 @@ static void handleCommand(int id) {
         InterlockedExchange(&g_rescan, 1);
         SetEvent(g_evtWork);
     } else if (id == ID_RESTORE) {
+        InterlockedExchange(&pauseHide,1);
         doRestore();
     } else if (id >= ID_RENAME_BASE && id < ID_RENAME_BASE + n) {
         // 右键滑块上的端口，直接改名
@@ -2602,6 +2610,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
             }
             if(hidden>=0)wcscpy(g_hiddenKey,g_mons[hidden].key);
         }
+    }
+    if(g_hiddenKey[0]) {
+        int idx=uniqueMonitor(g_hiddenKey);
+        if(idx>=0 && !g_mons[idx].isHidden){Disp_Forget();g_hiddenKey[0]=0;}
     }
     scanMonitors();
     restoreSelected();
