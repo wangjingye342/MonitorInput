@@ -571,6 +571,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
     for (;;) {
         WaitForSingleObject(g_evtWork, 4000);
         if(InterlockedExchange(&restoreRequest,0)) {
+            g_darkTicks=0;InterlockedExchange(&peerActive,0);
             releaseMonitor();
             if(Disp_Restore() || Disp_RecoverIfNeeded()) {
                 g_hiddenSelfPort=0;
@@ -584,6 +585,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
         }
 
         if (InterlockedExchange(&g_rescan, 0)) {
+            g_darkTicks=0;
             releaseMonitor();
             scanMonitors();
             Link_SetActive(FALSE);
@@ -642,7 +644,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
             if(openMonitorAt(targetIdx)) {
                 DWORD before=0,maximum=0,type=0;
                 if(pGetVCP(g_hMon,0x60,&type,&before,&maximum) && before && before!=want) {
-                    if(!self && knownInput(targetIdx,before)) {
+                    if(knownInput(targetIdx,before) && !(findCfg(pendKey) && findCfg(pendKey)->hasSelf)) {
                         self=before;
                         saveSelfPort(pendKey,self);
                     }
@@ -659,7 +661,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
                     }
                 }
             } else if(!pendRemote) {
-                if(shared && Link_SendSwitch(kb,want)) {
+                if(shared && (!self || want==self) && Link_SendSwitch(kb,want)) {
                     InterlockedExchange(&awaitingAt,(LONG)GetTickCount());
                     InterlockedExchange(&awaiting,want);
                 } else notice(L"无法读取此屏。请检查共享屏、配对码及对端在线状态。");
@@ -689,13 +691,18 @@ static DWORD WINAPI workerProc(LPVOID unused) {
         }
 
         // 切到「不是本机」的端口后，只把目标那一块屏从桌面拓扑里摘掉，绝不波及其它显示器。
-        if(ok)g_darkTicks=0;
+        if(ok || !sharedAt(reading))g_darkTicks=0;
         else if(g_darkTicks<100)g_darkTicks++;
-        if(didSwitch && g_autoHide && sharedAt(targetIdx) && !Disp_Pending()) {
+        // Two independent observations are required before removing a path.
+        // A working peer must report its own port, and this machine must lose DDC.
+        BOOL confirmedAway = reading>=0 && reading<g_monTotal && !ok && !didSwitch && reading==targetIdx && g_darkTicks>=2 &&
+            peerActive && g_peerSelfPort && !awaiting && !g_mons[reading].isHidden;
+        if(confirmedAway && g_autoHide && sharedAt(targetIdx) && Link_Online() &&
+           !Disp_Pending()) {
             DWORD self=selfPortFor(targetIdx);
             WCHAR dev[64];
             wcscpy(dev,g_mons[targetIdx].devName);
-            if(self && self!=want && dev[0]) {
+            if(self && self!=g_peerSelfPort && dev[0]) {
                 releaseMonitor();
                 if(Disp_Hide(dev,pendKey)) {
                     wcscpy(g_hiddenKey,pendKey);
@@ -710,6 +717,12 @@ static DWORD WINAPI workerProc(LPVOID unused) {
             DWORD local=selfPortFor(si);
             Link_SetSelfPort(local);
             if(reading==si) Link_SetActive(ok && local && cur==local);
+            else if(!g_mons[si].isHidden && openMonitorAt(si)) {
+                DWORD type=0,port=0,maxv=0;
+                BOOL valid=pGetVCP(g_hMon,0x60,&type,&port,&maxv);
+                Link_SetActive(valid && local && port==local);
+                releaseMonitor();
+            } else Link_SetActive(FALSE);
             if(ok && reading==si && cur && cur==(DWORD)awaiting) {
                 InterlockedExchange(&awaiting,0);
                 notice(L"已确认共享屏切回本机。");
@@ -901,7 +914,8 @@ static void setAutostart(BOOL on) {
 static const char *STD_BODY =
     "0F=DisplayPort|DP\r\n"
     "11=HDMI 1|HDMI1\r\n"
-    "12=HDMI 2|HDMI2\r\n";
+    "12=HDMI 2|HDMI2\r\n"
+    "10=DisplayPort 2|DP2\r\n";
 
 // 实测过的机型，覆盖标准值
 static const struct { const WCHAR *key; const char *body; } g_known[] = {
@@ -926,7 +940,8 @@ static BOOL parseItemLine(const char *k, const char *v, INPUT_ITEM *dst) {
     if (!k || !v || !v[0]) return FALSE;
     char *endp = NULL;
     unsigned long code = strtoul(k, &endp, 16);
-    if (!endp || endp == k || code > 0xFF) return FALSE;
+    if (!endp || *endp || endp == k || !code || code > 0xFF) return FALSE;
+    ZeroMemory(dst,sizeof *dst);
 
     char buf[128];
     strncpy(buf, v, 127);
@@ -1274,7 +1289,11 @@ static BOOL iniReplace(INIBUF *b, int from, int to, const char *text) {
 // 把段里以 prefix 开头的行整行换成 newLine；段里没有就插在段头后面
 static BOOL iniSetInSection(INIBUF *b, const char *key, const char *prefix, const char *newLine) {
     int s, e;
-    if (!iniFindSection(b, key, &s, &e)) return FALSE;
+    if (!iniFindSection(b, key, &s, &e)) {
+        char section[512];
+        snprintf(section,sizeof section,"\r\n[%s]\r\n%s\r\n%s",key,newLine,bodyFor(key));
+        return iniReplace(b,b->len,b->len,section);
+    }
     int plen = (int)strlen(prefix);
     int pos = s;
     while (pos < e) {
@@ -1324,6 +1343,11 @@ static BOOL cfgSetItemFull(const WCHAR *key, const INPUT_ITEM *items, int n,
     BOOL ok = FALSE;
 
     int s, e;
+    if(!iniFindSection(&b,k,&s,&e)){
+        char section[512];
+        snprintf(section,sizeof section,"\r\n[%s]\r\n%s",k,bodyFor(k));
+        if(!iniReplace(&b,b.len,b.len,section)){iniFree(&b);return FALSE;}
+    }
     if (iniFindSection(&b, k, &s, &e)) {
         BOOL hit = FALSE;
         int pos = s;
@@ -1338,7 +1362,7 @@ static BOOL cfgSetItemFull(const WCHAR *key, const INPUT_ITEM *items, int n,
             pos = iniNextLine(b.data, b.len, pos);
         }
         if (!hit) {
-            if (items && n > 0) {
+            if (items && n > 0 && e == s) {
                 char block[1536];
                 block[0] = 0;
                 int cnt = 0;
@@ -1441,7 +1465,7 @@ static void openConfigFile(void) {
     ShellExecuteW(NULL, L"open", L"notepad.exe", path, NULL, SW_SHOWNORMAL);
 }
 
-// 把之前摘掉的屏幕恢复回来，并同步托对端切回本机端口
+// 手动应急恢复，不触发远端写入。
 static void doRestore(void) {
     // Explicit local recovery remains available without a peer.
     InterlockedExchange(&restoreRequest,1);
@@ -1502,10 +1526,10 @@ static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey
     if(!knownInput(idx,port))return;
     DWORD self=selfPortFor(idx);
     if(!strcmp(verb,"RESTORE")) {
-        if(self && port==self && Disp_Pending() && !_wcsicmp(g_hiddenKey,wkey))doRestore();
+        if(((self && port==self) || (!self && awaiting==(LONG)port)) && Disp_Pending() && !_wcsicmp(g_hiddenKey,wkey))doRestore();
         return;
     }
-    if(strcmp(verb,"SWITCH") || g_mons[idx].isHidden || (self && port==self))return;
+    if(strcmp(verb,"SWITCH") || (Link_Online() && g_peerSelfPort && port!=g_peerSelfPort) || g_mons[idx].isHidden || (self && port==self))return;
     EnterCriticalSection(&g_cs);
     if(g_pending<0) {
         wcscpy(g_pendingKey,wkey);
@@ -2561,13 +2585,24 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     }
 
     InitializeCriticalSection(&g_cs);
-    // 上次挂起后没恢复（崩溃 / 被强杀 / 重启），这里先补上
+    // Keep the snapshot until a matching restore or explicit local recovery.
     scanMonitors();      // 先枚举显示器，默认配置文件才能按实际设备生成
     loadConfig();
     nameMonitors();      // 配置里读过 name= 之后再套一次名字（scanMonitors 时配置还没读）
     restoreSelected();
     loadOptions();
-    if(Disp_Pending()) Disp_ReadHiddenKey(g_hiddenKey);
+    if(Disp_Pending()) {
+        Disp_ReadHiddenKey(g_hiddenKey);
+        // A 1.6 snapshot did not save its model. Only migrate unambiguous layouts.
+        if(!g_hiddenKey[0]){
+            int hidden=-1;
+            for(int i=0;i<g_monTotal;i++) if(g_mons[i].isHidden) {
+                if(hidden>=0){hidden=-1;break;}
+                hidden=i;
+            }
+            if(hidden>=0)wcscpy(g_hiddenKey,g_mons[hidden].key);
+        }
+    }
     scanMonitors();
     restoreSelected();
 

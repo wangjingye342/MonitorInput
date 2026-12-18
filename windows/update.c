@@ -157,7 +157,8 @@ BOOL Update_CheckOnline(const char *currentVersion, UpdateOnlineInfo *out) {
 
     while (ok) {
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
+        if (!WinHttpQueryDataAvailable(hReq, &avail)) { ok = FALSE; break; }
+        if (!avail) break;
         if (total + avail + 1 > cap) {
             if (cap >= 512 * 1024) break;
             cap *= 2;
@@ -312,7 +313,8 @@ BOOL Update_Download(const UpdateOnlineInfo *info, WCHAR *outPath, int cap) {
     BYTE buf[32768];
     while (ok) {
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
+        if (!WinHttpQueryDataAvailable(hReq, &avail)) { ok = FALSE; break; }
+        if (!avail) break;
         while (avail > 0) {
             DWORD chunk = avail > sizeof(buf) ? sizeof(buf) : avail;
             DWORD rd = 0;

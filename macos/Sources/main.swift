@@ -1743,7 +1743,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var pendingSince = Date.distantPast
     private var sharedIndex: Int? {
         let matches = displays.indices.filter { displays[$0].key == Store.shared }
-        guard !Store.shared.isEmpty, matches.count == 1 else { return nil }
+        guard !Store.shared.isEmpty, displays.count == 1, matches.count == 1 else { return nil }
         return matches[0]
     }
     private var linkedSelection: Bool {
@@ -1751,6 +1751,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     private func updateSharedPort() {
         Link.sharedPort = sharedIndex.map { Store.effectiveSelfPort($0) } ?? 0
+        if displays.count > 1 { Link.localActive = false }
     }
     private func status(_ text: String) {
         Log.w(text)
@@ -2066,6 +2067,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if idx == self.sharedIndex {
                     self.updateSharedPort()
                     Link.localActive = code != nil && code == Link.sharedPort
+                    if self.displays.count == 1 && code == nil && self.darkTicks >= 1 && Link.online && Link.peerActive &&
+                        self.pendingTarget == nil && Link.peerPort != 0 && Link.peerPort != Link.sharedPort,
+                        let did = d.displayID {
+                        self.mirrorNow(target: did)
+                    }
                 }
                 self.syncMirror(ddcOK: code != nil, currentCode: code)
                 if let v = self.panelView {
@@ -2105,10 +2111,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !switching else { return }
         let key = target?.key ?? Store.shared
         let shared = !key.isEmpty && key == Store.shared && Store.linkEnabled
-        if remote && (!shared || sharedIndex == nil) { return }
+        if remote && (!shared || sharedIndex == nil || displays.count != 1) { return }
+        if shared && displays.count > 1 {
+            status("多个外接屏无法可靠匹配 DDC，已暂停联动")
+            return
+        }
         let idx = target.flatMap { t in displays.firstIndex { $0 === t } }
         let local = idx.map { Store.effectiveSelfPort($0) } ?? 0
-        if remote && local == code { return }
+        if remote && (local == code || (Link.online && Link.peerPort != 0 && code != Link.peerPort)) { return }
         switching = true
         ddcQueue.async { [weak self] in
             let result = target?.switchInput(code) ?? .unreachable
@@ -2118,7 +2128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 switch result {
                 case .unreachable:
                     if !remote {
-                        if shared && Link.requestSwitch(code: code,key: key) {
+                        if shared && (local == 0 || code == local) && Link.requestSwitch(code: code,key: key) {
                             self.pendingTarget = code
                             self.pendingSince = Date()
                             self.status("已请求对端切换")
@@ -2133,9 +2143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     if shared {
                         Link.localActive = false
                         Link.announceRestore(code: code,key: key)
-                        if local != 0 && code != local, let did = target?.displayID {
-                            self.mirrorNow(target: did)
-                        }
+
                     }
                 }
                 self.displays = DisplayScanner.scan()
@@ -2153,6 +2161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func tick() {
         if displays.isEmpty || autoMirrored { displays = DisplayScanner.scan() }
+        if currentIndex != sharedIndex { Link.localActive = false }
         if pendingTarget != nil && Date().timeIntervalSince(pendingSince) > 15 {
             pendingTarget = nil
             status("未确认切换，请检查对端及输入源")
@@ -2176,7 +2185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// 轮询阶段只负责「把之前收拢的屏在画面切回本机时还原回来」，绝不主动触发镜像。
     private func syncMirror(ddcOK: Bool, currentCode: UInt16?) {
         if ddcOK { darkTicks = 0 } else { darkTicks += 1 }
-        guard autoMirrored, DisplayMirror.external != nil else { return }
+        guard autoMirrored, currentIndex == sharedIndex, DisplayMirror.external != nil else { return }
 
         let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
         let isOnMac = ddcOK && (selfP == 0 || currentCode == selfP)

@@ -97,7 +97,9 @@ jobs:
       - name: Test shared protocol
         run: |
           gcc tests/wire.c shared/wire.c -lbcrypt -o wire-test.exe
-          python tests/check_wire.py ./wire-test.exe
+      - name: Check Windows HMAC compatibility
+        shell: pwsh
+        run: python tests/check_wire.py ./wire-test.exe
 
       - name: Build
         run: |

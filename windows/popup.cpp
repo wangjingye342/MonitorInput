@@ -113,7 +113,7 @@ static Row   g_rows[16];
 static int   g_rowCount = 0;
 static int   g_hoverRow = -1;
 
-static PopupItem g_segs[4];
+static PopupItem g_segs[8];
 static int       g_segCount = 0;
 static WCHAR     g_curName[64] = L"输入未知";
 
@@ -126,7 +126,8 @@ static DWORD     g_peerCode = 0;       // 配对设备的端口，标空心点
 static int       g_monSel = 0;
 static int       g_monHover = -1;
 static RectF     g_chipRc[4];
-static BOOL      g_showMons = FALSE;   // 本帧是否真的画了显示器选择条
+static BOOL      g_panelW = PANEL_W + (g_segCount>4 ? (g_segCount-4)*65 : 0);
+    g_showMons = FALSE;   // 本帧是否真的画了显示器选择条
 
 static HWND  g_popup = NULL;
 static HWND  g_owner = NULL;
@@ -231,6 +232,7 @@ static void BuildRows(void) {
 }
 
 static void Layout(void) {
+    g_panelW = PANEL_W + (g_segCount>4 ? (g_segCount-4)*65 : 0);
     g_showMons = FALSE;
     for (int k = 0; k < 4; k++) g_chipRc[k] = RectF(0, 0, 0, 0);
     float y = (float)PAD_V;
@@ -244,7 +246,7 @@ static void Layout(void) {
                 : (float)ROW_H;
         r->rc.X = (float)PAD_V + 3;
         r->rc.Y = y;
-        r->rc.Width = (float)PANEL_W - (PAD_V + 3) * 2;
+        r->rc.Width = (float)g_panelW - (PAD_V + 3) * 2;
         r->rc.Height = h;
         y += h;
         if (r->kind == RK_MONS && g_monCount > 0) {
@@ -263,7 +265,6 @@ static void Layout(void) {
         }
     }
     g_panelH = (int)(y + PAD_V);
-    g_panelW = PANEL_W;
 }
 
 // ---------------- 绘制 ----------------
@@ -657,7 +658,7 @@ static LRESULT CALLBACK popupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (wp == VK_LEFT || wp == VK_RIGHT) {
             int n = g_segCount;
             if (n > 0) {
-                int s = (g_selSeg >= 0) ? g_selSeg : 0;
+                int s = (g_selSeg >= 0) ? g_selSeg : (wp == VK_RIGHT ? -1 : 0);
                 s += (wp == VK_RIGHT) ? 1 : -1;
                 if (s < 0) s = n - 1;
                 if (s >= n) s = 0;
@@ -728,7 +729,7 @@ extern "C" void PopupShow(HWND owner, POINT pt,
     for (int i = 0; i < g_monCount; i++) g_mons[i] = mons[i];
     g_monSel = (monSel >= 0 && monSel < g_monCount) ? monSel : 0;
 
-    g_segCount = itemCount > 4 ? 4 : itemCount;
+    g_segCount = itemCount > 8 ? 8 : itemCount;
     for (int i = 0; i < g_segCount; i++) g_segs[i] = items[i];
 
     g_selSeg = -1;
