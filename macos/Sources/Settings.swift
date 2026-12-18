@@ -463,7 +463,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 let s = shortField.stringValue
                 Store.setInput(selCode, title: v, short: s)
                 if let self {
-                    Link.sendSyncInput(code: selCode, title: v, short: s, key: self.displayKey(0))
+                    Link.sendSyncInput(code: selCode, title: v, short: s, key: Store.selectedKey)
                     self.onChanged()
                 }
             }
@@ -471,7 +471,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 let t = nameField.stringValue
                 Store.setInput(selCode, title: t, short: v)
                 if let self {
-                    Link.sendSyncInput(code: selCode, title: t, short: v, key: self.displayKey(0))
+                    Link.sendSyncInput(code: selCode, title: t, short: v, key: Store.selectedKey)
                     self.onChanged()
                 }
             }
@@ -496,14 +496,41 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let enableToggle = ClosureToggle(on: Store.linkEnabled)
         enableToggle.onToggle = { [weak self] on in
             Store.linkEnabled = on
+            Link.reset()
             self?.updatePeerUI()
             self?.onChanged()
         }
         card.addRow(makeSettingRow(
             title: "启用局域网联动",
-            subtitle: "显示器在 Windows 那一路时，Mac 可通过局域网委托 Windows 代切输入源，切回时自动恢复画面。",
+            subtitle: "两台电脑选择同一台共享显示器，并使用相同的配对码。支持 Windows 和 Mac 任意组合。",
             control: enableToggle
         ))
+
+        var keys = (0..<displayCount()).map { self.displayKey($0) }.filter { !$0.isEmpty }
+        let all = keys
+        keys = keys.filter { k in all.filter { $0 == k }.count == 1 }
+        if !Store.shared.isEmpty && !all.contains(Store.shared) { keys.append(Store.shared) }
+        let choices = [""] + keys
+        let names = choices.map { key -> String in
+            if key.isEmpty { return "不共享" }
+            if let i = (0..<displayCount()).first(where: { self.displayKey($0) == key }) {
+                return Store.displayName(i) + " · " + key
+            }
+            return key + "（未连接）"
+        }
+        let select = ClosurePopUp(items: names, selected: choices.firstIndex(of: Store.shared) ?? 0)
+        select.onSelect = { [weak self] i in
+            guard choices.indices.contains(i) else { return }
+            Store.shared = choices[i]
+            Link.reset()
+            self?.onChanged()
+            self?.updatePeerUI()
+        }
+        card.addRow(makeSettingRow(title: "共享显示器", control: select))
+        let edit = NSButton(title: "查看或输入对端的码",target: self,action: #selector(editCode))
+        card.addRow(makeSettingRow(title: "配对码", control: edit))
+        let reset = NSButton(title: "更换配对码",target: self,action: #selector(resetCode))
+        card.addRow(makeSettingRow(title: "解除配对", control: reset))
 
         let dot = StatusDotView(color: .systemGray)
         peerDot = dot
@@ -534,7 +561,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addrLbl.isSelectable = true
         card.addRow(makeSettingRow(
             title: "本机地址与端口",
-            subtitle: "两台电脑需处于同一局域网（IP 前三段一致），滑块上实心点 = 本机、空心点 = 对端。",
+            subtitle: "两台电脑需处于同一局域网，滑块上实心点 = 本机、空心点 = 对端。",
             control: addrLbl
         ))
 
@@ -762,14 +789,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             peerDot?.color = .systemGray
             peerLabel?.stringValue = "已关闭"
             peerLabel?.textColor = .secondaryLabelColor
-            peerDetailLabel?.stringValue = "开启后可与 Windows 互切"
+            peerDetailLabel?.stringValue = "开启后可与对端互切"
             return
         }
-        if Link.peerIp.isEmpty {
+        if !Link.online {
             peerDot?.color = .systemGray
-            peerLabel?.stringValue = "尚未配对"
+            peerLabel?.stringValue = "离线"
             peerLabel?.textColor = .secondaryLabelColor
-            peerDetailLabel?.stringValue = "点击右侧按钮自动发现同网段设备"
+            peerDetailLabel?.stringValue = "请核对两端的共享屏和配对码"
         } else {
             peerDot?.color = .systemGreen
             peerLabel?.stringValue = Link.peerIp
@@ -810,6 +837,40 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    @objc private func editCode() {
+        let a = NSAlert()
+        a.messageText = "配对码"
+        a.informativeText = "两台电脑使用同一个 20 位配对码。"
+        let field = NSTextField(frame: NSRect(x: 0,y: 0,width: 280,height: 26))
+        field.stringValue = Store.code
+        a.accessoryView = field
+        a.addButton(withTitle: "确定")
+        a.addButton(withTitle: "取消")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard mi_valid(value) != 0 else {
+            let error = NSAlert()
+            error.messageText = "请输入 20 位数字或 A–F 字母"
+            error.runModal()
+            return
+        }
+        Store.code = value
+        Link.reset()
+        updatePeerUI()
+    }
+
+    @objc private func resetCode() {
+        let a = NSAlert()
+        a.messageText = "更换配对码并断开当前联动？"
+        a.addButton(withTitle: "确定")
+        a.addButton(withTitle: "取消")
+        if a.runModal() == .alertFirstButtonReturn {
+            Store.renewCode()
+            Link.reset()
+            updatePeerUI()
+        }
+    }
+
     @objc private func doPair() {
         guard Store.linkEnabled else {
             updatePeerUI()
@@ -825,7 +886,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         pairTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] t in
             guard let self else { t.invalidate(); return }
             ticks += 1
-            if !Link.peerIp.isEmpty {
+            if Link.online {
                 self.updatePeerUI()
                 t.invalidate()
                 return

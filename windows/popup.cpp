@@ -115,7 +115,7 @@ static int   g_hoverRow = -1;
 
 static PopupItem g_segs[4];
 static int       g_segCount = 0;
-static WCHAR     g_curName[64] = L"未响应";
+static WCHAR     g_curName[64] = L"输入未知";
 
 // 多显示器选择（只在 monCount > 1 时出现）
 static PopupItem g_mons[4];
@@ -209,7 +209,7 @@ static void BuildRows(void) {
     if (g_restorePending) {
         r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
         r->kind = RK_FOOTER; r->id = ID_RESTORE;
-        wcscpy(r->text, L"恢复屏幕");
+        wcscpy(r->text, L"仅恢复本机桌面");
         wcscpy(r->glyph, L"\xE7E8");
         r->enabled = TRUE;
 
@@ -415,11 +415,13 @@ static void Render(void) {
 
         // 指示器（实心强调色滑块，缓动位置）
         if (g_segCount > 0) {
+            if(g_selSeg>=0) {
             RectF ind(g_indX, g_track.Y + 4, g_segW, g_track.Height - 8);
             GraphicsPath ip;
             RoundRectPath(&ip, ind, 8);
             SolidBrush ib(g_theme.segActive);
             g.FillPath(&ib, &ip);
+            }
 
             // 段文字
             for (int i = 0; i < g_segCount; i++) {
@@ -606,8 +608,8 @@ static void ChooseSeg(int idx) {
     }
     // 先把滑块滑到点中的那一格，滑到位再真正提交，点击才有落点感
     g_selSeg = idx;
-    g_pendingSeg = idx;
-    AnimateIndicator(idx, FALSE);
+    PostMessageW(g_owner,WM_POPUP_RESULT,(WPARAM)(ID_INPUT_BASE+idx),0);
+    DestroyWindow(g_popup);
 }
 
 // ---------------- 窗口过程 ----------------
@@ -711,6 +713,7 @@ extern "C" void PopupShow(HWND owner, POINT pt,
                           BOOL restorePending,
                           DWORD selfCode, DWORD peerCode) {
     EnsureClass();
+    LoadTheme();
     if (g_popup) { DestroyWindow(g_popup); g_popup = NULL; }
 
     g_owner = owner;
@@ -729,7 +732,7 @@ extern "C" void PopupShow(HWND owner, POINT pt,
     for (int i = 0; i < g_segCount; i++) g_segs[i] = items[i];
 
     g_selSeg = -1;
-    wcscpy(g_curName, L"未响应");
+    wcscpy(g_curName, L"输入未知");
     if (curOk) {
         for (int i = 0; i < g_segCount; i++) {
             if (g_segs[i].code == curCode) {

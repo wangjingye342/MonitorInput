@@ -189,7 +189,7 @@ final class DDCDisplay {
     ///   写之后还是旧值 → 没切动，算失败
     ///   写之前就读不到 → 本机根本控制不了这块屏，算失败
     enum SwitchResult: Equatable {
-        case done          // 确实切过去了
+        case done, failed
         case unreachable   // 本机够不着，得请对端代劳
     }
 
@@ -197,19 +197,19 @@ final class DDCDisplay {
         guard let before = currentInput else {
             return .unreachable       // 写之前就读不到，写了也是白写
         }
-        _ = write(VCP_INPUT, code)
-        usleep(500_000)
+        if before == code { return .done }
+        let wrote = write(VCP_INPUT, code)
+        usleep(800_000)
         guard let after = currentInput else {
-            return .done              // 切走了，通道断了
+            return wrote ? .done : .failed
         }
         if after == code { return .done }
         Log.w("写入返回成功但回读还是 0x\(String(format: "%02X", Int(after)))，判定没切动")
         // 有一种情况会走到这儿：屏在本机这一路但指令被吞了。再补一次。
-        _ = write(VCP_INPUT, code)
-        usleep(500_000)
-        if let again = currentInput, again == code { return .done }
-        if currentInput == nil { return .done }
-        return .unreachable
+        let retried = write(VCP_INPUT, code)
+        usleep(600_000)
+        if let again = currentInput { return again == code ? .done : .failed }
+        return (wrote || retried) ? .done : .failed
     }
 }
 
@@ -358,7 +358,22 @@ struct InputSource {
 enum Store {
     private static var ud: UserDefaults { UserDefaults.standard }
 
-    static func monKey(_ index: Int) -> String { "mon\(index + 1)" }
+    static var shared: String {
+        get { ud.string(forKey: "SharedDisplay") ?? "" }
+        set { ud.set(newValue, forKey: "SharedDisplay") }
+    }
+    static var code: String {
+        get { ud.string(forKey: "PairingCode") ?? "" }
+        set { ud.set(newValue, forKey: "PairingCode") }
+    }
+    static func renewCode() {
+        var buf = [CChar](repeating: 0, count: 21)
+        if mi_generate(&buf) != 0 { code = String(cString: buf) }
+    }
+    static func monKey(_ index: Int) -> String {
+        let key = lastDisplayKey(index)
+        return key.isEmpty ? "mon\(index+1)" : "display.\(key)"
+    }
 
     static func displayName(_ index: Int) -> String {
         ud.string(forKey: monKey(index) + ".name") ?? "显示器 \(index + 1)"
@@ -371,11 +386,20 @@ enum Store {
 
     /// 最近一次识别到的外接屏型号码（如 "LHC907D"），屏幕切到 Windows 暂时掉线时兜底使用
     static func lastDisplayKey(_ index: Int) -> String {
-        ud.string(forKey: monKey(index) + ".lastKey") ?? ""
+        ud.string(forKey: "mon\(index+1).lastKey") ?? ""
     }
     static func setLastDisplayKey(_ v: String, _ index: Int) {
         guard !v.isEmpty else { return }
-        ud.set(v, forKey: monKey(index) + ".lastKey")
+        let old = lastDisplayKey(index)
+        if old == v || old.isEmpty {
+            for suffix in ["name", "self", "detectedSelf"] {
+                let dest = "display.\(v).\(suffix)"
+                if ud.object(forKey: dest) == nil, let value = ud.object(forKey: "mon\(index+1).\(suffix)") {
+                    ud.set(value, forKey: dest)
+                }
+            }
+        }
+        ud.set(v, forKey: "mon\(index+1).lastKey")
     }
 
     /// 本机接在这块屏的哪一路（用户手动指定）。0 = 自动识别
@@ -404,9 +428,10 @@ enum Store {
     }
 
     /// "0F" -> "USB-C|USB-C"
+    static var selectedKey = ""
     static var inputOverrides: [String: String] {
-        get { (ud.dictionary(forKey: "InputNames") as? [String: String]) ?? [:] }
-        set { ud.set(newValue, forKey: "InputNames") }
+        get { (ud.dictionary(forKey: "InputNames."+selectedKey) as? [String:String]) ?? (ud.dictionary(forKey: "InputNames") as? [String:String]) ?? [:] }
+        set { ud.set(newValue, forKey: "InputNames."+selectedKey) }
     }
     static func setInput(_ code: UInt16, title: String, short: String) {
         var d = inputOverrides
@@ -462,6 +487,10 @@ enum Config {
         ]
 
         // 老的 inputs.conf 仍然生效（只在 UserDefaults 里没有对应项时兜底）
+        if !Store.selectedKey.isEmpty && Store.selectedKey != "LHC907D" {
+            base = [InputSource(code: 0x0F,title: "DisplayPort",short: "DP"),
+                    base[1], base[2], InputSource(code: 0x10,title: "DisplayPort 2",short: "DP2")]
+        }
         let path = ("~/Library/Application Support/MonitorInput/inputs.conf" as NSString)
             .expandingTildeInPath
         if let text = try? String(contentsOfFile: path, encoding: .utf8) {
@@ -476,7 +505,7 @@ enum Config {
                 let nameParts = parts[1].split(separator: "|", maxSplits: 1).map {
                     $0.trimmingCharacters(in: .whitespaces)
                 }
-                let title = nameParts[0]
+                guard let title = nameParts.first else { continue }
                 guard !title.isEmpty else { continue }
                 let short = nameParts.count > 1 && !nameParts[1].isEmpty ? nameParts[1] : nil
                 parsed.append(InputSource(code: code, title: title, short: short))
@@ -504,16 +533,7 @@ enum Config {
 
 // MARK: - 局域网联动
 //
-// 场景：Windows 那边切走输入源后会把对应的屏从桌面摘掉（否则窗口会跑到看不见的地方）。
-// Mac 用完切回 Windows 端口时，Windows 并不知道该把屏恢复出来 —— 因为那时候
-// 显示器根本不在 Windows 手上，它连 DDC 都读不到。
-// 所以由 Mac 主动在局域网里喊一声：报文格式和 Windows 端完全一致。
-//
-//   MONITORINPUT/1 RESTORE <型号占位> <目标输入源代码>
-//
-// Windows 收到后先看端口是不是自己的：是才恢复，不是就忽略。
-// 报文不带认证 —— 动作只有"恢复屏幕"，最坏结果也就是把屏多恢复出来一次。
-
+// Authenticated peer-to-peer v2 LAN transport.
 enum Link {
     static let defaultPort: UInt16 = 47823
 
@@ -580,19 +600,36 @@ enum Link {
     }
 
     /// 发一份报文：各网段定向广播 + 受限广播 + 已配对的对端单播 + 回环
-    static func send(_ msg: String) {
-        guard let data = msg.data(using: .utf8) else { return }
+    static var online: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return Store.linkEnabled && !Store.shared.isEmpty && lastSeen > 0 && Date().timeIntervalSince1970 - lastSeen < 16
+    }
+    private static var lastSeen: TimeInterval = 0
+    static var peerActive = false
+    static var localActive = false
+    static func reset() {
+        stateLock.lock(); lastSeen = 0; stateLock.unlock()
+        peerIp = ""; peerPort = 0; peerActive = false; localActive = false
+        pair()
+    }
+    @discardableResult static func send(_ msg: String) -> Bool {
+        let discovery = msg.hasPrefix("MONITORINPUT/2 HELLO ")
+        guard Store.linkEnabled, discovery || online else { return false }
+        var packet = [CChar](repeating: 0, count: Int(MI_CAP))
+        guard mi_pack(Store.code, Store.shared, msg, &packet) != 0 else { return false }
+        let data = Data(String(cString: packet).utf8)
         lastSent = msg
         Log.w("→ \(msg)")
         let p = port
 
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { return false }
         defer { close(fd) }
 
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
 
+        var sent = false
         func sendTo(_ ip: in_addr) {
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -601,51 +638,49 @@ enum Link {
             addr.sin_addr = ip
             withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    _ = data.withUnsafeBytes { buf in
+                    let count = data.withUnsafeBytes { buf in
                         sendto(fd, buf.baseAddress, buf.count, 0, sa,
                                socklen_t(MemoryLayout<sockaddr_in>.size))
                     }
+                    if count == data.count { sent = true }
                 }
             }
         }
 
-        for bc in directedBroadcasts() { sendTo(bc) }
-        sendTo(in_addr(s_addr: INADDR_BROADCAST))
-
-        // 已经配过对就直接单播，最可靠，也不怕路由器隔离广播
-        if !peerIp.isEmpty {
-            var a = in_addr()
-            if inet_pton(AF_INET, peerIp, &a) == 1 { sendTo(a) }
+        if discovery {
+            for bc in directedBroadcasts() { sendTo(bc) }
+            sendTo(in_addr(s_addr: INADDR_BROADCAST))
         }
-
-        sendTo(in_addr(s_addr: inet_addr("127.0.0.1")))
+        if online && !peerIp.isEmpty {
+            var a = in_addr()
+            if inet_pton(AF_INET, peerIp, &a) == 1 {
+                for _ in 0..<(discovery ? 1 : 3) { sendTo(a) }
+            }
+        }
+        return sent
     }
 
-    /// 通知同网段的 Windows：我要把指定型号的显示器切到 code 这一路了
     static func announceRestore(code: UInt16, key: String = "") {
         guard Store.linkEnabled else { return }
-        let k = key.isEmpty ? "-" : key
-        send(String(format: "MONITORINPUT/1 RESTORE %@ %02X", k, Int(code)))
+        guard !key.isEmpty, key == Store.shared else { return }
+        let k = key
+        send(String(format: "MONITORINPUT/2 RESTORE %@ %02X", k, Int(code)))
     }
 
     /// 主动找对端：广播一条 HELLO，对方回了就记住 IP
     static func pair() {
         guard Store.linkEnabled else { return }
-        send(String(format: "MONITORINPUT/1 HELLO %02X %@", Int(selfPort),
-                    version.isEmpty ? "?" : version))
+        send(String(format: "MONITORINPUT/2 HELLO %02X %@ %d", Int(sharedPort),
+                    version.isEmpty ? "?" : version, localActive ? 1 : 0))
     }
 
     /// 请对端把指定型号的显示器切到 code（带型号码，多显示器下绝不误切其它屏幕）。
-    static func requestSwitch(code: UInt16, key: String = "") {
-        guard Store.linkEnabled else { return }
-        if key.isEmpty {
-            send(String(format: "MONITORINPUT/1 SWITCH %02X", Int(code)))
-        } else {
-            send(String(format: "MONITORINPUT/1 SWITCH %@ %02X", key, Int(code)))
-        }
+    static var sharedPort: UInt16 = 0
+    static func requestSwitch(code: UInt16, key: String) -> Bool {
+        guard !key.isEmpty, key == Store.shared else { return false }
+        return send(String(format: "MONITORINPUT/2 SWITCH %@ %02X", key, Int(code)))
     }
 
-    /// 同步输入源自定义名称到对端（去换行与竖线，避免破坏协议分隔）
     static func sendSyncInput(code: UInt16, title: String, short: String, key: String = "") {
         guard Store.linkEnabled else { return }
         let cleanTitle = title.replacingOccurrences(of: "\r", with: "")
@@ -658,19 +693,20 @@ enum Link {
             .replacingOccurrences(of: "|", with: " ")
             .trimmingCharacters(in: .whitespaces)
         let cleanShort = rawShort.isEmpty ? cleanTitle : rawShort
-        let k = key.isEmpty ? "-" : key
-        send(String(format: "MONITORINPUT/1 SYNC_INPUT %@ %02X %@|%@",
+        guard !key.isEmpty, key == Store.shared else { return }
+        let k = key
+        send(String(format: "MONITORINPUT/2 SYNC_INPUT %@ %02X %@|%@",
                     k, Int(code), cleanTitle, cleanShort))
     }
 
     /// 同步显示器自定义名称到对端
     static func sendSyncMon(key: String, name: String) {
-        guard Store.linkEnabled, !key.isEmpty else { return }
+        guard Store.linkEnabled, !key.isEmpty, key == Store.shared else { return }
         let cleanName = name.replacingOccurrences(of: "\r", with: "")
             .replacingOccurrences(of: "\n", with: "")
             .trimmingCharacters(in: .whitespaces)
         guard !cleanName.isEmpty else { return }
-        send("MONITORINPUT/1 SYNC_MON \(key) \(cleanName)")
+        send("MONITORINPUT/2 SYNC_MON \(key) \(cleanName)")
     }
 
     /// 收到对端的 SWITCH 请求（目标端口 + 可选显示器型号码，主线程回调）
@@ -691,7 +727,7 @@ enum Link {
     private static var _lastSent = ""
     private static var _lastRecv = ""
     private static var _lastPeerVersion = ""
-    private static var lastHelloReply: TimeInterval = 0
+    static var onRestored: ((String, UInt16) -> Void)?
 
     /// 对端插在哪一路（HELLO 报文里带过来的），持久保存以便重启后也能画空心点
     static var peerPort: UInt16 {
@@ -788,7 +824,7 @@ enum Link {
             }
             guard bound == 0 else { listening = false; return }
 
-            var buf = [UInt8](repeating: 0, count: 512)
+            var buf = [UInt8](repeating: 0, count: Int(MI_CAP))
             while true {
                 var from = sockaddr_in()
                 var fl = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -799,7 +835,11 @@ enum Link {
                 }
                 if n <= 0 { continue }
                 guard Store.linkEnabled else { continue }
-                guard let text = String(bytes: buf[0..<n], encoding: .utf8) else { continue }
+                guard n < buf.count, !buf[..<n].contains(0),
+                      let packet = String(bytes: buf[0..<n], encoding: .utf8) else { continue }
+                var decoded = [CChar](repeating: 0, count: Int(MI_CAP))
+                guard mi_unpack(Store.code,Store.shared,packet,&decoded) != 0 else { continue }
+                let text = String(cString: decoded)
 
                 var a = from.sin_addr
                 var ipbuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
@@ -812,36 +852,31 @@ enum Link {
                 lastRecv = "\(ip) \(text)"
                 Log.w("← \(ip) \(text)")
 
-                if text.hasPrefix("MONITORINPUT/1 HELLO") {
+                if text.hasPrefix("MONITORINPUT/2 HELLO") {
                     // HELLO <端口> [版本]
                     let parts = text.split(separator: " ")
-                    if parts.count >= 3, let p = UInt16(parts[2], radix: 16), p != 0 { peerPort = p }
-                    if parts.count >= 4 { lastPeerVersion = String(parts[3]) }
-                    if peerIp != ip { peerIp = ip }
-                    replyHello(to: from, fd: fd)
-                    DispatchQueue.main.async { Link.onPeerUpdated?() }
-                } else if text.hasPrefix("MONITORINPUT/1 RESTORE") {
-                    // Windows 切走时也会喊一声。顺手记下它的地址，下次就能单播
-                    if peerIp != ip { peerIp = ip }
-                } else if text.hasPrefix("MONITORINPUT/1 SWITCH") {
-                    // 对端够不着显示器，托我们切：支持 SWITCH <hex> 或 SWITCH <key> <hex>
-                    if peerIp != ip { peerIp = ip }
+                    guard parts.count == 5, let p = UInt16(parts[2], radix: 16) else { continue }
+                    peerPort = p
+                    lastPeerVersion = String(parts[3])
+                    peerIp = ip
+                    stateLock.lock(); lastSeen = Date().timeIntervalSince1970; stateLock.unlock()
+                    DispatchQueue.main.async {
+                        peerActive = parts[4] == "1"
+                        Link.onPeerUpdated?()
+                    }
+                } else if text.hasPrefix("MONITORINPUT/2 RESTORE ") || text.hasPrefix("MONITORINPUT/2 SWITCH ") {
                     let parts = text.split(separator: " ").map(String.init)
-                    var key = ""
-                    var hex = ""
-                    if parts.count >= 4 {
-                        key = (parts[2] == "-") ? "" : parts[2]
-                        hex = parts[3]
-                    } else if parts.count == 3 {
-                        hex = parts[2]
+                    guard parts.count == 4, parts[2] == Store.shared, !Store.shared.isEmpty,
+                          let code = UInt16(parts[3], radix: 16), code > 0, code <= 255 else { continue }
+                    DispatchQueue.main.async {
+                        guard Store.linkEnabled, parts[2] == Store.shared else { return }
+                        if parts[1] == "RESTORE" { Link.onRestored?(parts[2],code) }
+                        else { Link.onSwitchRequest?(code, parts[2]) }
                     }
-                    if let code = UInt16(hex, radix: 16) {
-                        DispatchQueue.main.async { Link.onSwitchRequest?(code, key) }
-                    }
-                } else if text.hasPrefix("MONITORINPUT/1 SYNC_INPUT ") {
+                } else if text.hasPrefix("MONITORINPUT/2 SYNC_INPUT ") {
                     if peerIp != ip { peerIp = ip }
-                    // MONITORINPUT/1 SYNC_INPUT <key|-> <hex> <title>|<short>
-                    let rest = String(text.dropFirst("MONITORINPUT/1 SYNC_INPUT ".count))
+                    // MONITORINPUT/2 SYNC_INPUT <key|-> <hex> <title>|<short>
+                    let rest = String(text.dropFirst("MONITORINPUT/2 SYNC_INPUT ".count))
                     let parts = rest.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
                     if parts.count == 3, let code = UInt16(parts[1], radix: 16) {
                         let key = (parts[0] == "-") ? "" : String(parts[0])
@@ -854,10 +889,10 @@ enum Link {
                             DispatchQueue.main.async { Link.onSyncInput?(key, code, title, short) }
                         }
                     }
-                } else if text.hasPrefix("MONITORINPUT/1 SYNC_MON ") {
+                } else if text.hasPrefix("MONITORINPUT/2 SYNC_MON ") {
                     if peerIp != ip { peerIp = ip }
-                    // MONITORINPUT/1 SYNC_MON <key> <name>
-                    let rest = String(text.dropFirst("MONITORINPUT/1 SYNC_MON ".count))
+                    // MONITORINPUT/2 SYNC_MON <key> <name>
+                    let rest = String(text.dropFirst("MONITORINPUT/2 SYNC_MON ".count))
                     let parts = rest.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
                     if parts.count == 2 {
                         let key = String(parts[0])
@@ -889,25 +924,6 @@ enum Link {
         return false
     }
 
-    /// 单播回一条 HELLO，直接回到发送方的地址，比广播可靠（2 秒内只回一次防刷屏）
-    private static func replyHello(to peer: sockaddr_in, fd: Int32) {
-        let now = CACurrentMediaTime()
-        if now - lastHelloReply < 2.0 { return }
-        lastHelloReply = now
-        let msg = String(format: "MONITORINPUT/1 HELLO %02X %@", Int(selfPort),
-                         version.isEmpty ? "?" : version)
-        guard let data = msg.data(using: .utf8) else { return }
-        var addr = peer
-        addr.sin_port = port.bigEndian
-        withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                _ = data.withUnsafeBytes { buf in
-                    sendto(fd, buf.baseAddress, buf.count, 0, sa,
-                           socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-        }
-    }
 }
 
 // MARK: - 开机自启（LaunchAgent）
@@ -1198,7 +1214,7 @@ final class PanelView: NSView {
     private var indStart: TimeInterval = 0
     private var indDur: TimeInterval = 0
     private var animTimer: Timer?
-    private var pendingInput: UInt16?
+    private var keyboardIndex: Int?
 
     init(model: PanelModel, theme: Theme) {
         self.model = model
@@ -1322,10 +1338,6 @@ final class PanelView: NSView {
                 t.invalidate()
                 self.animTimer = nil
                 self.indX = self.indTo
-                if let code = self.pendingInput {
-                    self.pendingInput = nil
-                    self.onPickInput?(code)
-                }
             }
         }
     }
@@ -1333,7 +1345,7 @@ final class PanelView: NSView {
     // MARK: 外部更新
 
     func apply(currentCode: UInt16?, label: String, animated: Bool) {
-        guard pendingInput == nil else { return }
+        guard keyboardIndex == nil else { return }
         model.currentCode = currentCode
         model.currentLabel = label
         syncIndicator(animated: animated)
@@ -1343,13 +1355,10 @@ final class PanelView: NSView {
     func flushPendingInput() {
         animTimer?.invalidate()
         animTimer = nil
-        if let code = pendingInput {
-            pendingInput = nil
-            onPickInput?(code)
-        }
     }
 
     func refresh(model newModel: PanelModel) {
+        keyboardIndex = nil
         model = newModel
         layoutRects()
         syncIndicator(animated: false)
@@ -1531,7 +1540,7 @@ final class PanelView: NSView {
              size: 10.5, weight: .regular, color: theme.textTertiary)
 
         // 右侧显示配对状态
-        let status = model.peerIp.isEmpty ? "未配对" : "已联机 · \(model.peerIp)"
+        let status = model.peerIp.isEmpty ? "未联机" : "已联机 · \(model.peerIp)"
         text(status,
              in: NSRect(x: x + 32, y: legendRect.minY, width: legendRect.maxX - (x + 32), height: legendRect.height),
              size: 10.5, weight: .regular, color: theme.textTertiary, align: .right)
@@ -1687,43 +1696,27 @@ final class PanelView: NSView {
     }
 
     private func pickSegment(_ i: Int) {
-        guard i < model.inputs.count else { return }
-        let code = model.inputs[i].code
-        let frames = segFrames()
-        guard i < frames.count else { return }
-
-        if let cur = model.currentCode, cur == code {
-            onPickInput?(code)
-            return
-        }
-
-        let hadSelection = (model.selectedSeg != nil)
-        model.currentCode = code
-        model.currentLabel = model.inputs[i].title
-        pendingInput = code
-        if !hadSelection {
-            indX = frames[i].minX
-            animateIndicator(to: frames[i].minX, duration: 0.08)
-        } else {
-            animateIndicator(to: frames[i].minX, duration: 0.14)
-        }
-        needsDisplay = true
+        guard model.inputs.indices.contains(i) else { return }
+        onPickInput?(model.inputs[i].code)
     }
 
     override func keyDown(with event: NSEvent) {
-        guard model.hasDisplay else { return }
-        let idx = model.selectedSeg ?? 0
+        if event.keyCode == 53 { window?.resignKey(); return }
+        let n = model.inputs.count
+        guard n > 0 else { return }
         switch event.keyCode {
-        case 123:   // ←
-            let next = max(0, idx - 1)
-            if next != idx { pickSegment(next) }
-        case 124:   // →
-            let next = min(model.inputs.count - 1, idx + 1)
-            if next != idx { pickSegment(next) }
-        case 36, 76: // Return
-            onPickInput?(model.inputs[idx].code)
-        default:
-            super.keyDown(with: event)
+        case 123,124:
+            let right = event.keyCode == 124
+            let idx = keyboardIndex ?? model.selectedSeg ?? (right ? -1 : 0)
+            let next = (idx + (right ? 1 : -1) + n) % n
+            keyboardIndex = next
+            model.currentCode = model.inputs[next].code
+            model.currentLabel = "回车切换 · " + model.inputs[next].title
+            syncIndicator(animated: true)
+            needsDisplay = true
+        case 36,76:
+            if let idx = keyboardIndex ?? model.selectedSeg { pickSegment(idx) }
+        default: super.keyDown(with: event)
         }
     }
 }
@@ -1744,6 +1737,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panelView: PanelView?
     private var lastKnownInput: UInt16?
     private var refreshing = false
+    private let ddcQueue = DispatchQueue(label: "MonitorInput.DDC")
+    private var switching = false
+    private var pendingTarget: UInt16?
+    private var pendingSince = Date.distantPast
+    private var sharedIndex: Int? {
+        let matches = displays.indices.filter { displays[$0].key == Store.shared }
+        guard !Store.shared.isEmpty, matches.count == 1 else { return nil }
+        return matches[0]
+    }
+    private var linkedSelection: Bool {
+        Link.online && (current?.key ?? Store.shared) == Store.shared
+    }
+    private func updateSharedPort() {
+        Link.sharedPort = sharedIndex.map { Store.effectiveSelfPort($0) } ?? 0
+    }
+    private func status(_ text: String) {
+        Log.w(text)
+        statusItem.button?.toolTip = text
+        if let button = statusItem.button {
+            let tip = NSPopover()
+            let vc = NSViewController()
+            let label = NSTextField(labelWithString: text)
+            label.sizeToFit()
+            label.setFrameOrigin(NSPoint(x: 12, y: 10))
+            vc.view = NSView(frame: NSRect(x: 0, y: 0, width: label.frame.width+24, height: label.frame.height+20))
+            vc.view.addSubview(label)
+            tip.contentViewController = vc
+            tip.behavior = .transient
+            tip.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            DispatchQueue.main.asyncAfter(deadline: .now()+3) { tip.close() }
+        }
+    }
     /// 是我们自己把外接屏镜像掉的（仅用户主动切走且开了 collapseDesktop 时）。
     private var autoMirrored = false
     /// 区分程序自己改镜像与用户在系统设置里手动改布局
@@ -1759,6 +1784,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private var currentIndex: Int {
+        if let key = UserDefaults.standard.string(forKey: "SelectedKey"), !key.isEmpty,
+           let idx = displays.firstIndex(where: { $0.key == key }) { return idx }
         let i = selIndex
         return (i >= 0 && i < displays.count) ? i : 0
     }
@@ -1766,30 +1793,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var current: DDCDisplay? {
         guard !displays.isEmpty else { return nil }
         return displays[currentIndex]
-    }
-
-    private func stripQuarantine() {
-        DispatchQueue.global(qos: .utility).async {
-            let path = Bundle.main.bundlePath
-            let probe = Process()
-            probe.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-            probe.arguments = ["-p", "com.apple.quarantine", path]
-            let pipe = Pipe()
-            probe.standardOutput = pipe
-            probe.standardError = Pipe()
-            guard (try? probe.run()) != nil else { return }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            probe.waitUntilExit()
-            guard !data.isEmpty else { return }
-
-            let strip = Process()
-            strip.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-            strip.arguments = ["-dr", "com.apple.quarantine", path]
-            strip.standardError = Pipe()
-            guard (try? strip.run()) != nil else { return }
-            strip.waitUntilExit()
-            Log.w("已摘掉 quarantine 标记，以后启动不会再被 Gatekeeper 拦")
-        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1809,7 +1812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         Log.rotateIfNeeded()
         Link.version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
-        stripQuarantine()
+        if mi_valid(Store.code) == 0 { Store.renewCode() }
 
         Autostart.repair()
         displays = DisplayScanner.scan()
@@ -1826,6 +1829,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
+            self.displays = DisplayScanner.scan()
+            Store.selectedKey = self.current?.key ?? Store.shared
+            self.updateSharedPort()
             self.settingsWC?.refreshDynamicLabels()
             if let v = self.panelView {
                 v.model.canMirror = (DisplayMirror.external != nil && DisplayMirror.builtin != nil)
@@ -1839,13 +1845,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
+        Link.onRestored = { [weak self] key, code in
+            guard let self, key == Store.shared else { return }
+            self.displays = DisplayScanner.scan()
+            if let idx = self.sharedIndex, code == Store.effectiveSelfPort(idx) {
+                self.refreshCurrentInput()
+            }
+        }
         Link.onSwitchRequest = { [weak self] code, key in self?.applyRemoteSwitch(code, key: key) }
         Link.onPeerUpdated = { [weak self] in
             guard let self else { return }
             self.settingsWC?.refreshDynamicLabels()
             if let v = self.panelView {
-                v.model.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
-                v.model.peerIp = Link.peerIp
+                v.model.peerCode = self.linkedSelection && Link.peerPort != 0 ? Link.peerPort : nil
+                v.model.peerIp = self.linkedSelection ? Link.peerIp : ""
                 v.needsDisplay = true
             }
         }
@@ -1858,13 +1871,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return
                 }
             }
+            guard key == Store.shared, self.sharedIndex != nil else { return }
+            let previous = Store.selectedKey
+            Store.selectedKey = key
             Store.setInput(code, title: title, short: short)
+            Store.selectedKey = previous
             Log.w("已同步对端输入源名称：0x\(String(format: "%02X", Int(code))) -> \(title)|\(short)")
             self.panelView?.refresh(model: self.buildModel())
             self.settingsWC?.reloadForExternalSync()
         }
         Link.onSyncMon = { [weak self] key, name in
             guard let self else { return }
+            guard key == Store.shared, self.sharedIndex != nil else { return }
             let idx: Int?
             if let hit = self.displays.firstIndex(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame }) {
                 idx = hit
@@ -1883,9 +1901,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.panelView?.refresh(model: self.buildModel())
             self.settingsWC?.reloadForExternalSync()
         }
+        Store.selectedKey = current?.key ?? Store.shared
+        updateSharedPort()
         Link.startListening()
         if Store.linkEnabled {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 Link.pair()
             }
         }
@@ -1911,16 +1931,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         m.monIndex = currentIndex
         let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
         m.selfCode = selfP != 0 ? selfP : nil
-        m.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
-        m.peerIp = Store.linkEnabled ? Link.peerIp : ""
+        m.peerCode = linkedSelection && Link.peerPort != 0 ? Link.peerPort : nil
+        m.peerIp = linkedSelection ? Link.peerIp : ""
         m.canMirror = (DisplayMirror.external != nil && DisplayMirror.builtin != nil)
-        m.isMirrored = DisplayMirror.isMirrored
+        m.isMirrored = DisplayMirror.isMirrored(target: current?.displayID)
 
-        m.currentCode = lastKnownInput
-        if let c = lastKnownInput {
+        m.currentCode = lastKnownInput ?? (linkedSelection && Link.peerActive ? m.peerCode : nil)
+        if let c = m.currentCode {
             m.currentLabel = title(for: c)
         } else if displays.isEmpty || darkTicks >= 1 {
-            m.currentLabel = "不在这一路"
+            m.currentLabel = "输入未知"
         } else {
             m.currentLabel = "读取中…"
         }
@@ -1931,6 +1951,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         displays = DisplayScanner.scan()
         Link.selfPort = Store.effectiveSelfPort(currentIndex)
 
+        Store.selectedKey = current?.key ?? Store.shared
         let theme = Theme.make(dark: isDark())
         let model = buildModel()
         let h = PanelModel.height(for: model)
@@ -2021,32 +2042,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func refreshCurrentInput() {
-        guard !refreshing, let d = current else { return }
+        guard !switching, !refreshing, let d = current else { return }
         refreshing = true
         let idx = currentIndex
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        ddcQueue.async { [weak self] in
             let code = d.currentInput
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.refreshing = false
+                guard !self.switching, idx == self.currentIndex, self.current?.key == d.key else { return }
+                self.lastKnownInput = code
                 if let c = code {
-                    self.lastKnownInput = c
                     self.darkTicks = 0
-                    Store.setDetectedSelfPort(c, idx)
+                    if Config.inputs.contains(where: { $0.code == c }) {
+                        Store.setDetectedSelfPort(c,idx)
+                    }
                     Link.selfPort = Store.effectiveSelfPort(idx)
-                } else {
-                    self.lastKnownInput = nil
+                    if self.pendingTarget == c && d.key == Store.shared {
+                        self.pendingTarget = nil
+                        self.status("已确认共享屏切回本机")
+                    }
                 }
-                Log.w("读当前输入 -> \(code.map { String(format: "0x%02X", Int($0)) } ?? "无响应")"
-                      + "（显示器 \(self.displays.count) 块）")
-                let fallback = self.displays.isEmpty ? "未检测到外接显示器" : "不在这一路"
+                if idx == self.sharedIndex {
+                    self.updateSharedPort()
+                    Link.localActive = code != nil && code == Link.sharedPort
+                }
+                self.syncMirror(ddcOK: code != nil, currentCode: code)
                 if let v = self.panelView {
-                    v.model.selfCode = Link.selfPort != 0 ? Link.selfPort : nil
-                    v.model.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
-                    v.model.isMirrored = DisplayMirror.isMirrored
-                    v.apply(currentCode: code,
-                            label: code.map { self.title(for: $0) } ?? fallback,
-                            animated: true)
+                    let model = self.buildModel()
+                    v.model.selfCode = model.selfCode
+                    v.model.peerCode = model.peerCode
+                    v.model.peerIp = model.peerIp
+                    v.model.isMirrored = model.isMirrored
+                    v.apply(currentCode: model.currentCode,label: model.currentLabel,animated: true)
                 }
             }
         }
@@ -2055,9 +2083,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: 动作
 
     private func toggleMirrorManual() {
-        let targetOn = !DisplayMirror.isMirrored
+        let targetOn = !DisplayMirror.isMirrored(target: current?.displayID)
         if setMirror(targetOn) {
-            autoMirrored = targetOn
+            autoMirrored = false
             Log.w(targetOn ? "手动收拢外接屏到内建屏" : "手动恢复扩展桌面")
             if let v = panelView {
                 v.model.isMirrored = targetOn
@@ -2068,44 +2096,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func commitInput(_ code: UInt16) {
-        closePanel()
-
         let target = current
-        let rawKey = target?.key ?? ""
-        let targetKey = rawKey.isEmpty ? Store.lastDisplayKey(currentIndex) : rawKey
-        let targetDid = target?.displayID
-        let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
-        let switchingAway = (selfP == 0 || code != selfP)
+        closePanel()
+        switchDisplay(target, code: code, remote: false)
+    }
 
-        // 用户主动切回 Mac 自己的端口时，若该外接屏正处于镜像态则立刻还原扩展桌面
-        if !switchingAway && DisplayMirror.isMirrored(target: targetDid) {
-            if setMirror(false, target: targetDid) {
-                autoMirrored = false
-                Log.w("切回本机端口，立即还原扩展桌面")
-            }
-        }
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            let hex = String(format: "0x%02X", Int(code))
-
-            let r = target?.switchInput(code) ?? .unreachable
-            Log.w("切换 [\(targetKey.isEmpty ? "-" : targetKey)] -> \(hex)：\(r == .done ? "本机切成功" : "本机够不着")")
-            if r == .unreachable {
-                Link.requestSwitch(code: code, key: targetKey)
-            }
-
-            // 仅在用户主动切走（非切回本机）且开启了 collapseDesktop 时执行一次性收拢
-            if switchingAway {
-                self.watchAndCollapse(target, selfPort: selfP)
-            }
-
-            for i in 0..<4 {
-                Thread.sleep(forTimeInterval: i == 0 ? 0.8 : 1.2)
-                Link.announceRestore(code: code, key: targetKey)
-            }
-
+    private func switchDisplay(_ target: DDCDisplay?, code: UInt16, remote: Bool) {
+        guard !switching else { return }
+        let key = target?.key ?? Store.shared
+        let shared = !key.isEmpty && key == Store.shared && Store.linkEnabled
+        if remote && (!shared || sharedIndex == nil) { return }
+        let idx = target.flatMap { t in displays.firstIndex { $0 === t } }
+        let local = idx.map { Store.effectiveSelfPort($0) } ?? 0
+        if remote && local == code { return }
+        switching = true
+        ddcQueue.async { [weak self] in
+            let result = target?.switchInput(code) ?? .unreachable
             DispatchQueue.main.async {
+                guard let self else { return }
+                self.switching = false
+                switch result {
+                case .unreachable:
+                    if !remote {
+                        if shared && Link.requestSwitch(code: code,key: key) {
+                            self.pendingTarget = code
+                            self.pendingSince = Date()
+                            self.status("已请求对端切换")
+                        } else {
+                            self.status("无法读取此屏，请检查共享屏和对端状态")
+                        }
+                    }
+                case .failed:
+                    self.status("切换未成功，已保留当前桌面")
+                case .done:
+                    self.lastKnownInput = nil
+                    if shared {
+                        Link.localActive = false
+                        Link.announceRestore(code: code,key: key)
+                        if local != 0 && code != local, let did = target?.displayID {
+                            self.mirrorNow(target: did)
+                        }
+                    }
+                }
                 self.displays = DisplayScanner.scan()
                 self.refreshCurrentInput()
             }
@@ -2121,33 +2153,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func tick() {
         if displays.isEmpty || autoMirrored { displays = DisplayScanner.scan() }
-        guard let d = current, !refreshing else { return }
-        refreshing = true
-        let idx = currentIndex
-
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let code = d.currentInput
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.refreshing = false
-                if let c = code {
-                    self.lastKnownInput = c
-                    Store.setDetectedSelfPort(c, idx)
-                    Link.selfPort = Store.effectiveSelfPort(idx)
-                } else {
-                    self.lastKnownInput = nil
-                }
-                self.syncMirror(ddcOK: code != nil, currentCode: code)
-                if let v = self.panelView {
-                    v.model.selfCode = Link.selfPort != 0 ? Link.selfPort : nil
-                    v.model.peerCode = Link.peerPort != 0 ? Link.peerPort : nil
-                    v.model.isMirrored = DisplayMirror.isMirrored
-                    v.apply(currentCode: code,
-                            label: code.map { self.title(for: $0) } ?? "不在这一路",
-                            animated: false)
-                }
-            }
+        if pendingTarget != nil && Date().timeIntervalSince(pendingSince) > 15 {
+            pendingTarget = nil
+            status("未确认切换，请检查对端及输入源")
         }
+        updateSharedPort()
+        Link.startListening()
+        Link.pair()
+        settingsWC?.refreshDynamicLabels()
+        refreshCurrentInput()
     }
 
     private func setMirror(_ on: Bool, target: CGDirectDisplayID? = nil) -> Bool {
@@ -2176,23 +2190,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// 切完之后盯住 DDC，一旦读不到或已切到非本机端口，就把该外接屏收拢回内建屏（一次性，不重试）。
-    private func watchAndCollapse(_ target: DDCDisplay?, selfPort: UInt16) {
-        guard Store.collapseDesktop else { return }
-        let did = target?.displayID
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let deadline = Date().addingTimeInterval(10)
-            while Date() < deadline {
-                let cur = target?.currentInput
-                if cur == nil || (selfPort != 0 && cur != selfPort) {
-                    DispatchQueue.main.async { self?.mirrorNow(target: did) }
-                    return
-                }
-                Thread.sleep(forTimeInterval: 0.4)
-            }
-        }
-    }
-
-    /// 收拢指定外接屏（幂等，已经在镜像里就不动，失败不重试）
     private func mirrorNow(target: CGDirectDisplayID? = nil) {
         guard Store.collapseDesktop else { return }
         let did = target ?? current?.displayID
@@ -2209,47 +2206,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// 对端托我们切（Windows 那一路的 DDC 断了的时候；多显示器下严格按型号码匹配）
     private func applyRemoteSwitch(_ code: UInt16, key: String) {
-        if displays.isEmpty { displays = DisplayScanner.scan() }
-        let matchedIdx: Int?
-        if !key.isEmpty {
-            if let hit = displays.firstIndex(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame }) {
-                matchedIdx = hit
-            } else if displays.count == 1 && displays[0].key.isEmpty {
-                matchedIdx = 0
-            } else {
-                Log.w("对端托切 [\(key)] -> 0x\(String(format: "%02X", Int(code)))，但本机未连接该型号显示器，已忽略")
-                return
-            }
-        } else {
-            matchedIdx = displays.isEmpty ? nil : currentIndex
-        }
-        guard let idx = matchedIdx, idx < displays.count else { return }
-        let d = displays[idx]
-        let selfP = Store.effectiveSelfPort(idx)
-        let switchingAway = (selfP == 0 || code != selfP)
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            let r = d.switchInput(code)
-            Log.w("对端托切 [\(d.key.isEmpty ? "-" : d.key)] -> 0x\(String(format: "%02X", Int(code)))：\(r == .done ? "已切过去" : "没切动")")
-            if r == .done && switchingAway {
-                self.watchAndCollapse(d, selfPort: selfP)
-            }
-            Thread.sleep(forTimeInterval: 1.0)
-            DispatchQueue.main.async {
-                self.displays = DisplayScanner.scan()
-                self.refreshCurrentInput()
-            }
-        }
+        guard !key.isEmpty, key == Store.shared, Store.linkEnabled else { return }
+        displays = DisplayScanner.scan()
+        guard let idx = sharedIndex else { return }
+        let old = Store.selectedKey
+        Store.selectedKey = key
+        let valid = Config.inputs.contains { $0.code == code }
+        Store.selectedKey = old
+        if valid { switchDisplay(displays[idx], code: code, remote: true) }
     }
 
     private func selectMonitor(_ index: Int) {
         guard index >= 0, index < displays.count else { return }
         selIndex = index
+        Store.selectedKey = displays[index].key
+        UserDefaults.standard.set(Store.selectedKey,forKey: "SelectedKey")
         lastKnownInput = nil
         Link.selfPort = Store.effectiveSelfPort(index)
         guard let view = panelView else { return }
-        var m = view.model
+        var m = buildModel()
         m.monIndex = index
         m.selfCode = Link.selfPort != 0 ? Link.selfPort : nil
         m.currentCode = nil
@@ -2284,6 +2259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             c.onChanged = { [weak self] in
                 guard let self else { return }
                 self.displays = DisplayScanner.scan()
+                self.updateSharedPort()
                 Link.selfPort = Store.effectiveSelfPort(self.currentIndex)
                 self.syncMirror(ddcOK: self.lastKnownInput != nil, currentCode: self.lastKnownInput)
                 self.panelView?.refresh(model: self.buildModel())
@@ -2308,7 +2284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             info += "\n当前输入：\(title(for: cur))"
         }
         info += "\n\n局域网联动端口：\(Link.port)"
-        if Link.peerIp.isEmpty {
+        if !Link.online {
             info += "（尚未配对，可在设置里点「搜索另一台电脑」）"
         } else {
             info += "（已配对：\(Link.peerIp)）"

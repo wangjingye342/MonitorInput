@@ -50,13 +50,15 @@ static void snapPath(WCHAR *out, int cap) {
     out[cap - 1] = 0;
 }
 
-static void saveSnapshotFile(void) {
-    if (g_nOrigActive == 0 || !g_origModes) return;
+static BOOL saveSnapshotFile(const WCHAR *key) {
+    if (g_nOrigActive == 0 || !g_origModes) return FALSE;
     WCHAR path[MAX_PATH];
     snapPath(path, MAX_PATH);
 
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) return;
+    WCHAR temp[MAX_PATH+8];
+    swprintf(temp,MAX_PATH+8,L"%ls.tmp",path);
+    HANDLE h = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
 
     SNAP_HDR hdr;
     ZeroMemory(&hdr, sizeof(hdr));
@@ -65,11 +67,30 @@ static void saveSnapshotFile(void) {
     hdr.nMode = g_nOrigModes;
     wcsncpy(hdr.hiddenName, g_hiddenName, 63);
 
-    DWORD wr = 0;
-    WriteFile(h, &hdr, sizeof(hdr), &wr, NULL);
-    WriteFile(h, g_origActive, (DWORD)(g_nOrigActive * sizeof(DISPLAYCONFIG_PATH_INFO)), &wr, NULL);
-    WriteFile(h, g_origModes, (DWORD)(g_nOrigModes * sizeof(DISPLAYCONFIG_MODE_INFO)), &wr, NULL);
+    DWORD wr=0,np=g_nOrigActive*sizeof(*g_origActive),nm=g_nOrigModes*sizeof(*g_origModes);
+    WCHAR saved[32]={0};
+    wcsncpy(saved,key,31);
+    BOOL ok=WriteFile(h,&hdr,sizeof hdr,&wr,NULL)&&wr==sizeof hdr &&
+        WriteFile(h,g_origActive,np,&wr,NULL)&&wr==np &&
+        WriteFile(h,g_origModes,nm,&wr,NULL)&&wr==nm &&
+        WriteFile(h,saved,sizeof saved,&wr,NULL)&&wr==sizeof saved && FlushFileBuffers(h);
     CloseHandle(h);
+    if(ok && MoveFileExW(temp,path,MOVEFILE_WRITE_THROUGH))return TRUE;
+    DeleteFileW(temp);return FALSE;
+}
+
+void Disp_ReadHiddenKey(WCHAR key[32]) {
+    WCHAR path[MAX_PATH];snapPath(path,MAX_PATH);
+    FILE *fp=_wfopen(path,L"rb");
+    if(!fp)return;
+    SNAP_HDR hdr;
+    if(fread(&hdr,sizeof hdr,1,fp)==1 && !memcmp(hdr.magic,"MIHIDE1",7) &&
+       hdr.nActive<=16 && hdr.nMode<=512 &&
+       !fseek(fp,hdr.nActive*sizeof(DISPLAYCONFIG_PATH_INFO)+hdr.nMode*sizeof(DISPLAYCONFIG_MODE_INFO),SEEK_CUR)) {
+        WCHAR saved[32]={0};
+        if(fread(saved,sizeof saved,1,fp)==1 && saved[7]==0 && wcslen(saved)==7)wcscpy(key,saved);
+    }
+    fclose(fp);
 }
 
 static void deleteSnapshotFile(void) {
@@ -122,8 +143,7 @@ BOOL Disp_RecoverIfNeeded(void) {
     if (ok) {
         LONG r = SetDisplayConfig(hdr.nActive, paths, hdr.nMode, modes,
                                   SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
-        if (r != ERROR_SUCCESS)
-            r = SetDisplayConfig(0, NULL, 0, NULL, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+
         done = (r == ERROR_SUCCESS);
     }
     free(paths);
@@ -175,7 +195,8 @@ static void gdiNameOf(const DISPLAYCONFIG_PATH_INFO *p, WCHAR *out, int cap) {
     }
 }
 
-BOOL Disp_Hide(const WCHAR *gdiName) {
+BOOL Disp_Hide(const WCHAR *gdiName,const WCHAR *key) {
+    if(Disp_Pending())return FALSE;
     if (!gdiName || !gdiName[0]) return FALSE;
 
     DISPLAYCONFIG_PATH_INFO *paths = NULL;
@@ -205,7 +226,7 @@ BOOL Disp_Hide(const WCHAR *gdiName) {
         if (gdi[0] && _wcsicmp(gdi, gdiName) == 0) { found = TRUE; continue; }
         keep[nKeep++] = g_origActive[i];
     }
-    if (!found) {
+    if (!found || !nKeep) {
         free(paths); free(modes); freeSnapshot();
         return FALSE;
     }
@@ -258,6 +279,10 @@ BOOL Disp_Hide(const WCHAR *gdiName) {
 
     // 先按"完全照我给的来"提交。带 SDC_ALLOW_CHANGES 时 Windows 可能自作主张
     // 换掉剩下的屏的分辨率（实测会把 3840x1620 打回 2560x1080），所以能用就不带。
+    wcsncpy(g_hiddenName,gdiName,63);
+    if(!saveSnapshotFile(key)){
+        free(shifted); free(paths);free(modes);freeSnapshot();return FALSE;
+    }
     LONG r = SetDisplayConfig(nKeep, keep, nMode, callModes,
                               SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG);
     if (r != ERROR_SUCCESS) {
@@ -269,12 +294,12 @@ BOOL Disp_Hide(const WCHAR *gdiName) {
     free(modes);
 
     g_lastErr = r;
-    if (r != ERROR_SUCCESS) { freeSnapshot(); return FALSE; }
+    if (r != ERROR_SUCCESS) { deleteSnapshotFile();freeSnapshot(); return FALSE; }
 
     g_hidden = TRUE;
     wcsncpy(g_hiddenName, gdiName, 63);
     g_hiddenName[63] = 0;
-    saveSnapshotFile();
+
     return TRUE;
 }
 
@@ -284,10 +309,6 @@ BOOL Disp_Restore(void) {
     LONG r = SetDisplayConfig(g_nOrigActive, g_origActive, g_nOrigModes, g_origModes,
                               SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
     g_lastErr = r;
-    if (r != ERROR_SUCCESS) {
-        // 快照失效时的兜底：让 Windows 按数据库里的排布重新扩展
-        r = SetDisplayConfig(0, NULL, 0, NULL, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-    }
     if (r != ERROR_SUCCESS) return FALSE;
 
     g_hidden = FALSE;
@@ -437,14 +458,6 @@ int Disp_ListAttachedKeys(WCHAR outKeys[][32], int maxKeys) {
     free(paths);
     free(modes);
     return count;
-}
-
-BOOL Disp_EnsureExtended(void) {
-    if (Disp_IsHidden()) return Disp_Restore();
-    if (Disp_RecoverIfNeeded()) return TRUE;
-    LONG r = SetDisplayConfig(0, NULL, 0, NULL, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-    g_lastErr = r;
-    return (r == ERROR_SUCCESS);
 }
 
 LONG Disp_LastError(void) { return g_lastErr; }

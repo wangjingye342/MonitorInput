@@ -21,7 +21,10 @@ else
 fi
 
 echo "==> 编译 ($ARCH)"
-swiftc -O \
+obj=$(mktemp -d)
+trap 'rm -f "$obj/wire.o"; rmdir "$obj"' EXIT
+xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/wire.c -o "$obj/wire.o"
+swiftc -O -import-objc-header ../shared/wire.h "$obj/wire.o" \
     -target "${ARCH}-apple-macos12.0" \
     -o "$APP/Contents/MacOS/MonitorInput" \
     Sources/main.swift \

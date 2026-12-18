@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release-*"]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -17,6 +17,11 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+
+      - name: Test shared protocol
+        run: |
+          clang tests/wire.c shared/wire.c -o wire-test
+          python3 tests/check_wire.py ./wire-test
 
       - name: Build
         run: |
@@ -69,15 +74,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: MonitorInput-macos-arm64
-          path: macos/MonitorInput*.dmg
-
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            macos/MonitorInput-${{ env.VER }}.dmg
-            macos/MonitorInput-${{ env.VER }}.zip
+          path: |
+            macos/MonitorInput*.dmg
+            macos/MonitorInput*.zip
 
   windows:
     name: Windows (x64)
@@ -94,6 +93,11 @@ jobs:
           update: false
           install: >-
             mingw-w64-ucrt-x86_64-gcc
+
+      - name: Test shared protocol
+        run: |
+          gcc tests/wire.c shared/wire.c -lbcrypt -o wire-test.exe
+          python tests/check_wire.py ./wire-test.exe
 
       - name: Build
         run: |
@@ -128,8 +132,23 @@ jobs:
           name: MonitorInput-win64-setup
           path: windows/MonitorInput-Setup-*.exe
 
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          files: windows/MonitorInput-Setup-${{ env.VER }}.exe
+          path: bundles
+          merge-multiple: true
+      - name: Verify and publish together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd bundles
+          ver="${GITHUB_REF_NAME#v}"
+          assets=("MonitorInput-Setup-$ver.exe" "MonitorInput-$ver.dmg" "MonitorInput-$ver.zip")
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-from-tag "${assets[@]}" SHA256SUMS.txt

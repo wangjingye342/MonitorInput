@@ -1,13 +1,4 @@
-// link.h — 局域网联动（UDP 广播）
-//
-// 报文（纯文本，方便抓包调试，向后兼容旧版）：
-//   MONITORINPUT/1 RESTORE <型号码或-> <目标输入源代码>     我要切到这一路了，你把对应屏恢复出来
-//   MONITORINPUT/1 SWITCH <型号码或-> <目标输入源代码>      请对端把指定型号的屏切到目标输入源
-//   MONITORINPUT/1 HELLO <本机所在端口> [版本号]            配对用：我在这，你记一下
-//   MONITORINPUT/1 SYNC_INPUT <型号码或-> <端口> <全名|短名> 同步输入源自定义名称
-//   MONITORINPUT/1 SYNC_MON <型号码> <名称>                 同步显示器自定义名称
-//
-// 端口默认 47823，两端要一致。
+// Authenticated v2 link for one explicitly shared screen.
 #pragma once
 #include <windows.h>
 
@@ -54,3 +45,7 @@ const char *Link_LocalIp(void);
 const char *Link_BroadcastTargets(void);
 
 #define LINK_DEFAULT_PORT 47823
+
+void Link_Configure(const char *key, const char *screen);
+BOOL Link_Online(void);
+void Link_SetActive(BOOL active);

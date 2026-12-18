@@ -1,11 +1,5 @@
-// link.c — 局域网联动（UDP 广播 + 配对）
-//
-// 两个设备各自监听同一个 UDP 端口，靠广播报文互相通知：
-//   RESTORE  我要切到这一路了 → 对方把摘掉的屏恢复出来
-//   HELLO    配对/心跳 → 互相记住 IP 和"本机接在哪一路"
-//
-// 报文不带认证：RESTORE 最坏结果是把屏多恢复一次，HELLO 只写自己的地址。
-
+#define _WIN32_WINNT 0x0A00
+#include "../shared/wire.h"
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -24,7 +18,25 @@ static unsigned      g_selfPort = 0;
 static int           g_port = LINK_DEFAULT_PORT;
 static char          g_peer[64] = "";
 static char          g_localIp[64] = "0.0.0.0";
-static DWORD         g_lastReply = 0;
+static SRWLOCK configLock = SRWLOCK_INIT;
+static char secret[21], shared[32];
+static volatile LONG lastSeen, activePort;
+void Link_SetActive(BOOL active) { InterlockedExchange(&activePort, active?1:0); }
+BOOL Link_Online(void) {
+    DWORD t=(DWORD)InterlockedCompareExchange(&lastSeen,0,0);
+    return t && GetTickCount()-t < 16000;
+}
+void Link_Configure(const char *key,const char *screen) {
+    AcquireSRWLockExclusive(&configLock);
+    if(strcmp(secret,key)||strcmp(shared,screen)) {
+        snprintf(secret,sizeof secret,"%s",key);
+        snprintf(shared,sizeof shared,"%s",screen);
+        InterlockedExchange(&lastSeen,0);
+        Link_SetActive(FALSE);
+        g_peer[0]=0;
+    }
+    ReleaseSRWLockExclusive(&configLock);
+}
 static char          g_ver[24] = "";
 static char          g_peerVer[24] = "";
 
@@ -49,49 +61,48 @@ static BOOL isSelfAddr(const char *ip) {
     return FALSE;
 }
 
-static void sendRaw(const char *msg, DWORD ipHostOrder) {
+static BOOL sendRaw(const char *msg, DWORD ipHostOrder) {
     struct sockaddr_in to;
     ZeroMemory(&to, sizeof(to));
     to.sin_family = AF_INET;
     to.sin_port = htons((u_short)g_port);
     to.sin_addr.s_addr = htonl(ipHostOrder);
-    sendto(g_sock, msg, (int)strlen(msg), 0, (struct sockaddr *)&to, sizeof(to));
+    return sendto(g_sock, msg, (int)strlen(msg), 0, (struct sockaddr *)&to, sizeof(to)) != SOCKET_ERROR;
 }
 
 // 广播目标
-static void broadcast(const char *msg) {
-    if (g_sock == INVALID_SOCKET) return;
-
-    // 只发 255.255.255.255 是不够的：这个地址按路由表选出口，本机要是插着
-    // 跃点数更低的虚拟网卡（Meta/Quest 的 198.18.0.x 就是 0，WLAN 是 35），
-    // 包会从那张网卡出去，永远到不了家里的局域网 —— 表现就是"配对永远失败、
-    // 联动永远收不到"。所以每个网段单独算一个定向广播地址各发一遍。
-    for (int i = 0; i < g_netCount; i++) {
-        int bits = g_netBits[i];
-        DWORD mask = (bits <= 0) ? 0u : (bits >= 32 ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - bits)));
-        sendRaw(msg, (g_netIp[i] & mask) | ~mask);
+static BOOL broadcast(const char *body, const char *target) {
+    char packet[MI_CAP];
+    AcquireSRWLockShared(&configLock);
+    BOOL ok = (!target || !strcmp(target, shared)) && mi_pack(secret,shared,body,packet);
+    ReleaseSRWLockShared(&configLock);
+    if (!ok || g_sock==INVALID_SOCKET) return FALSE;
+    BOOL discovery = target == NULL;
+    BOOL sent = FALSE;
+    if (g_peer[0] && Link_Online()) {
+        DWORD ip=inet_addr(g_peer);
+        if (ip!=INADDR_NONE && ip) {
+            // Repeated copies carry the same nonce, so only one is acted on.
+            for(int i=0;i<(discovery?1:3);i++) sent |= sendRaw(packet,ntohl(ip));
+        }
     }
-
-    sendRaw(msg, (DWORD)INADDR_BROADCAST);   // 兜底
-
-    // 已经配对过就直接单播，最可靠，也不怕交换机隔离广播
-    if (g_peer[0]) {
-        struct in_addr ia;
-        ia.s_addr = inet_addr(g_peer);
-        if (ia.s_addr != INADDR_NONE && ia.s_addr != 0) sendRaw(msg, ntohl(ia.s_addr));
+    if (!discovery) return sent;
+    for (int i=0;i<g_netCount;i++) {
+        int bits=g_netBits[i];
+        if(bits<=0 || bits>=31) continue;
+        DWORD mask=0xFFFFFFFFu<<(32-bits);
+        sent |= sendRaw(packet,(g_netIp[i]&mask)|~mask);
     }
-
-    sendRaw(msg, 0x7F000001u);               // 回环：同机双系统/虚拟机
+    return sendRaw(packet,INADDR_BROADCAST) || sent;
 }
 
 BOOL Link_SendHello(void) {
     char msg[128];
     // 后面多带一个版本号：对面在日志里能直接看出装的是哪一版，
     // 排查"功能没生效"时先排除掉"版本不对"这一条。
-    snprintf(msg, sizeof(msg), "MONITORINPUT/1 HELLO %02X %s",
-             g_selfPort & 0xFF, g_ver[0] ? g_ver : "?");
-    broadcast(msg);
-    return TRUE;
+    snprintf(msg, sizeof(msg), "MONITORINPUT/2 HELLO %02X %s %d",
+             g_selfPort & 0xFF, g_ver[0] ? g_ver : "?",(int)activePort);
+    return broadcast(msg, NULL);
 }
 
 const char *Link_PeerVersion(void) { return g_peerVer; }
@@ -105,21 +116,19 @@ void Link_SetVersion(const char *v) {
 BOOL Link_SendRestore(const char *monKey, unsigned int targetPort) {
     char msg[128];
     const char *k = (monKey && monKey[0]) ? monKey : "-";
-    snprintf(msg, sizeof(msg), "MONITORINPUT/1 RESTORE %s %02X", k, targetPort & 0xFF);
-    broadcast(msg);
-    return TRUE;
+    snprintf(msg, sizeof(msg), "MONITORINPUT/2 RESTORE %s %02X", k, targetPort & 0xFF);
+    return monKey && monKey[0] && broadcast(msg, monKey);
 }
 
 // 请对端把指定显示器切到 targetPort（带上型号码，多显示器下绝不误触其它屏幕）。
 BOOL Link_SendSwitch(const char *monKey, unsigned int targetPort) {
     char msg[128];
     if (monKey && monKey[0]) {
-        snprintf(msg, sizeof(msg), "MONITORINPUT/1 SWITCH %s %02X", monKey, targetPort & 0xFF);
+        snprintf(msg, sizeof(msg), "MONITORINPUT/2 SWITCH %s %02X", monKey, targetPort & 0xFF);
     } else {
-        snprintf(msg, sizeof(msg), "MONITORINPUT/1 SWITCH %02X", targetPort & 0xFF);
+        snprintf(msg, sizeof(msg), "MONITORINPUT/2 SWITCH %02X", targetPort & 0xFF);
     }
-    broadcast(msg);
-    return TRUE;
+    return monKey && monKey[0] && broadcast(msg, monKey);
 }
 
 static void sanitizeField(const char *src, char *dst, size_t cap, BOOL stripPipe) {
@@ -140,19 +149,17 @@ BOOL Link_SendSyncInput(const char *monKey, unsigned int port, const char *title
     sanitizeField(title, t, sizeof(t), TRUE);
     sanitizeField((shortName && shortName[0]) ? shortName : title, s, sizeof(s), TRUE);
     const char *k = (monKey && monKey[0]) ? monKey : "-";
-    snprintf(msg, sizeof(msg), "MONITORINPUT/1 SYNC_INPUT %s %02X %s|%s",
+    snprintf(msg, sizeof(msg), "MONITORINPUT/2 SYNC_INPUT %s %02X %s|%s",
              k, port & 0xFF, t, s);
-    broadcast(msg);
-    return TRUE;
+    return monKey && monKey[0] && broadcast(msg, monKey);
 }
 
 BOOL Link_SendSyncMon(const char *monKey, const char *name) {
     if (!monKey || !monKey[0] || !name || !name[0]) return FALSE;
     char n[128], msg[256];
     sanitizeField(name, n, sizeof(n), FALSE);
-    snprintf(msg, sizeof(msg), "MONITORINPUT/1 SYNC_MON %s %s", monKey, n);
-    broadcast(msg);
-    return TRUE;
+    snprintf(msg, sizeof(msg), "MONITORINPUT/2 SYNC_MON %s %s", monKey, n);
+    return monKey && monKey[0] && broadcast(msg, monKey);
 }
 
 void Link_SetSelfPort(unsigned int port) { g_selfPort = port & 0xFF; }
@@ -295,12 +302,14 @@ static void resolveLocalIp(void) {
 
 static DWORD WINAPI linkThread(LPVOID param) {
     (void)param;
-    char buf[512];
+    char buf[MI_CAP], packet[MI_CAP];
+    DWORD refreshed=GetTickCount();
 
     while (InterlockedCompareExchange(&g_run, 1, 1)) {
+        if(GetTickCount()-refreshed>=10000){resolveLocalIp();refreshed=GetTickCount();}
         int fromLen = sizeof(struct sockaddr_in);
         struct sockaddr_in from;
-        int n = recvfrom(g_sock, buf, (int)sizeof(buf) - 1, 0,
+        int n = recvfrom(g_sock, packet, (int)sizeof(packet) - 1, 0,
                          (struct sockaddr *)&from, &fromLen);
         if (n == SOCKET_ERROR) {
             int err = WSAGetLastError();
@@ -309,7 +318,12 @@ static DWORD WINAPI linkThread(LPVOID param) {
             Sleep(200);
             continue;
         }
-        buf[n] = 0;
+        if(n<=0 || memchr(packet,0,n))continue;
+        packet[n]=0;
+        AcquireSRWLockShared(&configLock);
+        int valid=mi_unpack(secret,shared,packet,buf);
+        ReleaseSRWLockShared(&configLock);
+        if(!valid)continue;
 
         char fromIp[64] = "";
         {
@@ -324,7 +338,7 @@ static DWORD WINAPI linkThread(LPVOID param) {
         // 只比对最像局域网的那个，会把从 Meta 网卡发回来的包当成对端。
         if (isSelfAddr(fromIp)) continue;
 
-        if (strncmp(buf, "MONITORINPUT/1 RESTORE", 22) == 0) {
+        if (strncmp(buf, "MONITORINPUT/2 RESTORE", 22) == 0) {
             // RESTORE <key|-> <portHex>
             char monKey[64] = "";
             unsigned int port = 0;
@@ -344,7 +358,7 @@ static DWORD WINAPI linkThread(LPVOID param) {
                 port = (unsigned int)strtoul(tok1, NULL, 16);
             }
             if (g_cb) g_cb("RESTORE", fromIp, monKey, port, "");
-        } else if (strncmp(buf, "MONITORINPUT/1 SWITCH", 21) == 0) {
+        } else if (strncmp(buf, "MONITORINPUT/2 SWITCH", 21) == 0) {
             // SWITCH <portHex> 或 SWITCH <key|-> <portHex>
             char monKey[64] = "";
             unsigned int port = 0;
@@ -364,7 +378,7 @@ static DWORD WINAPI linkThread(LPVOID param) {
                 port = (unsigned int)strtoul(tok1, NULL, 16);
             }
             if (g_cb) g_cb("SWITCH", fromIp, monKey, port, "");
-        } else if (strncmp(buf, "MONITORINPUT/1 SYNC_INPUT", 25) == 0) {
+        } else if (strncmp(buf, "MONITORINPUT/2 SYNC_INPUT", 25) == 0) {
             // SYNC_INPUT <key|-> <portHex> <title>|<short>
             char monKey[64] = "";
             char payload[256] = "";
@@ -390,7 +404,7 @@ static DWORD WINAPI linkThread(LPVOID param) {
                 payload[pl] = 0;
             }
             if (port && payload[0] && g_cb) g_cb("SYNC_INPUT", fromIp, monKey, port, payload);
-        } else if (strncmp(buf, "MONITORINPUT/1 SYNC_MON", 23) == 0) {
+        } else if (strncmp(buf, "MONITORINPUT/2 SYNC_MON", 23) == 0) {
             // SYNC_MON <key> <name>
             char monKey[64] = "";
             char payload[128] = "";
@@ -412,7 +426,7 @@ static DWORD WINAPI linkThread(LPVOID param) {
                 payload[pl] = 0;
             }
             if (monKey[0] && payload[0] && g_cb) g_cb("SYNC_MON", fromIp, monKey, 0, payload);
-        } else if (strncmp(buf, "MONITORINPUT/1 HELLO", 20) == 0) {
+        } else if (strncmp(buf, "MONITORINPUT/2 HELLO", 20) == 0) {
             // HELLO <端口> [版本]
             unsigned int port = 0;
             char *p2 = buf + 20;
@@ -432,15 +446,8 @@ static DWORD WINAPI linkThread(LPVOID param) {
                 g_peerVer[0] = 0;
             }
 
-            if (g_cb) g_cb("HELLO", fromIp, "", port, "");
-
-            // 回一条，让对方也能记住我（2 秒内只回一次，避免两边互相刷）
-            DWORD now = GetTickCount();
-            if (now - g_lastReply > 2000) {
-                g_lastReply = now;
-                Sleep(60);
-                Link_SendHello();
-            }
+            InterlockedExchange(&lastSeen,(LONG)GetTickCount());
+            if (g_cb) g_cb("HELLO", fromIp, "", port, *pe==' ' ? pe+1 : "0");
         }
     }
     return 0;
