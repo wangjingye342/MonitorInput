@@ -144,6 +144,9 @@ jobs:
     needs: [windows, macos]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: bundles
@@ -157,5 +160,5 @@ jobs:
           assets=("MonitorInput-Setup-$ver.exe" "MonitorInput-$ver.dmg" "MonitorInput-$ver.zip")
           for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum "${assets[@]}" > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
             --title "$GITHUB_REF_NAME" --notes-from-tag "${assets[@]}" SHA256SUMS.txt
