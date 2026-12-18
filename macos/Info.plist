@@ -20,6 +20,8 @@
     <string>1.7.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>通过局域网发现已配对的电脑，协同切换共享显示器的输入源。</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
