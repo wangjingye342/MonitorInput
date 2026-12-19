@@ -148,7 +148,7 @@ final class SettingsTabs: NSView {
     }
 }
 
-final class PanelView:final class PanelView: NSView {
+final class PanelView: NSView {
     var model: PanelModel
     var onPickInput: ((UInt16) -> Void)?
     var onPickMonitor: ((Int) -> Void)?
