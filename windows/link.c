@@ -267,7 +267,7 @@ static void resolveLocalIp(void) {
             }
 
             // 顺便记下网段，广播时要按网段各发一份
-            if (sc > 0 && g_netCount < LINK_MAX_NET) {
+            if (sc > 0 && (ip>>17)!=0x6309 && g_netCount < LINK_MAX_NET) {
                 int bits = u->OnLinkPrefixLength;
                 if (bits <= 0 || bits > 32) bits = 24;
                 g_netIp[g_netCount] = ip;
@@ -345,7 +345,19 @@ static DWORD WINAPI linkThread(LPVOID param) {
 
         // 自己发的广播也会回到自己这里，跳过。必须按"所有本机地址"判断：
         // 只比对最像局域网的那个，会把从 Meta 网卡发回来的包当成对端。
-        if (isSelfAddr(fromIp) || mi_pair_enqueue(fromIp,packet)) continue;
+        if (isSelfAddr(fromIp)) continue;
+        if (!strncmp(packet,"MIA2 ",5)) {
+            DWORD source=ntohl(from.sin_addr.s_addr);
+            for(int i=0;i<g_netCount;i++) {
+                int bits=g_netBits[i];
+                if(bits<=0 || bits>=31) continue;
+                if(((source^g_netIp[i])>>(32-bits))==0) {
+                    mi_pair_enqueue(fromIp,packet);
+                    break;
+                }
+            }
+            continue;
+        }
         AcquireSRWLockShared(&configLock);
         int valid=mi_unpack(secret,shared,packet,buf);
         ReleaseSRWLockShared(&configLock);

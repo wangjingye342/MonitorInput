@@ -8,16 +8,13 @@ int main() {
     g_set.tab=STAB_LINK;
     g_set.tabPosition=1;
     SetRow rows[]={
-        {1,SR_GROUP,0,0,L"共享与配对"},
+        {1,SR_GROUP,0,0,L"自动连接"},
         {1,SR_SWITCH,0,0,L"启用局域网联动",L"",TRUE,TRUE},
         {1,SR_ROW,0,0,L"共享显示器",L"主显示器 · LHC907D",FALSE,TRUE},
-        {1,SR_ROW,0,0,L"核对两端词组",L"溪流 · 蜂蜜 · 水母 · 竹林 · 积木"},
-        {1,SR_ROW,0,0,L"词组相同，确认配对",L"192.0.2.11",FALSE,TRUE,TRUE},
-        {1,SR_ROW,0,0,L"取消本次配对",L"",FALSE,TRUE},
         {1,SR_GROUP,0,0,L"连接状态"},
-        {1,SR_ROW,0,0,L"对端状态",L"配对中"},
+        {1,SR_ROW,0,0,L"对端状态",L"正在自动发现"},
         {1,SR_ROW,0,0,L"本机地址",L"192.0.2.10:47823"},
-        {1,SR_ROW,0,0,L"解除配对",L"忘记已配对的电脑"}
+        {1,SR_ROW,0,0,L"忘记此电脑",L"同时关闭联动"}
     };
     g_set.n=sizeof rows/sizeof rows[0];
     memcpy(g_set.rows,rows,sizeof rows);

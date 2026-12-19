@@ -362,6 +362,18 @@ enum Store {
         get { ud.string(forKey: "SharedDisplay") ?? "" }
         set { ud.set(newValue, forKey: "SharedDisplay") }
     }
+    static var identity: String {
+        if let id = ud.string(forKey: "AutoIdentity") { return id }
+        var buf = [CChar](repeating: 0, count: 65)
+        guard mi_identity(&buf) != 0 else { return "" }
+        let id = String(cString: buf)
+        ud.set(id, forKey: "AutoIdentity")
+        return id
+    }
+    static var peerPin: String {
+        get { ud.string(forKey: "PeerPin") ?? "" }
+        set { ud.set(newValue, forKey: "PeerPin") }
+    }
     static var code: String {
         get { ud.string(forKey: "PairingCode") ?? "" }
         set { ud.set(newValue, forKey: "PairingCode") }
@@ -534,6 +546,44 @@ enum Config {
 // MARK: - 局域网联动
 //
 // Authenticated peer-to-peer v2 LAN transport.
+// Main run loop, independent of the settings window.
+enum AutoLink {
+    private static let session = mi_pair_new()
+    static var conflict: Bool { mi_pair_conflict(session) != 0 }
+    static func stop() { mi_pair_reset(session) }
+
+    static func tick(_ keys: [String]) -> Bool {
+        guard Store.linkEnabled, let session else { stop(); return false }
+        if Link.online || Store.peerPin == "legacy" {
+            if Store.peerPin.isEmpty { Store.peerPin = "legacy" }
+            stop()
+            return false
+        }
+        let selected = Store.shared
+        let models: String
+        if selected.isEmpty {
+            models = keys.filter { k in k.utf8.count == 7 && keys.filter { $0 == k }.count == 1 }
+                .sorted().joined(separator: ",")
+        } else {
+            models = keys.filter { $0 == selected }.count > 1 ? "" : selected
+        }
+        let wasConflict = conflict
+        mi_pair_tick(session,Store.identity,models,Store.peerPin,ProcessInfo.processInfo.systemUptime)
+        while let packet = mi_pair_next(session) {
+            let target = String(cString: mi_pair_target(session))
+            Link.transmit(Data(String(cString: packet).utf8),broadcast: target.isEmpty,destination: target)
+        }
+        guard let result = mi_pair_key(session), !Link.online else { return wasConflict != conflict }
+        let code = String(cString: result)
+        guard Store.peerPin.isEmpty || Store.code != code else { return false }
+        Store.shared = String(cString: mi_pair_screen(session))
+        Store.code = code
+        Store.peerPin = String(cString: mi_pair_pin(session))
+        Link.reset()
+        return true
+    }
+}
+
 enum Link {
     static let defaultPort: UInt16 = 47823
 
@@ -566,7 +616,7 @@ enum Link {
     /// 抢了默认路由，包就进了隧道，永远到不了局域网。Windows 那边更典型 ——
     /// 插着 Meta Quest 的虚拟网卡（跃点数 0，WLAN 是 35），广播全从那张网卡出去。
     /// 所以按每张网卡算出 x.x.x.255 各发一份，路由表就没得挑了。
-    static func directedBroadcasts() -> [in_addr] {
+    static func directedBroadcasts(matching source: UInt32? = nil) -> [in_addr] {
         var out: [in_addr] = []
         var ifap: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifap) == 0, let first = ifap else { return out }
@@ -593,6 +643,7 @@ enum Link {
             if (ip >> 16) == 0xA9FE { continue }                    // 169.254 自动私有
             if (ip >> 16) == 0xC612 || (ip >> 16) == 0xC613 { continue }  // 198.18/19 TUN
 
+            if let source, (source & mask) != (ip & mask) { continue }
             let bc = (ip & mask) | ~mask
             out.append(in_addr(s_addr: bc.bigEndian))
         }
@@ -799,8 +850,7 @@ enum Link {
 
     private static var listening = false
 
-    /// 监听同一个 UDP 端口。Windows 点「配对设备」时会广播 HELLO，
-    /// 这里回一条自己的，对面就能把 IP 记下来——这就是全部的配对流程。
+    /// 同一端口接收自动发现和经验证的控制消息。
     static func startListening() {
         if listening { return }
         listening = true
@@ -848,7 +898,12 @@ enum Link {
                 // 自己发的广播会绕回来，别把自己的地址当成对端
                 if ip.isEmpty || isSelf(ip) { continue }
 
-                if mi_pair_enqueue(ip,packet) != 0 { continue }
+                if packet.hasPrefix("MIA2 ") {
+                    if !directedBroadcasts(matching: UInt32(bigEndian: a.s_addr)).isEmpty {
+                        _ = mi_pair_enqueue(ip,packet)
+                    }
+                    continue
+                }
                 var decoded = [CChar](repeating: 0, count: Int(MI_CAP))
                 guard mi_unpack(Store.code,Store.shared,packet,&decoded) != 0 else { continue }
                 let text = String(cString: decoded)
@@ -1157,6 +1212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var closingPanel = false
     /// 连续几次读不到 DDC，用来消抖与状态文案判断
     private var darkTicks = 0
+    private var discoveryTimer: Timer?
     private var tickTimer: Timer?
 
     private var selIndex: Int {
@@ -1531,6 +1587,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func startTicking() {
+        discoveryTimer?.invalidate()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, AutoLink.tick(self.displays.map(\.key)) else { return }
+            self.updateSharedPort()
+            self.settingsWC?.connectionChanged()
+            self.panelView?.refresh(model: self.buildModel())
+        }
+        discoveryTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
         tickTimer?.invalidate()
         tickTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
             self?.tick()
@@ -1676,9 +1741,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         info += "\n\n局域网联动端口：\(Link.port)"
         if !Link.online {
-            info += "（对端离线，首次连接请在两端打开「局域网联动」并搜索附近电脑）"
+            info += "（启用联动后自动发现同一局域网的电脑）"
         } else {
-            info += "（已配对：\(Link.peerIp)）"
+            info += "（已连接：\(Link.peerIp)）"
         }
         alert.informativeText = info
         alert.alertStyle = .informational

@@ -40,7 +40,6 @@ void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn, BOOL op
 void SettingsUpdate(const SetRow *rows, int n);
 void SettingsDismiss(void);
 BOOL SettingsIsOpen(void);
-BOOL SettingsLinkVisible(void);
 
 // 通用单选列表：返回选中的下标，取消返回 -1
 int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, int sel);

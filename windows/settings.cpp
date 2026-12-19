@@ -2,7 +2,7 @@
 //
 // 三个标签页，结构与 macOS 端一致：
 //   0. 显示器       显示器改名 / 本机端口 / 重命名输入源
-//   1. 局域网联动   启用联动 / 配对状态与搜索 / 本机地址 / 名称同步说明
+//   1. 局域网联动   启用联动 / 自动连接状态 / 本机地址 / 名称同步说明
 //   2. 通用与诊断   开机自启 / 配置文件 / 检查更新 / 关于 / 对端版本 / 调试日志
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -680,10 +680,6 @@ void SettingsDismiss(void) {
     HWND h = FindWindowW(SET_CLASS, NULL);
     if (h) DestroyWindow(h);
     g_set.used = FALSE;
-}
-
-BOOL SettingsLinkVisible(void) {
-    return g_set.used && g_set.tab==STAB_LINK;
 }
 
 BOOL SettingsIsOpen(void) {

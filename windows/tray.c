@@ -20,7 +20,7 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "2.1.0"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "2.2.0"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -57,12 +57,9 @@ static int     g_syncCount = 0;
 #define SID_SELF         200   // + 显示器下标
 #define SID_AUTOSTART    400
 #define SID_SHARED 410
-#define SID_APPROVE 411
-#define SID_CANCEL_PAIR 414
 #define SID_HIDE 412
 #define SID_RESET 413
 #define SID_LINK         401
-#define SID_PAIR         402
 #define SID_EDITCFG      403
 #define SID_UPDATE       404
 #define SID_ABOUT        405
@@ -165,7 +162,7 @@ static WCHAR g_prevDev[64] = L"";
 static int   g_darkTicks = 0;      // 连续几次读不到（判断"用户按显示器按键切走了"）
 
 static WCHAR sharedKey[32];
-static char pairingCode[21];
+static char pairingCode[21], autoIdentity[65], peerPin[65];
 static volatile LONG peerActive, restoreRequest, pauseHide;
 static volatile LONG awaiting, awaitingAt;
 static WCHAR popupKey[32];
@@ -1674,6 +1671,8 @@ static void saveOptions(void) {
     HKEY k;
     if(RegCreateKeyExW(HKEY_CURRENT_USER,optionsPath,0,NULL,0,KEY_WRITE,NULL,&k,NULL))return;
     RegSetValueExW(k,L"SharedDisplay",0,REG_SZ,(BYTE*)sharedKey,(wcslen(sharedKey)+1)*sizeof(WCHAR));
+    RegSetValueExA(k,"AutoIdentity",0,REG_SZ,(BYTE*)autoIdentity,strlen(autoIdentity)+1);
+    RegSetValueExA(k,"PeerPin",0,REG_SZ,(BYTE*)peerPin,strlen(peerPin)+1);
     RegSetValueExA(k,"PairingCode",0,REG_SZ,(BYTE*)pairingCode,strlen(pairingCode)+1);
     RegSetValueExW(k,L"LinkEnabled",0,REG_DWORD,(BYTE*)&g_linkOn,sizeof(BOOL));
     RegSetValueExW(k,L"AutoHide",0,REG_DWORD,(BYTE*)&g_autoHide,sizeof(BOOL));
@@ -1688,7 +1687,13 @@ static void loadOptions(void) {
     RegGetValueW(HKEY_CURRENT_USER,optionsPath,L"LinkEnabled",RRF_RT_REG_DWORD,NULL,&g_linkOn,&sz);
     sz=sizeof(BOOL);
     RegGetValueW(HKEY_CURRENT_USER,optionsPath,L"AutoHide",RRF_RT_REG_DWORD,NULL,&g_autoHide,&sz);
-    if(!mi_valid(pairingCode)) {mi_generate(pairingCode);saveOptions();}
+    sz=sizeof autoIdentity;
+    RegGetValueA(HKEY_CURRENT_USER,"Software\\MonitorInputSwitcher","AutoIdentity",RRF_RT_REG_SZ,NULL,autoIdentity,&sz);
+    sz=sizeof peerPin;
+    RegGetValueA(HKEY_CURRENT_USER,"Software\\MonitorInputSwitcher","PeerPin",RRF_RT_REG_SZ,NULL,peerPin,&sz);
+    if(!mi_valid(pairingCode)) mi_generate(pairingCode);
+    if(!*autoIdentity) mi_identity(autoIdentity);
+    saveOptions();
 }
 
 // 指定显示器某一路输入的短名
@@ -1735,41 +1740,52 @@ static BOOL cfgSetSelf(const WCHAR *key, DWORD port) {
 
 // ---------------- 设置窗口 ----------------
 static MIPair *pairSession;
-static double pairTime(void) { return GetTickCount64()/1000.0; }
-static void pairSend(int ready) {
-    if (ready) Link_SendDatagram(mi_pair_packet(pairSession),mi_pair_target(pairSession));
-}
-static void stopPairing(void) {
-    mi_pair_listen(FALSE);
-    pairSend(mi_pair_cancel(pairSession));
-    mi_pair_reset(pairSession);
-}
-static BOOL canPair(void) {
-    return g_linkOn && uniqueMonitor(sharedKey)>=0 && SettingsLinkVisible();
+static BOOL listening;
+static void stopPairing(void) { mi_pair_reset(pairSession); }
+
+// Use the saved display even while Windows has temporarily hidden it.
+// Otherwise offer only locally unique models. Never change g_monSel here.
+static void discoveryModels(char models[128]) {
+    EnterCriticalSection(&g_cs);
+    if(*sharedKey) {
+        if(findMonitorByKey(sharedKey)<0 || uniqueMonitor(sharedKey)>=0)
+            WideCharToMultiByte(CP_UTF8,0,sharedKey,-1,models,128,NULL,NULL);
+    } else {
+        for(int i=0;i<g_monTotal;i++) {
+            char key[8];
+            if(uniqueMonitor(g_mons[i].key)!=i ||
+               WideCharToMultiByte(CP_UTF8,0,g_mons[i].key,-1,key,sizeof key,NULL,NULL)!=8) continue;
+            if(*models) strcat(models,",");
+            strcat(models,key);
+        }
+    }
+    LeaveCriticalSection(&g_cs);
 }
 static void pairingTick(void) {
-    int before=mi_pair_state(pairSession);
-    BOOL active=canPair() && !Link_Online();
-    mi_pair_listen(active || before==MI_FINISH);
-    double now=pairTime();
-    if (!active && before!=MI_DONE && before!=MI_FINISH && before!=MI_IDLE) stopPairing();
-    char key[32]="";
-    if (active || before==MI_FINISH)
-        WideCharToMultiByte(CP_UTF8,0,sharedKey,-1,key,sizeof key,NULL,NULL);
-    for (int i=0;i<32;i++) {
-        int ready=mi_pair_poll(pairSession,key,now);
-        if (ready<0) break;
-        pairSend(ready);
+    if(!g_linkOn || !listening || !pairSession) return;
+    if(Link_Online() || !strcmp(peerPin,"legacy")) {
+        // Keep working links from versions without an identity pin.
+        if(!*peerPin) { strcpy(peerPin,"legacy");saveOptions(); }
+        stopPairing();
+        return;
     }
-    pairSend(mi_pair_step(pairSession,now));
-    int after=mi_pair_state(pairSession);
-    if (after==MI_DONE && before!=MI_DONE && g_linkOn && key[0]) {
-        strcpy(pairingCode,mi_pair_key(pairSession));
+    char models[128]="";
+    discoveryModels(models);
+    int conflict=mi_pair_conflict(pairSession);
+    mi_pair_tick(pairSession,autoIdentity,models,peerPin,GetTickCount64()/1000.0);
+    const char *packet;
+    while((packet=mi_pair_next(pairSession))!=NULL)
+        Link_SendDatagram(packet,mi_pair_target(pairSession));
+    const char *key=mi_pair_key(pairSession);
+    if(key && !Link_Online() && (!*peerPin || strcmp(key,pairingCode))) {
+        MultiByteToWideChar(CP_UTF8,0,mi_pair_screen(pairSession),-1,sharedKey,32);
+        strcpy(pairingCode,key);
+        strcpy(peerPin,mi_pair_pin(pairSession));
         saveOptions();
         configureLink();
         SetEvent(g_evtWork);
-    }
-    if (before!=after) refreshSettings();
+        refreshSettings();
+    } else if(conflict!=mi_pair_conflict(pairSession)) refreshSettings();
 }
 
 static void setRow(SetRow *r, int tab, int kind, int id, int index, const WCHAR *label, const WCHAR *value) {
@@ -1817,7 +1833,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     setRow(&rows[n],STAB_DISPLAY,SR_SWITCH,SID_HIDE,0,L"切走后挂起共享屏",NULL);
     rows[n++].on=g_autoHide;
 
-    setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"共享与配对", NULL);
+    setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"自动连接", NULL);
     setRow(&rows[n], STAB_LINK, SR_SWITCH, SID_LINK, 0, L"启用局域网联动", NULL);
     rows[n].on = g_linkOn;
     n++;
@@ -1825,42 +1841,19 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     int si=uniqueMonitor(sharedKey);
     WCHAR screen[72];
     if(si>=0) swprintf(screen,72,L"%.30ls · %.7ls",g_mons[si].name,sharedKey);
-    else wcscpy(screen,sharedKey[0]?L"未连接或型号重复":L"请选择");
+    else wcscpy(screen,sharedKey[0]?L"未连接或型号重复":L"自动识别");
     setRow(&rows[n++],STAB_LINK,SR_ROW,SID_SHARED,0,L"共享显示器",screen);
-    int stage=mi_pair_state(pairSession);
-    BOOL online=Link_Online();
-    BOOL pending=stage==MI_COMPARE || stage==MI_WAIT || stage==MI_FINISH;
-    if(pending) {
-        WCHAR words[72]=L"", peer[24]=L"";
-        MultiByteToWideChar(CP_UTF8,0,mi_pair_words(pairSession),-1,words,72);
-        MultiByteToWideChar(CP_UTF8,0,mi_pair_peer(pairSession),-1,peer,24);
-        setRow(&rows[n++],STAB_LINK,SR_ROW,0,0,L"核对两端词组",words);
-        rows[n-1].enabled=FALSE;
-        setRow(&rows[n++],STAB_LINK,SR_ROW,SID_APPROVE,0,
-               stage==MI_COMPARE?L"词组相同，确认配对":stage==MI_WAIT?L"等待对方确认":L"正在连接",peer);
-        rows[n-1].enabled=stage==MI_COMPARE;
-        rows[n-1].primary=stage==MI_COMPARE;
-        if(stage!=MI_FINISH) setRow(&rows[n++],STAB_LINK,SR_ROW,SID_CANCEL_PAIR,0,L"取消本次配对",NULL);
-    } else if(!online) {
-        BOOL searching=stage==MI_SEARCH || stage==MI_OFFER;
-        const WCHAR *hint=si<0?L"请先选择共享显示器":
-            stage==MI_TIMEOUT?L"已超时，请在两端打开本页":
-            stage==MI_DECLINED?L"对方已取消":
-            stage==MI_DONE?L"已配对，正在连接":
-            searching?L"正在搜索同一块共享屏":L"请在两台电脑上打开本页";
-        setRow(&rows[n++],STAB_LINK,SR_ROW,searching?SID_CANCEL_PAIR:SID_PAIR,0,
-               searching?L"取消搜索":L"搜索附近电脑",hint);
-        rows[n-1].enabled=g_linkOn && si>=0 && stage!=MI_DONE;
-        rows[n-1].primary=!searching;
-    }
     setRow(&rows[n++],STAB_LINK,SR_GROUP,0,0,L"连接状态",NULL);
     WCHAR pairVal[96];
     if(!g_linkOn)wcscpy(pairVal,L"已关闭");
-    else if(online) {
+    else if(!listening)wcscpy(pairVal,L"无法监听端口，正在重试");
+    else if(Link_Online()) {
         WCHAR ip[40]=L"";
         MultiByteToWideChar(CP_UTF8,0,Link_PeerIp(),-1,ip,40);
         swprintf(pairVal,96,L"在线 · %ls",ip);
-    } else wcscpy(pairVal,pending?L"配对中":L"离线");
+    } else if(mi_pair_conflict(pairSession)) wcscpy(pairVal,L"匹配到多个设备或屏幕，已暂停");
+    else if(!*sharedKey && !g_monTotal) wcscpy(pairVal,L"等待显示器接入");
+    else wcscpy(pairVal,*peerPin?L"等待对方重新上线":L"正在自动发现");
     setRow(&rows[n++],STAB_LINK,SR_ROW,0,0,L"对端状态",pairVal);
     rows[n-1].enabled=FALSE;
 
@@ -1873,8 +1866,8 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     rows[n - 1].enabled = FALSE;
 
 
-    setRow(&rows[n++],STAB_LINK,SR_ROW,SID_RESET,0,L"解除配对",L"忘记已配对的电脑");
-    rows[n-1].enabled=!pending;
+    setRow(&rows[n++],STAB_LINK,SR_ROW,SID_RESET,0,L"忘记此电脑",L"同时关闭联动");
+    rows[n-1].enabled=*peerPin || Link_Online();
 
     // ==================== 标签 2：通用与诊断 ====================
 
@@ -1896,7 +1889,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.1.0");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.2.0");
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 
@@ -2033,7 +2026,7 @@ static void onSettingsAction(int id, int index) {
         break;
 
     case SID_SHARED: {
-        const WCHAR *options[9]={L"不共享"};
+        const WCHAR *options[9]={L"自动识别"};
         WCHAR names[8][96],keys[8][32];
         int n=0,sel=0;
         for(int i=0;i<g_monTotal && n<8;i++) {
@@ -2046,20 +2039,20 @@ static void onSettingsAction(int id, int index) {
         }
         int p=PickBox(g_hwnd,L"仅允许此屏参与联动",options,n+1,sel);
         if(p<0)return;
+        const WCHAR *key=p?keys[p-1]:L"";
+        if(!_wcsicmp(key,sharedKey) || !mi_generate(pairingCode))return;
         stopPairing();
-        wcscpy(sharedKey,p?keys[p-1]:L"");
+        peerPin[0]=0;
+        wcscpy(sharedKey,key);
         saveOptions();configureLink();refreshSettings();SetEvent(g_evtWork);
         return;
     }
-    case SID_APPROVE:
-        if(canPair() && !Link_Online()) pairSend(mi_pair_accept(pairSession,pairTime()));
-        refreshSettings();return;
-    case SID_CANCEL_PAIR:
-        stopPairing();refreshSettings();return;
     case SID_RESET:
-        if(MessageBoxW(g_hwnd,L"忘记已配对的电脑？再次连接时需要在两端确认。",APP_TITLE,
+        if(MessageBoxW(g_hwnd,L"忘记此电脑并关闭联动？重新开启后会自动发现附近设备。",APP_TITLE,
                        MB_YESNO|MB_DEFBUTTON2)==IDYES && mi_generate(pairingCode)){
             stopPairing();
+            peerPin[0]=0;
+            g_linkOn=FALSE;
             saveOptions();configureLink();refreshSettings();
         }
         return;
@@ -2071,16 +2064,6 @@ static void onSettingsAction(int id, int index) {
         saveOptions();configureLink();
         refreshSettings();
         break;
-
-    case SID_PAIR: {
-        if(!canPair() || Link_Online()) return;
-        mi_pair_listen(TRUE);
-        char screen[32]="";
-        WideCharToMultiByte(CP_UTF8,0,sharedKey,-1,screen,sizeof screen,NULL,NULL);
-        pairSend(mi_pair_start(pairSession,screen,pairTime()));
-        refreshSettings();
-        return;
-    }
 
     case SID_EDITCFG:
         openConfigFile();
@@ -2296,7 +2279,7 @@ static void handleCommand(int id) {
         openSettings(id == ID_LINK_SETTINGS);
     } else if (id == ID_EXIT) {
         DestroyWindow(g_hwnd);
-    } else if (id >= 100 && id < 1000 && id!=SID_APPROVE && id!=SID_CANCEL_PAIR && id!=SID_PAIR) {
+    } else if (id >= 100 && id < 1000) {
         // 设置窗口里的动作（SID_*）。正常走 setProc 的点击回调，
         // 这里只是让 --cmd 也能触发，方便自动化验证。
         onSettingsAction(id, g_monSel < 0 ? 0 : g_monSel);
@@ -2320,7 +2303,11 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_TIMER:
         if(wp==3){pairingTick();return 0;}
-        if(wp==2){if(g_linkOn)Link_SendHello();refreshSettings();return 0;}
+        if(wp==2){
+            if(g_linkOn && !listening) listening=Link_Start(g_linkPort,onLinkEvent);
+            if(g_linkOn)Link_SendHello();
+            refreshSettings();return 0;
+        }
         if (wp == TIMER_TRAY_RETRY) {
             if (addTrayIcon()) {
                 KillTimer(hwnd, TIMER_TRAY_RETRY);
@@ -2711,7 +2698,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
 
     Link_SetVersion(APP_VERSION);
 
-    if (!Link_Start(g_linkPort, onLinkEvent))
+    listening=Link_Start(g_linkPort,onLinkEvent);
+    if (!listening)
         dbglog("联动监听启动失败（端口 %d 可能被占用或被防火墙拦截）", g_linkPort);
     else
         dbglog("联动监听已启动，端口 %d，本机 %s，广播目标 %s",
@@ -2720,7 +2708,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     // 启动时如果同目录下已经躺着新版本，先问一句；同时后台静默联网检查新版
     configureLink();
     pairSession=mi_pair_new();
-    SetTimer(g_hwnd,3,850,NULL);
+    SetTimer(g_hwnd,3,1000,NULL);
     SetTimer(g_hwnd,2,4000,NULL);
     CreateThread(NULL,0,workerProc,NULL,0,NULL);
     promptUpdate();

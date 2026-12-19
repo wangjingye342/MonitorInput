@@ -1,6 +1,6 @@
-// Short-lived pairing for two devices sharing one explicitly selected display.
-// Transport and user approval are separate: a datagram can never approve locally.
-#include "pair.h"
+// Background discovery for two computers on a trusted LAN. A model is a
+// routing hint, not proof of ownership. Pin the first unique responder.
+#include "wire.h"
 #include "monocypher/monocypher.h"
 #include <stdlib.h>
 #include <string.h>
@@ -12,22 +12,47 @@
 #include <bcrypt.h>
 #endif
 
+// A fixed-size queue prevents untrusted discovery traffic from flooding the UI loop.
+typedef struct { char ip[16], packet[180]; } Incoming;
+static Incoming queue[32];
+static atomic_uint head,tail;
+static atomic_int accepting;
+static void listenForDiscovery(int enabled) {
+    atomic_store(&accepting,enabled);
+    if(!enabled) atomic_store(&tail,atomic_load(&head));
+}
+int mi_pair_enqueue(const char *ip,const char *s) {
+    if(strncmp(s,"MIA2 ",5)) return 0;
+    if(!atomic_load(&accepting)) return 1;
+    unsigned i=atomic_load(&head);
+    if(i-atomic_load(&tail)<32 && strlen(ip)<16 && strlen(s)<180) {
+        strcpy(queue[i%32].ip,ip);
+        strcpy(queue[i%32].packet,s);
+        atomic_store(&head,i+1);
+    }
+    return 1;
+}
+
 struct MIPair {
-    int state;
-    double expiry;
-    char screen[8], peer[16], words[96], key[21];
-    uint8_t sk[32], pk[32], commit[32], remote[32], proof[32];
+    char models[128], pin[65], pub[65], challenge[21];
+    uint8_t sk[32], pk[32];
+    double nextBroadcast, seen, since, blockedUntil;
+    char screen[8], peer[16], remote[65], theirs[21], key[21];
+    uint8_t proof[32];
+    int verified, sendProof, offset;
     char packet[180], target[16];
 };
 
-MIPair *mi_pair_new(void) { return calloc(1, sizeof(MIPair)); }
-void mi_pair_reset(MIPair *p) { if(p) crypto_wipe(p,sizeof *p); }
+MIPair *mi_pair_new(void) { return calloc(1,sizeof(MIPair)); }
+void mi_pair_reset(MIPair *p) {
+    listenForDiscovery(0);
+    if(p) crypto_wipe(p,sizeof *p);
+}
 void mi_pair_free(MIPair *p) { mi_pair_reset(p); free(p); }
-int mi_pair_state(const MIPair *p) { return p ? p->state : MI_IDLE; }
-const char *mi_pair_peer(const MIPair *p) { return p->peer; }
-const char *mi_pair_words(const MIPair *p) { return p->words; }
-const char *mi_pair_key(const MIPair *p) { return p->state==MI_DONE ? p->key : NULL; }
-const char *mi_pair_packet(const MIPair *p) { return p->packet; }
+int mi_pair_conflict(const MIPair *p) { return p && p->blockedUntil>0; }
+const char *mi_pair_pin(const MIPair *p) { return p->remote; }
+const char *mi_pair_screen(const MIPair *p) { return p->screen; }
+const char *mi_pair_key(const MIPair *p) { return p && p->verified && !p->blockedUntil ? p->key : NULL; }
 const char *mi_pair_target(const MIPair *p) { return p->target; }
 
 static const char digits[]="0123456789ABCDEF";
@@ -46,36 +71,22 @@ static int decode(uint8_t *out,const char *s,int n) {
 static int valid(const char *screen) {
     return screen && strlen(screen)==7 && strspn(screen,"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==7;
 }
-static int begin(MIPair *p,const char *screen,double now,int state) {
-    if(!p || !valid(screen)) return 0;
-    mi_pair_reset(p);
+
+int mi_identity(char out[65]) {
+    uint8_t raw[32];
 #ifdef _WIN32
-    if(BCryptGenRandom(NULL,p->sk,32,BCRYPT_USE_SYSTEM_PREFERRED_RNG)) return 0;
+    if(BCryptGenRandom(NULL,raw,32,BCRYPT_USE_SYSTEM_PREFERRED_RNG)) return 0;
 #else
-    arc4random_buf(p->sk,32);
+    arc4random_buf(raw,32);
 #endif
-    crypto_x25519_public_key(p->pk,p->sk);
-    crypto_blake2b(p->commit,32,p->pk,32);
-    strcpy(p->screen,screen);
-    p->state=state;
-    p->expiry=now+(state==MI_SEARCH ? 45 : 12);
+    encode(out,raw,32);
+    crypto_wipe(raw,32);
     return 1;
 }
 
-// Bind both public keys and the display to the session. Disjoint output bytes
-// supply the saved v2 credential, comparison words and directional MAC key.
+// Keep credentials stable across restarts, including a crash between the
+// two saves. A fresh challenge in each discovery round proves liveness.
 static int derive(MIPair *p,const uint8_t other[32]) {
-    static const char *const words[]={
-        "松林","海湾","月亮","风筝","沙丘","白云","星河","山谷",
-        "雨滴","竹林","小岛","灯塔","秋叶","珊瑚","溪流","雪山",
-        "小鹿","海豚","熊猫","松鼠","海鸥","蝴蝶","白鲸","水母",
-        "蜂鸟","绵羊","河马","白兔","海豹","狐狸","水獭","金鱼",
-        "青柠","橙子","苹果","西瓜","樱桃","菠萝","蓝莓","葡萄",
-        "咖啡","牛奶","蛋糕","面包","蜂蜜","冰糖","桃子","奶酪",
-        "吉他","帆船","气球","相机","火车","单车","钢琴","雨伞",
-        "邮票","铃铛","木马","画笔","积木","书本","闹钟","风车"
-    };
-    _Static_assert(sizeof words / sizeof *words == 64,"word list");
     uint8_t input[107], material[64], zero[32]={0};
     int order=memcmp(p->pk,other,32);
     if(!order) return 0;
@@ -83,167 +94,112 @@ static int derive(MIPair *p,const uint8_t other[32]) {
     if(!crypto_verify32(input,zero)) return 0;
     memcpy(input+32,order<0?p->pk:other,32);
     memcpy(input+64,order<0?other:p->pk,32);
-    memcpy(input+96,"MIP1",4);
+    memcpy(input+96,"MIA2",4);
     memcpy(input+100,p->screen,7);
     crypto_blake2b(material,64,input,sizeof input);
     crypto_wipe(input,sizeof input);
-    memcpy(p->remote,other,32);
+    encode(p->remote,other,32);
     memcpy(p->proof,material,32);
     encode(p->key,material+32,10);
-    snprintf(p->words,sizeof p->words,"%s · %s · %s · %s · %s",
-        words[material[42]&63],words[material[43]&63],words[material[44]&63],
-        words[material[45]&63],words[material[46]&63]);
+
     crypto_wipe(material,sizeof material);
     return 1;
 }
-static void tag(const MIPair *p,char type,const uint8_t sender[32],uint8_t out[16]) {
-    uint8_t data[33];
-    data[0]=(uint8_t)type;
-    memcpy(data+1,sender,32);
+
+static void tag(const MIPair *p,const uint8_t sender[32],const char *first,const char *second,uint8_t out[16]) {
+    uint8_t data[72];
+    memcpy(data,sender,32);
+    memcpy(data+32,first,20);
+    memcpy(data+52,second,20);
     crypto_blake2b_keyed(out,16,p->proof,32,data,sizeof data);
 }
-static int emit(MIPair *p,char type) {
-    char pub[65], extra[65]="";
-    encode(pub,type=='F'?p->commit:p->pk,32);
-    if(type=='R') encode(extra,p->remote,32); // original commitment
-    else if(type!='F') {
-        uint8_t mac[16];
-        tag(p,type,p->pk,mac);
-        encode(extra,mac,16);
-    }
-    snprintf(p->packet,sizeof p->packet,"MIP1 %s %c %s%s%s",p->screen,type,pub,*extra?" ":"",extra);
-    strcpy(p->target,type=='F'?"":p->peer);
-    return 1;
-}
-static void expire(MIPair *p,double now) {
-    if(!p->expiry || now<p->expiry) return;
-    int quiet=p->state==MI_DONE || p->state==MI_OFFER;
-    mi_pair_reset(p);
-    p->state=quiet?MI_IDLE:MI_TIMEOUT;
-}
-int mi_pair_step(MIPair *p,double now) {
-    if(!p) return 0;
-    expire(p,now);
-    switch(p->state) {
-        case MI_SEARCH: return emit(p,'F');
-        case MI_COMPARE: return emit(p,'P');
-        case MI_WAIT: return emit(p,'Y');
-        case MI_FINISH: return emit(p,'A');
-        case MI_DONE: return emit(p,'D');
-        default: return 0;
-    }
-}
-int mi_pair_start(MIPair *p,const char *screen,double now) {
-    return begin(p,screen,now,MI_SEARCH) && emit(p,'F');
-}
-int mi_pair_accept(MIPair *p,double now) {
-    if(!p) return 0;
-    expire(p,now);
-    if(p->state!=MI_COMPARE) return 0;
-    p->state=MI_WAIT;
-    return emit(p,'Y');
-}
-int mi_pair_cancel(MIPair *p) {
-    if(!p || p->state==MI_DONE) return 0;
-    int send=p->state==MI_COMPARE || p->state==MI_WAIT;
-    if(send) emit(p,'X');
-    // Leave only the outgoing cancellation for the transport.
-    crypto_wipe(p,offsetof(MIPair,packet));
-    return send;
-}
-int mi_pair_input(MIPair *p,const char *screen,const char *ip,const char *s,double now) {
-    if(!p || !valid(screen) || !ip || !*ip || strlen(ip)>15 || !s) return 0;
-    expire(p,now);
-    if(p->state==MI_DONE || (p->screen[0] && strcmp(screen,p->screen))) return 0;
+
+// MIA2 MODEL PUBLIC_KEY CHALLENGE [PROOF]. A unicast reply includes the
+// complete announcement so discovery works with one-way broadcast delivery.
+static void receive(MIPair *p,const Incoming *msg,double now) {
+    const char *s=msg->packet;
     size_t n=strlen(s);
-    if(n<79 || strncmp(s,"MIP1 ",5) || memcmp(s+5,screen,7) || s[12]!=' ' || s[14]!=' ') return 0;
-    char type=s[13];
-    uint8_t other[32];
-    if(!decode(other,s+15,32)) return 0;
-    if(type=='F') {
-        if(n!=79 || !memcmp(other,p->commit,32)) return 0;
-        if(p->state==MI_SEARCH) {
-            // Simultaneous searches elect exactly one initiator.
-            if(memcmp(p->commit,other,32)<0) return 0;
-        } else if(p->state==MI_OFFER) {
-            if(!strcmp(ip,p->peer) && !memcmp(other,p->remote,32)) return emit(p,'R');
-            if(strcmp(ip,p->peer)) return 0;
-        } else if(p->state>=MI_COMPARE && p->state<=MI_DONE) return 0;
-        if(!begin(p,screen,now,MI_OFFER)) return 0;
-        memcpy(p->remote,other,32);
-        strcpy(p->peer,ip);
-        return emit(p,'R');
+    if((n!=98 && n!=131) || s[12]!=' ' || s[77]!=' ' || !msg->ip[0]) return;
+    char model[8]={0},nonce[21]={0};
+    memcpy(model,s+5,7);
+    memcpy(nonce,s+78,20);
+    if(!valid(model) || !strstr(p->models,model) || !mi_valid(nonce)) return;
+    if(!memcmp(p->pub,s+13,64) || (*p->pin && memcmp(p->pin,s+13,64))) return;
+    uint8_t other[32],got[16],expected[16];
+    if(!decode(other,s+13,32)) return;
+    if(p->remote[0] && (memcmp(p->remote,s+13,64) || strcmp(p->screen,model))) {
+        p->blockedUntil=now+6;
+        p->verified=0;
+        return;
     }
-    if(n<80 || s[79]!=' ') return 0;
-    if(type=='R') {
-        uint8_t echoed[32];
-        if(n!=144 || p->state!=MI_SEARCH || !decode(echoed,s+80,32) ||
-           memcmp(echoed,p->commit,32) || !derive(p,other)) return 0;
-        strcpy(p->peer,ip);
-        p->state=MI_COMPARE;
-        p->expiry=now+90;
-        crypto_wipe(p->sk,32);
-        return emit(p,'P');
+    if(!p->remote[0]) {
+        strcpy(p->screen,model);
+        if(!derive(p,other)) return;
+        p->since=now;
     }
-    uint8_t got[16], expected[16];
-    if(n!=112 || !strchr("PYADX",type) || strcmp(ip,p->peer) || !decode(got,s+80,16)) return 0;
-    if(p->state==MI_OFFER) {
-        uint8_t check[32];
-        crypto_blake2b(check,32,other,32);
-        if(memcmp(check,p->remote,32)) return 0;
-        MIPair trial=*p;
-        if(!derive(&trial,other)) { crypto_wipe(&trial,sizeof trial); return 0; }
-        tag(&trial,type,other,expected);
-        if(crypto_verify16(expected,got)) { crypto_wipe(&trial,sizeof trial); return 0; }
-        *p=trial;
-        crypto_wipe(&trial,sizeof trial);
-        crypto_wipe(p->sk,32);
-        p->state=MI_COMPARE;
-        p->expiry=now+90;
-    } else {
-        if(p->state<MI_COMPARE || p->state>MI_FINISH || memcmp(other,p->remote,32)) return 0;
-        tag(p,type,other,expected);
-        if(crypto_verify16(expected,got)) return 0;
-    }
-    if(type=='X' && p->state!=MI_FINISH) {
-        mi_pair_reset(p);
-        p->state=MI_DECLINED;
-    } else if(p->state==MI_WAIT && type=='Y') {
-        p->state=MI_FINISH;
-        return emit(p,'A');
-    } else if((p->state==MI_WAIT || p->state==MI_FINISH) &&
-              (type=='A' || (type=='D' && p->state==MI_FINISH))) {
-        p->state=MI_DONE;
-        p->expiry=now+15;
-        return emit(p,'D');
-    }
-    return 0;
+    if(n==131) {
+        if(s[98]!=' ' || !decode(got,s+99,16)) return;
+        tag(p,other,nonce,p->challenge,expected);
+        if(crypto_verify16(expected,got)) return;
+        p->verified=1;
+    } else if(strcmp(nonce,p->theirs)) p->verified=0;
+    strcpy(p->theirs,nonce);
+    strcpy(p->peer,msg->ip);
+    p->seen=now;
 }
 
-// A fixed-size queue prevents untrusted discovery traffic from flooding the UI loop.
-typedef struct { char ip[16], packet[180]; } Incoming;
-static Incoming queue[32];
-static atomic_uint head,tail;
-static atomic_int accepting;
-void mi_pair_listen(int enabled) {
-    atomic_store(&accepting,enabled);
-    if(!enabled) atomic_store(&tail,atomic_load(&head));
-}
-int mi_pair_enqueue(const char *ip,const char *s) {
-    if(strncmp(s,"MIP1 ",5)) return 0;
-    if(!atomic_load(&accepting)) return 1;
-    unsigned i=atomic_load(&head);
-    if(i-atomic_load(&tail)<32 && strlen(ip)<16 && strlen(s)<180) {
-        strcpy(queue[i%32].ip,ip);
-        strcpy(queue[i%32].packet,s);
-        atomic_store(&head,i+1);
+void mi_pair_tick(MIPair *p,const char *id,const char *models,const char *pin,double now) {
+    if(!p || !*models || strlen(models)>=sizeof p->models || strlen(id)!=64 ||
+       (*pin && strlen(pin)!=64)) { mi_pair_reset(p); return; }
+    if(strcmp(p->models,models) || strcmp(p->pin,pin) ||
+       (p->remote[0] && now-p->seen>=7)) {
+        mi_pair_reset(p);
+        if(!decode(p->sk,id,32) || !mi_generate(p->challenge)) return;
+        crypto_x25519_public_key(p->pk,p->sk);
+        encode(p->pub,p->pk,32);
+        strcpy(p->models,models);
+        strcpy(p->pin,pin);
+        listenForDiscovery(1);
     }
-    return 1;
+    for(int count=0;count<32;count++) {
+        unsigned i=atomic_load(&tail);
+        if(i==atomic_load(&head)) break;
+        Incoming msg=queue[i%32];
+        atomic_store(&tail,i+1);
+        receive(p,&msg,now);
+    }
+    if(now>=p->blockedUntil) p->blockedUntil=0;
+    int stable=*pin || now-p->since>=3;
+    if(!stable || p->blockedUntil) p->verified=0;
+    p->sendProof=stable && !p->blockedUntil && *p->peer;
+    p->offset=-1;
+    if(now>=p->nextBroadcast) {
+        p->offset=0;
+        p->nextBroadcast=now+2;
+    }
 }
-int mi_pair_poll(MIPair *p,const char *screen,double now) {
-    unsigned i=atomic_load(&tail);
-    if(i==atomic_load(&head)) return -1;
-    Incoming msg=queue[i%32];
-    atomic_store(&tail,i+1);
-    return mi_pair_input(p,screen,msg.ip,msg.packet,now);
+
+const char *mi_pair_next(MIPair *p) {
+    if(!p) return NULL;
+    while(p->offset>=0) {
+        const char *start=p->models+p->offset;
+        size_t len=strcspn(start,",");
+        p->offset=start[len] ? p->offset+(int)len+1 : -1;
+        if(len!=7) continue;
+        char model[8]={0};
+        memcpy(model,start,7);
+        if(!valid(model)) continue;
+        snprintf(p->packet,sizeof p->packet,"MIA2 %s %s %s",model,p->pub,p->challenge);
+        p->target[0]=0;
+        return p->packet;
+    }
+    if(!p->sendProof) return NULL;
+    p->sendProof=0;
+    uint8_t mac[16];
+    char proof[33];
+    tag(p,p->pk,p->challenge,p->theirs,mac);
+    encode(proof,mac,16);
+    snprintf(p->packet,sizeof p->packet,"MIA2 %s %s %s %s",p->screen,p->pub,p->challenge,proof);
+    strcpy(p->target,p->peer);
+    return p->packet;
 }
