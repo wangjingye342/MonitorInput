@@ -87,6 +87,17 @@ static BOOL broadcast(const char *body, const char *target) {
         }
     }
     if (!discovery) return sent;
+    return Link_PairDatagram(packet,"") || sent;
+}
+
+// Pairing uses the same LAN interfaces and port as authenticated HELLO.
+BOOL Link_PairDatagram(const char *packet,const char *target) {
+    if (g_sock==INVALID_SOCKET) return FALSE;
+    if (*target) {
+        DWORD ip=inet_addr(target);
+        return ip && ip!=INADDR_NONE && sendRaw(packet,ntohl(ip));
+    }
+    BOOL sent=FALSE;
     for (int i=0;i<g_netCount;i++) {
         int bits=g_netBits[i];
         if(bits<=0 || bits>=31) continue;
@@ -320,10 +331,6 @@ static DWORD WINAPI linkThread(LPVOID param) {
         }
         if(n<=0 || memchr(packet,0,n))continue;
         packet[n]=0;
-        AcquireSRWLockShared(&configLock);
-        int valid=mi_unpack(secret,shared,packet,buf);
-        ReleaseSRWLockShared(&configLock);
-        if(!valid)continue;
 
         char fromIp[64] = "";
         {
@@ -336,7 +343,11 @@ static DWORD WINAPI linkThread(LPVOID param) {
 
         // 自己发的广播也会回到自己这里，跳过。必须按"所有本机地址"判断：
         // 只比对最像局域网的那个，会把从 Meta 网卡发回来的包当成对端。
-        if (isSelfAddr(fromIp)) continue;
+        if (isSelfAddr(fromIp) || mi_pair_enqueue(fromIp,packet)) continue;
+        AcquireSRWLockShared(&configLock);
+        int valid=mi_unpack(secret,shared,packet,buf);
+        ReleaseSRWLockShared(&configLock);
+        if(!valid)continue;
 
         if (strncmp(buf, "MONITORINPUT/2 RESTORE", 22) == 0) {
             // RESTORE <key|-> <portHex>

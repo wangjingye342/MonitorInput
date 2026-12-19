@@ -620,8 +620,11 @@ enum Link {
         let data = Data(String(cString: packet).utf8)
         lastSent = msg
         if !discovery { Log.w("→ \(msg)") }
-        let p = port
+        return transmit(data,broadcast: discovery,destination: online ? peerIp : "")
+    }
 
+    @discardableResult static func transmit(_ data: Data,broadcast: Bool,destination: String) -> Bool {
+        let p = port
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
@@ -647,14 +650,14 @@ enum Link {
             }
         }
 
-        if discovery {
+        if broadcast {
             for bc in directedBroadcasts() { sendTo(bc) }
             sendTo(in_addr(s_addr: INADDR_BROADCAST))
         }
-        if online && !peerIp.isEmpty {
+        if !destination.isEmpty {
             var a = in_addr()
-            if inet_pton(AF_INET, peerIp, &a) == 1 {
-                for _ in 0..<(discovery ? 1 : 3) { sendTo(a) }
+            if inet_pton(AF_INET, destination, &a) == 1 {
+                for _ in 0..<(broadcast ? 1 : 3) { sendTo(a) }
             }
         }
         return sent
@@ -837,10 +840,6 @@ enum Link {
                 guard Store.linkEnabled else { continue }
                 guard n < buf.count, !buf[..<n].contains(0),
                       let packet = String(bytes: buf[0..<n], encoding: .utf8) else { continue }
-                var decoded = [CChar](repeating: 0, count: Int(MI_CAP))
-                guard mi_unpack(Store.code,Store.shared,packet,&decoded) != 0 else { continue }
-                let text = String(cString: decoded)
-
                 var a = from.sin_addr
                 var ipbuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
                 inet_ntop(AF_INET, &a, &ipbuf, socklen_t(INET_ADDRSTRLEN))
@@ -848,6 +847,11 @@ enum Link {
 
                 // 自己发的广播会绕回来，别把自己的地址当成对端
                 if ip.isEmpty || isSelf(ip) { continue }
+
+                if mi_pair_enqueue(ip,packet) != 0 { continue }
+                var decoded = [CChar](repeating: 0, count: Int(MI_CAP))
+                guard mi_unpack(Store.code,Store.shared,packet,&decoded) != 0 else { continue }
+                let text = String(cString: decoded)
 
                 lastRecv = "\(ip) \(text)"
                 if !text.hasPrefix("MONITORINPUT/2 HELLO ") { Log.w("← \(ip) \(text)") }

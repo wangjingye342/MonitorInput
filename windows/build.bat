@@ -7,6 +7,10 @@ windres app.rc -O coff -o app.res
 if errorlevel 1 goto fail
 
 echo [2/3] 编译 C / C++ 源码...
+gcc -O2 -c ../shared/monocypher/monocypher.c -o monocypher.o
+if errorlevel 1 goto fail
+gcc -O2 -c ../shared/pair.c -o pair.o
+if errorlevel 1 goto fail
 gcc -O2 -c ../shared/wire.c -o wire.o
 if errorlevel 1 goto fail
 gcc -O2 -c tray.c      -o tray.o
@@ -25,11 +29,11 @@ if errorlevel 1 goto fail
 
 echo [3/3] 链接...
 g++ -static -O2 -s -mwindows -o MonitorInput.exe ^
-    wire.o tray.o popup.o settings.o renamebox.o display.o link.o update.o app.res ^
+    monocypher.o pair.o wire.o tray.o popup.o settings.o renamebox.o display.o link.o update.o app.res ^
     -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -liphlpapi -luxtheme -lwinhttp -lbcrypt
 if errorlevel 1 goto fail
 
-del /q wire.o tray.o popup.o settings.o renamebox.o display.o link.o update.o app.res 2>nul
+del /q monocypher.o pair.o wire.o tray.o popup.o settings.o renamebox.o display.o link.o update.o app.res 2>nul
 echo.
 echo 编译完成: MonitorInput.exe
 pause

@@ -12,11 +12,12 @@ typedef void (*LinkCallback)(const char *verb, const char *fromIp, const char *m
 BOOL Link_Start(int port, LinkCallback cb);
 void Link_Stop(void);
 
-// 本机接在哪一路（HELLO 报文里带上，配对后对方就能在滑块上标出来）
+// 本机接在哪一路（HELLO 报文里带上，配对后对方就能在按钮上标出来）
 void Link_SetSelfPort(unsigned int port);
 
 // 广播一条 HELLO，请对方回一条
 BOOL Link_SendHello(void);
+BOOL Link_PairDatagram(const char *packet, const char *target);
 
 // 广播一条 RESTORE（带上目标显示器型号码）
 BOOL Link_SendRestore(const char *monKey, unsigned int targetPort);

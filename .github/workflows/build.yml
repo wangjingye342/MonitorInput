@@ -22,6 +22,8 @@ jobs:
         run: |
           clang tests/wire.c shared/wire.c -o wire-test
           python3 tests/check_wire.py ./wire-test
+          clang -O2 tests/pair.c shared/pair.c shared/monocypher/monocypher.c -o pair-test
+          ./pair-test
 
       - name: Build
         run: |
@@ -36,7 +38,9 @@ jobs:
           sed '/^let app = NSApplication.shared/,$d' macos/Sources/main.swift > "$tmp/main.swift"
           cat tests/preview.swift >> "$tmp/main.swift"
           clang -c shared/wire.c -o "$tmp/wire.o"
-          swiftc -import-objc-header shared/wire.h "$tmp/wire.o" "$tmp/main.swift" \
+          clang -c shared/pair.c -o "$tmp/pair.o"
+          clang -c shared/monocypher/monocypher.c -o "$tmp/monocypher.o"
+          swiftc -import-objc-header shared/wire.h "$tmp"/*.o "$tmp/main.swift" \
             macos/Sources/{Glass,Settings,Update}.swift -framework Cocoa -framework IOKit -o "$tmp/render"
           "$tmp/render"
       - uses: actions/upload-artifact@v4
@@ -113,6 +117,8 @@ jobs:
       - name: Test shared protocol
         run: |
           echo "GCC_DIR=$(cygpath -w /ucrt64/bin)" >> "$GITHUB_ENV"
+          gcc -O2 tests/pair.c shared/pair.c shared/monocypher/monocypher.c -lbcrypt -o pair-test.exe
+          ./pair-test.exe
           gcc tests/wire.c shared/wire.c -lbcrypt -o wire-test.exe
       - name: Check Windows HMAC compatibility
         shell: pwsh

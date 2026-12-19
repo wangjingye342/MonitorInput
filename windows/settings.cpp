@@ -60,6 +60,7 @@ typedef struct {
     UiTheme th;
     float  scale;
     int    w, h;           // 像素
+    int    pressedAction;
     int    hover;          // 当前悬停的 rows 下标，-1 = 无
     int    hoverTab;       // 当前悬停的 tab 下标，-1 = 无
     BOOL   hoverClose;
@@ -501,6 +502,8 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_LBUTTONDOWN: {
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        int row=hitRow(h,x,y);
+        g_set.pressedAction=row>=0 ? g_set.rows[row].id : -1;
         float sc = scOf(h);
         if (sc > 0 && y < (int)(TITLE_H * sc) && !hitClose(h, x, y)) {
             ReleaseCapture();
@@ -515,7 +518,7 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         int t = hitTab(h, x, y);
         if (t >= 0) { switchTab(h, t); return 0; }
         int i = hitRow(h, x, y);
-        if (i >= 0 && g_set.rows[i].enabled && g_set.cb) {
+        if (i >= 0 && g_set.pressedAction==g_set.rows[i].id && g_set.rows[i].enabled && g_set.cb) {
             g_set.cb(g_set.rows[i].id, g_set.rows[i].index);
         }
         return 0;
@@ -664,6 +667,10 @@ void SettingsDismiss(void) {
     HWND h = FindWindowW(SET_CLASS, NULL);
     if (h) DestroyWindow(h);
     g_set.used = FALSE;
+}
+
+BOOL SettingsLinkVisible(void) {
+    return g_set.used && g_set.tab==STAB_LINK;
 }
 
 BOOL SettingsIsOpen(void) {

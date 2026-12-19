@@ -22,9 +22,11 @@ fi
 
 echo "==> 编译 ($ARCH)"
 obj=$(mktemp -d)
-trap 'rm -f "$obj/wire.o"; rmdir "$obj"' EXIT
+trap 'rm -f "$obj"/*.o; rmdir "$obj"' EXIT
 xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/wire.c -o "$obj/wire.o"
-swiftc -O -import-objc-header ../shared/wire.h "$obj/wire.o" \
+xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/pair.c -o "$obj/pair.o"
+xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/monocypher/monocypher.c -o "$obj/monocypher.o"
+swiftc -O -import-objc-header ../shared/wire.h "$obj"/*.o \
     -target "${ARCH}-apple-macos12.0" \
     -o "$APP/Contents/MacOS/MonitorInput" \
     Sources/Glass.swift \

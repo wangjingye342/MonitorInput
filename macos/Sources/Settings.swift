@@ -189,6 +189,48 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var mirrorStatusLabel: NSTextField?
     private var mirrorBtn: NSButton?
     private var pairTimer: Timer?
+    private let pairing = mi_pair_new()
+    private var lastPairState: Int = -1
+    private var linkWasOnline = false
+    private var pairState: Int { Int(mi_pair_state(pairing)) }
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
+    private var canPair: Bool {
+        guard window != nil, selectedTab == 1, Store.linkEnabled, !Store.shared.isEmpty, !Link.online else { return false }
+        return (0..<displayCount()).filter { self.displayKey($0)==Store.shared }.count == 1
+    }
+    deinit { pairTimer?.invalidate(); mi_pair_free(pairing) }
+
+    private func sendPair(_ ready: Int32) {
+        guard ready>0 else { return }
+        let target = String(cString:mi_pair_target(pairing))
+        let data = Data(String(cString:mi_pair_packet(pairing)).utf8)
+        Link.transmit(data,broadcast:target.isEmpty,destination:target)
+    }
+    private func abandonPairing() {
+        sendPair(mi_pair_cancel(pairing))
+        mi_pair_reset(pairing)
+    }
+    private func handlePairing() {
+        let before = pairState
+        let active = canPair
+        if !active && before != MI_DONE && before != MI_FINISH && before != MI_IDLE { abandonPairing() }
+        let screen = active || before == MI_FINISH ? Store.shared : ""
+        let time = now
+        for _ in 0..<32 {
+            let ready = mi_pair_poll(pairing,screen,time)
+            if ready < 0 { break }
+            sendPair(ready)
+        }
+        sendPair(mi_pair_step(pairing,time))
+        if before != MI_DONE && pairState == MI_DONE && !screen.isEmpty && Store.linkEnabled {
+            Store.code = String(cString:mi_pair_key(pairing))
+            Link.reset()
+            onChanged()
+        }
+        if window != nil && selectedTab == 1 && (pairState != lastPairState || linkWasOnline != Link.online) {
+            switchTab(1)
+        }
+    }
     private var diagView: NSTextView?
     private var verLabel: NSTextField?
 
@@ -223,6 +265,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         w.contentView = buildRoot()
         w.center()
         window = w
+        if pairTimer == nil {
+            pairTimer = Timer.scheduledTimer(withTimeInterval: 0.85, repeats: true) { [weak self] _ in
+                self?.handlePairing()
+            }
+        }
 
         switchTab(selectedTab)
         NSApp.activate(ignoringOtherApps: true)
@@ -230,9 +277,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        pairTimer?.invalidate()
-        pairTimer = nil
         window = nil
+        if pairState != MI_DONE && pairState != MI_FINISH { abandonPairing() }
     }
 
     func refreshDynamicLabels() {
@@ -305,6 +351,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     private func switchTab(_ index: Int) {
+        if index != 1 && pairState != MI_DONE && pairState != MI_FINISH { abandonPairing() }
         selectedTab = index
         tabControl?.selectedSegment = index
         guard let holder = contentHolder else { return }
@@ -501,14 +548,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         let enableToggle = ClosureToggle(on: Store.linkEnabled)
         enableToggle.onToggle = { [weak self] on in
+            self?.abandonPairing()
             Store.linkEnabled = on
             Link.reset()
-            self?.updatePeerUI()
             self?.onChanged()
+            self?.switchTab(1)
         }
         card.addRow(makeSettingRow(
             title: "启用局域网联动",
-            subtitle: "两台电脑选择同一台共享显示器，并使用相同的配对码。支持 Windows 和 Mac 任意组合。",
+            subtitle: "在两台电脑上选择同一台共享显示器，打开本页。",
             control: enableToggle
         ))
 
@@ -527,19 +575,47 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let select = ClosurePopUp(items: names, selected: choices.firstIndex(of: Store.shared) ?? 0)
         select.onSelect = { [weak self] i in
             guard choices.indices.contains(i) else { return }
+            self?.abandonPairing()
             Store.shared = choices[i]
             Link.reset()
             self?.onChanged()
-            self?.updatePeerUI()
+            self?.switchTab(1)
         }
         card.addRow(makeSettingRow(title: "共享显示器", control: select))
-        let edit = NSButton(title: "查看或输入对端的码",target: self,action: #selector(editCode))
-        card.addRow(makeSettingRow(title: "配对码", control: edit))
+        let stage = pairState
+        lastPairState = stage
+        linkWasOnline = Link.online
+        let pending = stage == MI_COMPARE || stage == MI_WAIT || stage == MI_FINISH
+        if pending {
+            let words = NSTextField(labelWithString: String(cString:mi_pair_words(pairing)))
+            words.font = NSFont.systemFont(ofSize:13,weight:.medium)
+            card.addRow(makeSettingRow(title:"核对两端词组",control:words))
+            let peer = String(cString:mi_pair_peer(pairing))
+            let accept = NSButton(title:stage == MI_COMPARE ? "词组相同，确认配对" : (stage == MI_WAIT ? "等待对方确认" : "正在连接"),
+                                  target:self,action:#selector(approvePairing))
+            accept.isEnabled = stage == MI_COMPARE
+            card.addRow(makeSettingRow(title:peer,control:accept))
+            if stage != MI_FINISH {
+                card.addRow(makeSettingRow(title:"本次配对",control:NSButton(title:"取消",target:self,action:#selector(cancelPairing))))
+            }
+        } else if !linkWasOnline {
+            let searching = stage == MI_SEARCH || stage == MI_OFFER
+            let hint = !canPair ? "请启用联动并选择共享显示器" :
+                stage == MI_TIMEOUT ? "已超时，请在两端打开本页" :
+                stage == MI_DECLINED ? "对方已取消" :
+                stage == MI_DONE ? "已配对，正在连接" :
+                searching ? "正在搜索同一块共享屏" : "只需在一台电脑上搜索"
+            let button = NSButton(title:searching ? "取消搜索" : "搜索附近电脑",target:self,
+                                  action:searching ? #selector(cancelPairing) : #selector(doPair))
+            button.isEnabled = canPair && stage != MI_DONE
+            card.addRow(makeSettingRow(title:"附近电脑",subtitle:hint,control:button))
+        }
         addFullWidth(stack, card)
 
         addSectionHeader(stack, "连接状态")
         let status = CardView()
-        let reset = NSButton(title: "更换配对码",target: self,action: #selector(resetCode))
+        let reset = NSButton(title: "忘记已配对的电脑",target: self,action: #selector(resetCode))
+        reset.isEnabled = !pending
 
         let dot = StatusDotView(color: .systemGray)
         peerDot = dot
@@ -548,11 +624,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         pLbl.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .medium)
         peerLabel = pLbl
 
-        let pairBtn = NSButton(title: "搜索另一台电脑", target: self, action: #selector(doPair))
-        pairBtn.bezelStyle = .rounded
-        pairBtn.controlSize = .small
-
-        let peerRight = NSStackView(views: [dot, pLbl, pairBtn])
+        let peerRight = NSStackView(views: [dot, pLbl])
         peerRight.orientation = .horizontal
         peerRight.spacing = 8
         peerRight.alignment = .centerY
@@ -806,7 +878,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             peerDot?.color = .systemGray
             peerLabel?.stringValue = "离线"
             peerLabel?.textColor = .secondaryLabelColor
-            peerDetailLabel?.stringValue = "请核对两端的共享屏和配对码"
+            peerDetailLabel?.stringValue = "连接后可直接切换，共享屏以外的显示器不受影响。"
         } else {
             peerDot?.color = .systemGreen
             peerLabel?.stringValue = Link.peerIp
@@ -847,66 +919,31 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    @objc private func editCode() {
-        let a = NSAlert()
-        a.messageText = "配对码"
-        a.informativeText = "两台电脑使用同一个 20 位配对码。"
-        let field = NSTextField(frame: NSRect(x: 0,y: 0,width: 280,height: 26))
-        field.stringValue = Store.code
-        a.accessoryView = field
-        a.addButton(withTitle: "确定")
-        a.addButton(withTitle: "取消")
-        guard a.runModal() == .alertFirstButtonReturn else { return }
-        let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard mi_valid(value) != 0 else {
-            let error = NSAlert()
-            error.messageText = "请输入 20 位数字或 A–F 字母"
-            error.runModal()
-            return
-        }
-        Store.code = value
-        Link.reset()
-        updatePeerUI()
+    @objc private func approvePairing() {
+        guard canPair && pairState == MI_COMPARE else { return }
+        sendPair(mi_pair_accept(pairing,now))
+        switchTab(1)
     }
-
+    @objc private func cancelPairing() {
+        abandonPairing()
+        switchTab(1)
+    }
+    @objc private func doPair() {
+        guard canPair else { return }
+        sendPair(mi_pair_start(pairing,Store.shared,now))
+        switchTab(1)
+    }
     @objc private func resetCode() {
         let a = NSAlert()
-        a.messageText = "更换配对码并断开当前联动？"
-        a.addButton(withTitle: "确定")
+        a.messageText = "忘记已配对的电脑？"
+        a.informativeText = "再次连接时需要在两端确认。"
         a.addButton(withTitle: "取消")
-        if a.runModal() == .alertFirstButtonReturn {
+        a.addButton(withTitle: "忘记")
+        if a.runModal() == .alertSecondButtonReturn {
+            abandonPairing()
             Store.renewCode()
             Link.reset()
-            updatePeerUI()
-        }
-    }
-
-    @objc private func doPair() {
-        guard Store.linkEnabled else {
-            updatePeerUI()
-            return
-        }
-        Link.pair()
-        peerDot?.color = .systemOrange
-        peerLabel?.textColor = .secondaryLabelColor
-        peerLabel?.stringValue = "正在搜索…"
-
-        pairTimer?.invalidate()
-        var ticks = 0
-        pairTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] t in
-            guard let self else { t.invalidate(); return }
-            ticks += 1
-            if Link.online {
-                self.updatePeerUI()
-                t.invalidate()
-                return
-            }
-            if ticks >= 14 {
-                self.peerDot?.color = .systemGray
-                self.peerLabel?.stringValue = "未找到对端"
-                self.peerDetailLabel?.stringValue = "请确认另一台电脑已打开 MonitorInput 且在同一网段"
-                t.invalidate()
-            }
+            switchTab(1)
         }
     }
 
