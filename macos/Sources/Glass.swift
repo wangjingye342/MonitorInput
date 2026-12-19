@@ -40,7 +40,7 @@ struct Glass {
         func glow(_ x: CGFloat, _ tint: NSColor) {
             let center = NSPoint(x:r.width*x,y:r.height*0.15)
             NSGradient(starting:tint,ending:tint.withAlphaComponent(0))?.draw(
-                from:center, radius:0, to:center, radius:r.width*0.63, options:[])
+                fromCenter:center, radius:0, toCenter:center, radius:r.width*0.63, options:[])
         }
         glow(0.97,color(dark ? 0x7764ee : 0xbbabff,dark ? 0.24 : 0.4))
         glow(0.06,color(dark ? 0x1299bb : 0x74e5ee,dark ? 0.26 : 0.34))

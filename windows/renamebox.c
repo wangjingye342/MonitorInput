@@ -96,15 +96,15 @@ static void DrawBtn(HDC dc, RECT rc, const WCHAR *text, BOOL primary, BOOL hot) 
                  : g_rb.th.accent;
         fg = g_rb.th.onAccent;
     } else {
-        bg = hot ? (g_rb.th.dark ? RGB(58, 59, 68) : RGB(232, 232, 236))
-                 : (g_rb.th.dark ? RGB(46, 47, 55) : RGB(240, 240, 244));
+        bg = hot ? (g_rb.th.dark ? RGB(54, 76, 112) : RGB(232, 232, 236))
+                 : (g_rb.th.dark ? RGB(40, 56, 84) : RGB(240, 240, 244));
         fg = g_rb.th.textMain;
     }
     br = CreateSolidBrush(bg);
     HPEN pen = CreatePen(PS_SOLID, 1, primary ? bg : g_rb.th.fieldBorder);
     HGDIOBJ ob = SelectObject(dc, br);
     HGDIOBJ op = SelectObject(dc, pen);
-    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, DIP(8), DIP(8));
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, DIP(24), DIP(24));
     SelectObject(dc, ob);
     SelectObject(dc, op);
     DeleteObject(br);
@@ -150,7 +150,7 @@ static void Paint(HWND h) {
     HPEN fp = CreatePen(PS_SOLID, 1, g_rb.th.fieldBorder);
     HGDIOBJ op = SelectObject(dc, fp);
     HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    RoundRect(dc, er.left, er.top, er.right, er.bottom, DIP(7), DIP(7));
+    RoundRect(dc, er.left, er.top, er.right, er.bottom, DIP(16), DIP(16));
     SelectObject(dc, op);
     SelectObject(dc, ob);
     DeleteObject(fp);

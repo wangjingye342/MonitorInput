@@ -9,8 +9,10 @@
 #include <windowsx.h>
 #include <gdiplus.h>
 #include <math.h>
+#include <algorithm>
 #include <stdio.h>
 #include "settings.h"
+#include "glass.h"
 #include "popup.h"     // UiTheme / PopupGetTheme
 
 using namespace Gdiplus;
@@ -27,16 +29,16 @@ using namespace Gdiplus;
 typedef HRESULT (WINAPI *PFN_DwmSet2)(HWND, DWORD, LPCVOID, DWORD);
 
 // ---------------- 布局常量（DIP） ----------------
-static const int SET_W      = 460;
-static const int TITLE_H    = 44;
-static const int TAB_BAR_H  = 44;
-static const int HEAD_H     = TITLE_H + TAB_BAR_H;  // 88
+static const int SET_W      = 526;
+static const int TITLE_H    = 58;
+static const int TAB_BAR_H  = 48;
+static const int HEAD_H     = TITLE_H + TAB_BAR_H;
 static const int H_GROUP    = 24;
-static const int H_ROW      = 40;
+static const int H_ROW      = 44;
 static const int H_SEP      = 10;
-static const int PAD_X      = 18;
+static const int PAD_X      = 22;
 static const int PAD_TOP    = 12;
-static const int PAD_BOT    = 18;
+static const int PAD_BOT    = 22;
 static const int CARD_GAP   = 14;
 static const int TAB_COUNT  = 3;
 static const int MAX_ROWS   = 48;
@@ -52,6 +54,8 @@ typedef struct {
     SetRow rows[MAX_ROWS];
     int    n;
     int    tab;            // 当前选中的标签页 0..2
+    float tabPosition;
+    int maxWidth, maxHeight;
     SetActionFn cb;
     UiTheme th;
     float  scale;
@@ -135,12 +139,12 @@ static void Text2(Graphics &g, const WCHAR *s, Font *f, RectF rc, Color c, Strin
 
 // ---------------- 分页布局计算 ----------------
 static RectF tabTrackDip(void) {
-    return RectF((REAL)PAD_X, (REAL)(TITLE_H + 4), (REAL)(SET_W - PAD_X * 2), 32.0f);
+    return RectF((REAL)PAD_X, (REAL)(TITLE_H + 4), (REAL)(SET_W - PAD_X * 2), 42.0f);
 }
 
 static RectF tabItemDip(int t) {
     RectF tr = tabTrackDip();
-    float pad = 3.0f;
+    float pad = 4.0f;
     float gap = 3.0f;
     float w = (tr.Width - pad * 2 - gap * (TAB_COUNT - 1)) / TAB_COUNT;
     return RectF(tr.X + pad + t * (w + gap), tr.Y + pad, w, tr.Height - pad * 2);
@@ -190,10 +194,20 @@ static void computeSize(void) {
         anyBefore = TRUE;
     }
 
+    // Reserve the tallest page so the window stays still when changing tabs.
+    int heights[TAB_COUNT] = {};
+    for (int i=0; i<g_set.n; ++i) {
+        const SetRow &row=g_set.rows[i];
+        int &height=heights[row.tab];
+        if (row.kind==SR_GROUP) height += (height ? CARD_GAP : 0) + H_GROUP + 4;
+        else height += row.kind==SR_SEP ? H_SEP : H_ROW;
+    }
+    for (int content:heights) y=std::max(y,HEAD_H+PAD_TOP+content);
     int hgt = y + PAD_BOT;
-    if (hgt < 260) hgt = 260;
-    g_set.h = S((float)hgt);
     g_set.w = S((float)SET_W);
+    if (g_set.maxWidth>0) g_set.w=std::min(g_set.w,g_set.maxWidth);
+    if (g_set.maxHeight>0) g_set.w=std::min(g_set.w,g_set.maxHeight*SET_W/hgt);
+    g_set.h = (g_set.w*hgt + SET_W/2)/SET_W;
 }
 
 // ---------------- 绘制 ----------------
@@ -203,11 +217,11 @@ static void drawSwitch(Graphics &g, RECT r, BOOL on) {
     GraphicsPath p;
     RoundRectPath(&p, track, h / 2.0f);
 
-    Color trackC = on ? C(g_set.th.accent)
-                      : (g_set.th.dark ? Color(255, 76, 78, 88) : Color(255, 200, 203, 210));
-    SolidBrush tb(trackC);
-    g.FillPath(&tb, &p);
-
+    if (on) Glass::cobalt(g, track, h/2);
+    else {
+        SolidBrush tb(Glass::rgb(g_set.th.dark ? 0x53617e : 0xa4b2c6));
+        g.FillPath(&tb, &p);
+    }
     float pad = 2.5f;
     float knob = h - pad * 2;
     float kx = on ? (track.X + w - knob - pad) : (track.X + pad);
@@ -218,26 +232,158 @@ static void drawSwitch(Graphics &g, RECT r, BOOL on) {
 static void drawCard(Graphics &g, int topY, int botY) {
     if (botY <= topY) return;
     RectF card((REAL)PAD_X, (REAL)topY, (REAL)(SET_W - PAD_X * 2), (REAL)(botY - topY));
-    GraphicsPath p;
-    RoundRectPath(&p, card, 10.0f);
-
-    COLORREF fillRef = g_set.th.dark
-        ? blend(g_set.th.panel, RGB(255, 255, 255), 0.055f)
-        : blend(g_set.th.panel, RGB(255, 255, 255), 0.65f);
-    if (!g_set.th.dark && fillRef == g_set.th.panel)
-        fillRef = blend(g_set.th.panel, RGB(0, 0, 0), 0.028f);
-
-    SolidBrush cb(C(fillRef));
-    g.FillPath(&cb, &p);
-
-    Pen border(g_set.th.dark ? Color(26, 255, 255, 255) : Color(22, 0, 0, 0), 1.0f);
-    g.DrawPath(&border, &p);
+    Glass::glass(g,card,17,g_set.th.dark);
 }
 
 static float scOf(HWND h) {
     RECT cr;
     if (!h || !GetClientRect(h, &cr) || cr.right <= 0) return g_set.scale;
     return (float)cr.right / (float)SET_W;
+}
+
+static void drawSettings(Graphics &g,int W,int H,float sc) {
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+
+    SolidBrush bg(C(g_set.th.panel));
+    g.FillRectangle(&bg, 0, 0, W, H);
+
+    g.ScaleTransform(sc, sc);
+    Glass::background(g,RectF(.5f,.5f,SET_W-1,H/sc-1),9,g_set.th.dark,false);
+    Glass::mark(g,PAD_X,15,29);
+
+    const WCHAR *fam = L"Microsoft YaHei UI";
+    { FontFamily ff(fam); if (!ff.IsAvailable()) fam = L"Segoe UI"; }
+    FontFamily ff(fam);
+
+    Font fTitle(&ff, 17.0f, FontStyleBold, UnitPixel);
+    Font fTab(&ff, 13.0f, FontStyleRegular, UnitPixel);
+    Font fTabSel(&ff, 13.0f, FontStyleBold, UnitPixel);
+    Font fGroup(&ff, 13.0f, FontStyleBold, UnitPixel);
+    Font fRow(&ff, 13.0f, FontStyleRegular, UnitPixel);
+    Font fVal(&ff, 13.0f, FontStyleRegular, UnitPixel);
+
+    // ---- 标题栏 ----
+    Text2(g, L"MonitorInput 设置", &fTitle, RectF((REAL)PAD_X + 40, 0, 260, (REAL)TITLE_H),
+          C(g_set.th.textMain), StringAlignmentNear);
+
+    // 关闭按钮
+    {
+        RectF crClose = closeBtnDip();
+        Glass::glass(g,crClose,12,g_set.th.dark,g_set.hoverClose ? 1 : 0);
+        float cx = crClose.X + crClose.Width / 2.0f;
+        float cy = crClose.Y + crClose.Height / 2.0f;
+        Pen pen(C(g_set.hoverClose ? g_set.th.textMain : g_set.th.textSub), 1.4f);
+        pen.SetStartCap(LineCapRound);
+        pen.SetEndCap(LineCapRound);
+        g.DrawLine(&pen, (REAL)(cx - 4), (REAL)(cy - 4), (REAL)(cx + 4), (REAL)(cy + 4));
+        g.DrawLine(&pen, (REAL)(cx + 4), (REAL)(cy - 4), (REAL)(cx - 4), (REAL)(cy + 4));
+    }
+
+    // ---- 顶部分段标签栏（显示器 | 局域网联动 | 通用与诊断） ----
+    {
+        RectF tr = tabTrackDip();
+        Glass::surface(g,tr,21,Glass::rgb(0x091530,g_set.th.dark?92:27),
+                       Glass::rgb(0x223456,30),Glass::rgb(0xffffff,54));
+        RectF pill = tabItemDip(0);
+        pill.X += (tabItemDip(1).X-pill.X)*g_set.tabPosition;
+        Glass::glass(g,pill,17,g_set.th.dark,1);
+        const WCHAR *icons[]={L"\xe7f4",L"\xe701",L"\xe713"};
+        Font symbol(L"Segoe MDL2 Assets",15,FontStyleRegular,UnitPixel);
+        for (int t = 0; t < TAB_COUNT; t++) {
+            RectF ir = tabItemDip(t);
+            BOOL sel = (t == g_set.tab);
+            if (!sel && t == g_set.hoverTab) Glass::glass(g,ir,17,g_set.th.dark);
+            Color c = sel ? Glass::rgb(g_set.th.dark ? 0x9ee4ff : 0x134fb3) : C(g_set.th.textSub);
+            float x = ir.X + (ir.Width - 24 - wcslen(TAB_NAMES[t])*13)/2;
+            Text2(g,icons[t],&symbol,RectF(x-2,ir.Y,20,ir.Height),c,StringAlignmentCenter);
+            Text2(g,TAB_NAMES[t],sel ? &fTabSel : &fTab,RectF(x+23,ir.Y,94,ir.Height),c,StringAlignmentNear);
+        }
+    }
+
+    {
+        int i = 0;
+        while (i < g_set.n) {
+            if (!g_set.rowVis[i] ||
+                (g_set.rows[i].kind != SR_ROW && g_set.rows[i].kind != SR_SWITCH)) {
+                i++;
+                continue;
+            }
+            int start = i;
+            int topY = g_set.rowDip[i].top;
+            int botY = g_set.rowDip[i].bottom;
+            while (i + 1 < g_set.n && g_set.rowVis[i + 1] &&
+                   (g_set.rows[i + 1].kind == SR_ROW || g_set.rows[i + 1].kind == SR_SWITCH)) {
+                i++;
+                botY = g_set.rowDip[i].bottom;
+            }
+            drawCard(g, topY, botY);
+
+            // 卡片内行间细分割线
+            Pen sep(g_set.th.dark ? Color(20, 255, 255, 255) : Color(16, 0, 0, 0), 1.0f);
+            for (int k = start + 1; k <= i; k++) {
+                float ly = (float)g_set.rowDip[k].top + 0.5f;
+                g.DrawLine(&sep, (REAL)(PAD_X + 14), ly, (REAL)(SET_W - PAD_X - 14), ly);
+            }
+            i++;
+        }
+    }
+
+    // ---- 画各行文字、开关与悬停态 ----
+    for (int i = 0; i < g_set.n; i++) {
+        if (!g_set.rowVis[i]) continue;
+        SetRow *r = &g_set.rows[i];
+        RECT rd = g_set.rowDip[i];
+        int y = rd.top;
+        int rh = rd.bottom - rd.top;
+
+        if (r->kind == SR_GROUP) {
+            Text2(g, r->label, &fGroup,
+                  RectF((REAL)(PAD_X + 4), (REAL)y, (REAL)(SET_W - PAD_X * 2 - 8), (REAL)rh),
+                  C(g_set.th.textSub), StringAlignmentNear);
+            continue;
+        }
+
+        BOOL hov = (i == g_set.hover) && r->enabled;
+        if (hov) {
+            Glass::glass(g,RectF(PAD_X+4,(REAL)y+3,SET_W-PAD_X*2-8,(REAL)rh-6),14,g_set.th.dark,0.4f);
+        }
+
+        Color lc = C(r->enabled ? g_set.th.textMain : g_set.th.textSub);
+        float textL = (REAL)(PAD_X + 14);
+        float textR = (REAL)(SET_W - PAD_X - 14);
+
+        if (r->kind == SR_SWITCH) {
+            Text2(g, r->label, &fRow, RectF(textL, (REAL)y, textR - textL - 52, (REAL)rh),
+                  lc, StringAlignmentNear);
+            RECT sw;
+            sw.left = (int)(textR - 38);
+            sw.right = (int)textR;
+            sw.top = (int)(y + (rh - 22) / 2.0f);
+            sw.bottom = (int)(y + (rh + 22) / 2.0f);
+            drawSwitch(g, sw, r->on);
+        } else {
+            float valRight = r->enabled ? (textR - 14) : textR;
+            Text2(g, r->label, &fRow, RectF(textL, (REAL)y, 175, (REAL)rh),
+                  lc, StringAlignmentNear);
+            if (r->value[0]) {
+                Text2(g, r->value, &fVal,
+                      RectF(textL + 185, (REAL)y, valRight - (textL + 185), (REAL)rh),
+                      C(g_set.th.textSub), StringAlignmentFar);
+            }
+            if (r->enabled) {
+                // 右侧轻提示箭头 ›
+                float cx = textR - 5.0f;
+                float cy = y + rh / 2.0f;
+                Pen cp(C(g_set.th.textSub), 1.3f);
+                cp.SetStartCap(LineCapRound);
+                cp.SetEndCap(LineCapRound);
+                g.DrawLine(&cp, cx - 3.0f, cy - 4.0f, cx + 1.0f, cy);
+                g.DrawLine(&cp, cx + 1.0f, cy, cx - 3.0f, cy + 4.0f);
+            }
+        }
+    }
 }
 
 static void paint(HWND h) {
@@ -256,182 +402,7 @@ static void paint(HWND h) {
 
     {
         Graphics g(dc);
-        g.SetSmoothingMode(SmoothingModeAntiAlias);
-        g.SetPixelOffsetMode(PixelOffsetModeHalf);
-        g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-
-        SolidBrush bg(C(g_set.th.panel));
-        g.FillRectangle(&bg, 0, 0, W, H);
-
-        g.ScaleTransform(sc, sc);
-
-        const WCHAR *fam = L"Microsoft YaHei UI";
-        { FontFamily ff(fam); if (!ff.IsAvailable()) fam = L"Segoe UI"; }
-        FontFamily ff(fam);
-
-        Font fTitle(&ff, 14.0f, FontStyleBold, UnitPixel);
-        Font fTab(&ff, 12.0f, FontStyleRegular, UnitPixel);
-        Font fTabSel(&ff, 12.0f, FontStyleBold, UnitPixel);
-        Font fGroup(&ff, 11.5f, FontStyleBold, UnitPixel);
-        Font fRow(&ff, 13.0f, FontStyleRegular, UnitPixel);
-        Font fVal(&ff, 12.0f, FontStyleRegular, UnitPixel);
-
-        // ---- 标题栏 ----
-        Text2(g, L"MonitorInput 设置", &fTitle, RectF((REAL)PAD_X, 0, 260, (REAL)TITLE_H),
-              C(g_set.th.textMain), StringAlignmentNear);
-
-        // 关闭按钮
-        {
-            RectF crClose = closeBtnDip();
-            if (g_set.hoverClose) {
-                GraphicsPath cp;
-                RoundRectPath(&cp, crClose, 6.0f);
-                SolidBrush hb(C(blend(g_set.th.panel,
-                    g_set.th.dark ? RGB(255, 255, 255) : RGB(0, 0, 0), 0.08f)));
-                g.FillPath(&hb, &cp);
-            }
-            float cx = crClose.X + crClose.Width / 2.0f;
-            float cy = crClose.Y + crClose.Height / 2.0f;
-            Pen pen(C(g_set.hoverClose ? g_set.th.textMain : g_set.th.textSub), 1.4f);
-            pen.SetStartCap(LineCapRound);
-            pen.SetEndCap(LineCapRound);
-            g.DrawLine(&pen, (REAL)(cx - 4), (REAL)(cy - 4), (REAL)(cx + 4), (REAL)(cy + 4));
-            g.DrawLine(&pen, (REAL)(cx + 4), (REAL)(cy - 4), (REAL)(cx - 4), (REAL)(cy + 4));
-        }
-
-        // ---- 顶部分段标签栏（显示器 | 局域网联动 | 通用与诊断） ----
-        {
-            RectF tr = tabTrackDip();
-            GraphicsPath tp;
-            RoundRectPath(&tp, tr, 8.0f);
-            COLORREF trackRef = blend(g_set.th.panel,
-                g_set.th.dark ? RGB(255, 255, 255) : RGB(0, 0, 0),
-                g_set.th.dark ? 0.065f : 0.055f);
-            SolidBrush tb(C(trackRef));
-            g.FillPath(&tb, &tp);
-
-            for (int t = 0; t < TAB_COUNT; t++) {
-                RectF ir = tabItemDip(t);
-                BOOL sel = (t == g_set.tab);
-                BOOL hov = (t == g_set.hoverTab) && !sel;
-                if (sel) {
-                    GraphicsPath sp;
-                    RoundRectPath(&sp, ir, 6.0f);
-                    COLORREF pillRef = g_set.th.dark
-                        ? blend(g_set.th.panel, RGB(255, 255, 255), 0.16f)
-                        : RGB(255, 255, 255);
-                    SolidBrush sb(C(pillRef));
-                    g.FillPath(&sb, &sp);
-                    Pen bp(g_set.th.dark ? Color(32, 255, 255, 255) : Color(22, 0, 0, 0), 1.0f);
-                    g.DrawPath(&bp, &sp);
-                } else if (hov) {
-                    GraphicsPath hp;
-                    RoundRectPath(&hp, ir, 6.0f);
-                    SolidBrush hb(C(blend(trackRef,
-                        g_set.th.dark ? RGB(255, 255, 255) : RGB(0, 0, 0), 0.06f)));
-                    g.FillPath(&hb, &hp);
-                }
-
-                Text2(g, TAB_NAMES[t], sel ? &fTabSel : &fTab, ir,
-                      C(sel ? g_set.th.textMain : g_set.th.textSub), StringAlignmentCenter);
-            }
-        }
-
-        // 顶部分割线
-        {
-            Pen p(g_set.th.dark ? Color(24, 255, 255, 255) : Color(18, 0, 0, 0), 1.0f);
-            g.DrawLine(&p, 0.0f, (REAL)(HEAD_H - 0.5f), (REAL)SET_W, (REAL)(HEAD_H - 0.5f));
-        }
-
-        // ---- 先画每组连续行的圆角卡片背景 ----
-        {
-            int i = 0;
-            while (i < g_set.n) {
-                if (!g_set.rowVis[i] ||
-                    (g_set.rows[i].kind != SR_ROW && g_set.rows[i].kind != SR_SWITCH)) {
-                    i++;
-                    continue;
-                }
-                int start = i;
-                int topY = g_set.rowDip[i].top;
-                int botY = g_set.rowDip[i].bottom;
-                while (i + 1 < g_set.n && g_set.rowVis[i + 1] &&
-                       (g_set.rows[i + 1].kind == SR_ROW || g_set.rows[i + 1].kind == SR_SWITCH)) {
-                    i++;
-                    botY = g_set.rowDip[i].bottom;
-                }
-                drawCard(g, topY, botY);
-
-                // 卡片内行间细分割线
-                Pen sep(g_set.th.dark ? Color(20, 255, 255, 255) : Color(16, 0, 0, 0), 1.0f);
-                for (int k = start + 1; k <= i; k++) {
-                    float ly = (float)g_set.rowDip[k].top + 0.5f;
-                    g.DrawLine(&sep, (REAL)(PAD_X + 14), ly, (REAL)(SET_W - PAD_X - 14), ly);
-                }
-                i++;
-            }
-        }
-
-        // ---- 画各行文字、开关与悬停态 ----
-        for (int i = 0; i < g_set.n; i++) {
-            if (!g_set.rowVis[i]) continue;
-            SetRow *r = &g_set.rows[i];
-            RECT rd = g_set.rowDip[i];
-            int y = rd.top;
-            int rh = rd.bottom - rd.top;
-
-            if (r->kind == SR_GROUP) {
-                Text2(g, r->label, &fGroup,
-                      RectF((REAL)(PAD_X + 4), (REAL)y, (REAL)(SET_W - PAD_X * 2 - 8), (REAL)rh),
-                      C(g_set.th.textSub), StringAlignmentNear);
-                continue;
-            }
-
-            BOOL hov = (i == g_set.hover) && r->enabled;
-            if (hov) {
-                GraphicsPath hp;
-                RoundRectPath(&hp, RectF((REAL)(PAD_X + 4), (REAL)(y + 3),
-                                         (REAL)(SET_W - PAD_X * 2 - 8), (REAL)(rh - 6)), 7.0f);
-                SolidBrush hb(C(blend(g_set.th.panel,
-                    g_set.th.dark ? RGB(255, 255, 255) : RGB(0, 0, 0),
-                    g_set.th.dark ? 0.11f : 0.055f)));
-                g.FillPath(&hb, &hp);
-            }
-
-            Color lc = C(r->enabled ? g_set.th.textMain : g_set.th.textSub);
-            float textL = (REAL)(PAD_X + 14);
-            float textR = (REAL)(SET_W - PAD_X - 14);
-
-            if (r->kind == SR_SWITCH) {
-                Text2(g, r->label, &fRow, RectF(textL, (REAL)y, textR - textL - 52, (REAL)rh),
-                      lc, StringAlignmentNear);
-                RECT sw;
-                sw.left = (int)(textR - 38);
-                sw.right = (int)textR;
-                sw.top = (int)(y + (rh - 22) / 2.0f);
-                sw.bottom = (int)(y + (rh + 22) / 2.0f);
-                drawSwitch(g, sw, r->on);
-            } else {
-                float valRight = r->enabled ? (textR - 14) : textR;
-                Text2(g, r->label, &fRow, RectF(textL, (REAL)y, 175, (REAL)rh),
-                      lc, StringAlignmentNear);
-                if (r->value[0]) {
-                    Text2(g, r->value, &fVal,
-                          RectF(textL + 135, (REAL)y, valRight - (textL + 135), (REAL)rh),
-                          C(g_set.th.textSub), StringAlignmentFar);
-                }
-                if (r->enabled) {
-                    // 右侧轻提示箭头 ›
-                    float cx = textR - 5.0f;
-                    float cy = y + rh / 2.0f;
-                    Pen cp(C(g_set.th.textSub), 1.3f);
-                    cp.SetStartCap(LineCapRound);
-                    cp.SetEndCap(LineCapRound);
-                    g.DrawLine(&cp, cx - 3.0f, cy - 4.0f, cx + 1.0f, cy);
-                    g.DrawLine(&cp, cx + 1.0f, cy, cx - 3.0f, cy + 4.0f);
-                }
-            }
-        }
+        drawSettings(g,W,H,sc);
     }
 
     BitBlt(dc0, 0, 0, W, H, dc, 0, 0, SRCCOPY);
@@ -477,6 +448,7 @@ static int hitRow(HWND h, int x, int y) {
 static void switchTab(HWND h, int tab) {
     if (tab < 0 || tab >= TAB_COUNT || tab == g_set.tab) return;
     g_set.tab = tab;
+    if (!Glass::motion() || !SetTimer(h,1,16,NULL)) g_set.tabPosition=(float)tab;
     g_set.hover = -1;
     int oldH = g_set.h;
     computeSize();
@@ -548,7 +520,26 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_TIMER:
+        if (wp == 1) {
+            float distance=g_set.tab-g_set.tabPosition;
+            g_set.tabPosition+=distance*.32f;
+            if (fabsf(distance)<.012f) {
+                g_set.tabPosition=(float)g_set.tab;
+                KillTimer(h,1);
+            }
+            RECT bar = {0,0,g_set.w,(LONG)(HEAD_H*scOf(h)+1)};
+            InvalidateRect(h,&bar,FALSE);
+        }
+        return 0;
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        PopupGetTheme(&g_set.th);
+        InvalidateRect(h,NULL,FALSE);
+        return 0;
     case WM_KEYDOWN:
+        if (wp == VK_LEFT || wp == VK_RIGHT)
+            switchTab(h,(g_set.tab + (wp == VK_LEFT ? 2 : 1)) % TAB_COUNT);
         if (wp == VK_ESCAPE) { SettingsDismiss(); return 0; }
         return 0;
     case WM_DPICHANGED:
@@ -597,18 +588,10 @@ void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn) {
     PopupGetTheme(&g_set.th);
 
     int x, y;
-    HMONITOR target = NULL;
-    if (owner && IsWindow(owner)) {
-        RECT r;
-        GetWindowRect(owner, &r);
-        POINT pt = { (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
-        target = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    } else {
-        POINT p;
-        GetCursorPos(&p);
-        target = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
-    }
-
+    g_set.tabPosition=(float)g_set.tab;
+    POINT pointer = {};
+    GetCursorPos(&pointer);
+    HMONITOR target = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
     int dpi = dpiOfMon(target);
     if (dpi <= 0) dpi = 96;
     g_set.scale = dpi / 96.0f;
@@ -618,6 +601,9 @@ void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn) {
         MONITORINFO mi;
         mi.cbSize = sizeof(mi);
         GetMonitorInfoW(target, &mi);
+        g_set.maxHeight = mi.rcWork.bottom-mi.rcWork.top;
+        g_set.maxWidth = mi.rcWork.right-mi.rcWork.left;
+        computeSize();
         x = (mi.rcWork.left + mi.rcWork.right - g_set.w) / 2;
         y = (mi.rcWork.top + mi.rcWork.bottom - g_set.h) / 2;
         if (y < mi.rcWork.top) y = mi.rcWork.top;
@@ -736,6 +722,7 @@ static void pickPaint(HWND h) {
         SolidBrush bg(C(g_pick.th.panel));
         g.FillRectangle(&bg, 0, 0, W, H);
         g.ScaleTransform(sc, sc);
+        Glass::background(g,RectF(.5f,.5f,PICK_W-1,H/sc-1),9,g_pick.th.dark,false);
 
         const WCHAR *fam = L"Microsoft YaHei UI";
         { FontFamily ff(fam); if (!ff.IsAvailable()) fam = L"Segoe UI"; }
@@ -748,18 +735,14 @@ static void pickPaint(HWND h) {
 
         for (int i = 0; i < g_pick.n; i++) {
             float y = (float)(46 + i * 34);
-            if (i == g_pick.hover) {
-                GraphicsPath hp;
-                RoundRectPath(&hp, RectF(6, y + 1, 300 - 12, 32), 8);
-                SolidBrush hb(C(blend(g_pick.th.panel,
-                    g_pick.th.dark ? RGB(255, 255, 255) : RGB(0, 0, 0), 0.07f)));
-                g.FillPath(&hb, &hp);
-            }
             BOOL on = (i == g_pick.sel);
+            RectF choice(7,y+1,PICK_W-14,32);
+            if (on) Glass::cobalt(g,choice,14);
+            else if (i == g_pick.hover) Glass::glass(g,choice,14,g_pick.th.dark,1);
             Text2(g, g_pick.items[i], &fRow, RectF(20, y, 240, 34),
-                  C(on ? g_pick.th.textMain : g_pick.th.textSub), StringAlignmentNear);
+                  C(on ? g_pick.th.onAccent : g_pick.th.textMain), StringAlignmentNear);
             if (on) {
-                SolidBrush db(C(g_pick.th.accent));
+                SolidBrush db(C(g_pick.th.onAccent));
                 g.FillEllipse(&db, (REAL)(300 - 26), (REAL)(y + 13), (REAL)8, (REAL)8);
             }
         }

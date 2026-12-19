@@ -1750,36 +1750,38 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     int n = 0;
 
     // ==================== 标签 0：显示器 ====================
-    setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"显示器", NULL);
+    setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"显示器与本机端口", NULL);
 
     for (int i = 0; i < g_monTotal && i < 4; i++) {
         WCHAR lbl[64];
-        wcsncpy(lbl, g_mons[i].name, 63);
-        lbl[63] = 0;
-        setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_RENAME_MON + i, i, lbl, L"重命名");
+        if (g_monTotal>1) swprintf(lbl,64,L"显示器 %d 名称",i+1);
+        else wcscpy(lbl,L"显示器名称");
+        setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_RENAME_MON + i, i, lbl, g_mons[i].name);
 
         DWORD self = selfPortFor(i);
         WCHAR val[72];
         if (self) {
-            swprintf(val, 72, L"%s", labelOfFor(i, self));
+            swprintf(val, 72, L"%.70ls", labelOfFor(i, self));
         } else {
             wcscpy(val, L"未识别");
         }
-        if (g_monTotal > 1) swprintf(lbl, 64, L"%s 本机端口", g_mons[i].name);
+        if (g_monTotal > 1) swprintf(lbl, 64, L"显示器 %d 本机端口", i+1);
         else wcscpy(lbl, L"本机端口");
         setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_SELF + i, i, lbl, val);
     }
 
-    setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"输入源", NULL);
-    setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_RENAME_ITEM, 0, L"重命名输入源…", L"选择端口");
+    if (g_monTotal==0) {
+        setRow(&rows[n++], STAB_DISPLAY, SR_ROW, 0, 0, L"尚未检测到显示器", NULL);
+        rows[n-1].enabled=FALSE;
+    }
+    setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"输入源与桌面", NULL);
+    if (g_monSel>=0 && g_monSel<g_monTotal)
+        setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_RENAME_ITEM, 0, L"输入源名称", g_mons[g_monSel].name);
+    setRow(&rows[n],STAB_DISPLAY,SR_SWITCH,SID_HIDE,0,L"切走后挂起共享屏",NULL);
+    rows[n++].on=g_autoHide;
 
-    setRow(&rows[n++], STAB_DISPLAY, SR_ROW, 0, 0, L"滑块上的圆点", L"实心=本机 空心=对端");
-    rows[n - 1].enabled = FALSE;
-
-    // ==================== 标签 1：局域网联动 ====================
-    setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"局域网联动", NULL);
-
-    setRow(&rows[n], STAB_LINK, SR_SWITCH, SID_LINK, 0, L"启用联动", NULL);
+    setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"共享与配对", NULL);
+    setRow(&rows[n], STAB_LINK, SR_SWITCH, SID_LINK, 0, L"启用局域网联动", NULL);
     rows[n].on = g_linkOn;
     n++;
 
@@ -1789,7 +1791,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     else wcscpy(screen,sharedKey[0]?L"未连接或型号重复":L"请选择");
     setRow(&rows[n++],STAB_LINK,SR_ROW,SID_SHARED,0,L"共享显示器",screen);
     setRow(&rows[n++],STAB_LINK,SR_ROW,SID_SECRET,0,L"配对码",L"查看或输入对端的码");
-    setRow(&rows[n++],STAB_LINK,SR_ROW,SID_RESET,0,L"解除配对",L"更换配对码");
+    setRow(&rows[n++],STAB_LINK,SR_GROUP,0,0,L"连接状态",NULL);
     WCHAR pairVal[96];
     if(!g_linkOn)wcscpy(pairVal,L"已关闭");
     else if(Link_Online()) {
@@ -1798,8 +1800,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         swprintf(pairVal,96,L"在线 · %ls",ip);
     } else wcscpy(pairVal,GetTickCount64()<g_pairUntil?L"正在搜索…":L"离线 · 点击搜索");
     setRow(&rows[n++],STAB_LINK,SR_ROW,SID_PAIR,0,L"对端状态",pairVal);
-    setRow(&rows[n],STAB_DISPLAY,SR_SWITCH,SID_HIDE,0,L"切走后挂起共享屏",NULL);
-    rows[n++].on=g_autoHide;
+
 
     WCHAR addr[96];
     MultiByteToWideChar(CP_UTF8, 0, Link_LocalIp(), -1, addr, 96);
@@ -1809,12 +1810,13 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     setRow(&rows[n++], STAB_LINK, SR_ROW, 0, 0, L"本机地址", addrFull);
     rows[n - 1].enabled = FALSE;
 
-    setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"跨设备同步", NULL);
     setRow(&rows[n++], STAB_LINK, SR_ROW, 0, 0, L"自定义命名同步", g_linkOn ? L"已开启 · 改名自动同步" : L"随联动关闭");
     rows[n - 1].enabled = FALSE;
 
     // ==================== 标签 2：通用与诊断 ====================
-    setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"通用", NULL);
+    setRow(&rows[n++],STAB_LINK,SR_ROW,SID_RESET,0,L"解除配对",L"更换配对码");
+
+    setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"应用与更新", NULL);
 
     setRow(&rows[n], STAB_GENERAL, SR_SWITCH, SID_AUTOSTART, 0, L"开机自动启动", NULL);
     rows[n].on = autostartEnabled();
