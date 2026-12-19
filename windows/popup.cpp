@@ -12,7 +12,7 @@ using namespace Glass;
 static HWND popup, ownerWindow;
 static bool initialized, dark, motionOn, translucency;
 static const int W=368, margin=18;
-static const int segBase=100,monBase=200,settings=300,quit=301,restore=302;
+static const int segBase=100,monBase=200,settings=300,quit=301,restore=302,statusPill=303;
 struct Panel {
     PopupItem mons[4], inputs[8];
     int count,monCount,mon,active,focus,hot,down,height,heroY,gridY,footerY;
@@ -31,6 +31,7 @@ struct Panel {
             float w=324.f/monCount;
             return RectF(22+(id-monBase)*w,60,w,30);
         }
+        if(id==statusPill)return RectF(W-111,17,91,26);
         if(id==settings)return RectF(14,footerY,78,34);
         if(id==quit)return RectF(W-92,footerY,78,34);
         if(id==restore && recovery)return RectF(99,footerY,170,34);
@@ -40,7 +41,7 @@ struct Panel {
         PointF pt(x/scale-margin,y/scale-margin);
         for(int i=0;i<count;i++)if(rect(segBase+i).Contains(pt))return segBase+i;
         for(int i=0;i<monCount;i++)if(rect(monBase+i).Contains(pt))return monBase+i;
-        for(int i=settings;i<=restore;i++)if(rect(i).Contains(pt))return i;
+        for(int i=settings;i<=statusPill;i++)if(rect(i).Contains(pt))return i;
         return -1;
     }
 } ui;
@@ -89,7 +90,7 @@ static void paintPanel(Graphics &g) {
     background(g,RectF(.6f,.6f,W-1.2f,h-1.2f),27,dark,translucency);
     mark(g,20,17,26);
     label(g,L"MonitorInput",RectF(55,12,170,35),16,ink,true,StringAlignmentNear,L"Segoe UI");
-    glass(g,RectF(W-111,17,91,26),13,dark);
+    glass(g,ui.rect(statusPill),13,dark,ui.hot==statusPill?1:0);
     SolidBrush dot(rgb(ui.online?(dark?0x4cedb7:0x009872):(ui.shared?0xf39d39:0x8498b5)));
     g.FillEllipse(&dot,W-98,26,8,8);
     label(g,ui.online?L"对端在线":ui.shared?L"对端离线":L"本机独用",RectF(W-83,16,60,27),11.5f,ink);
@@ -193,10 +194,14 @@ static void choose(int id){
     int command=0;
     if(id>=segBase && id<segBase+ui.count)command=ID_INPUT_BASE+id-segBase;
     if(id>=monBase && id<monBase+ui.monCount && id!=monBase+ui.mon)command=ID_MON_BASE+id-monBase;
+    if(id==statusPill)command=ID_LINK_SETTINGS;
     if(id==settings)command=ID_SETTINGS;
     if(id==quit)command=ID_EXIT;
     if(id==restore && ui.recovery)command=ID_RESTORE;
-    if(command){PostMessageW(ownerWindow,WM_POPUP_RESULT,command,0);DestroyWindow(popup);}
+    if(command){
+        PostMessageW(ownerWindow,WM_POPUP_RESULT,command,0);
+        if(command<ID_MON_BASE || command>=ID_MON_BASE+ui.monCount)DestroyWindow(popup);
+    }
 }
 static LRESULT CALLBACK popupProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
@@ -248,6 +253,7 @@ static void ensure(){
     }
     readTheme();
 }
+BOOL PopupIsOpen(){return popup!=NULL;}
 void PopupDismiss(){if(popup)DestroyWindow(popup);}
 static void layout(const PopupItem *mons,int n,int selected,const PopupItem *items,int count,DWORD code,BOOL ok,
                    BOOL recovery,DWORD local,DWORD peer,BOOL shared,BOOL online){
@@ -267,9 +273,25 @@ static void layout(const PopupItem *mons,int n,int selected,const PopupItem *ite
 }
 void PopupShow(HWND owner,POINT pt,const PopupItem *mons,int n,int selected,const PopupItem *items,int count,
                DWORD code,BOOL ok,BOOL recovery,DWORD local,DWORD peer,BOOL shared,BOOL online){
-    ensure();PopupDismiss();ownerWindow=owner;
+    ensure();
+    ownerWindow=owner;
+    const Panel previous=ui;
     layout(mons,n,selected,items,count,code,ok,recovery,local,peer,shared,online);
-    popup=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_LAYERED,L"MISPopupWnd",L"",WS_POPUP,
+    if(popup){
+        // Preserve interaction during background reads, never carry a press to a new target.
+        ui.started=previous.started;
+        ui.appear=previous.appear;
+        bool same=ui.mon==previous.mon && ui.monCount==previous.monCount && ui.count==previous.count;
+        for(int i=0;same && i<ui.monCount;++i)
+            same=wcscmp(ui.mons[i].label,previous.mons[i].label)==0;
+        for(int i=0;same && i<ui.count;++i)
+            same=ui.inputs[i].code==previous.inputs[i].code;
+        if(same){
+            ui.down=previous.down;ui.focus=previous.focus;
+            ui.focusX=previous.focusX;ui.focusY=previous.focusY;
+            memcpy(ui.hover,previous.hover,sizeof ui.hover);
+        }
+    }else popup=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_LAYERED,L"MISPopupWnd",L"",WS_POPUP,
                           pt.x,pt.y,1,1,owner,NULL,GetModuleHandleW(NULL),NULL);
     if(!popup)return;
     MONITORINFO mi={sizeof mi};GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST),&mi);
@@ -283,6 +305,14 @@ void PopupShow(HWND owner,POINT pt,const PopupItem *mons,int n,int selected,cons
     if(x+w>area.right)x=area.right-w;
     if(x<area.left)x=area.left;
     SetWindowPos(popup,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE);
+    if(IsWindowVisible(popup)){
+        POINT mouse;
+        GetCursorPos(&mouse);
+        ScreenToClient(popup,&mouse);
+        ui.hot=ui.hit(mouse.x,mouse.y);
+        animate();
+        return;
+    }
     animate();ShowWindow(popup,SW_SHOW);SetForegroundWindow(popup);SetFocus(popup);
 }
 void PopupGetTheme(UiTheme *t){

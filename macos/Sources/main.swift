@@ -3,7 +3,7 @@
 // 适用于 Apple Silicon（M 系列）。通过 IOKit 的 IOAVService 私有接口
 // 向显示器发送 DDC/CI 指令，无需任何驱动或第三方软件。
 //
-// 界面与 Windows 版保持一致：自绘面板、输入源滑块、淡入与缓动动画、跟随深浅色。
+// 界面与 Windows 版保持一致：自绘面板、输入源按钮、淡入与缓动动画、跟随深浅色。
 //
 // 编译：见 build.sh（swiftc，arm64）
 
@@ -328,7 +328,7 @@ enum DisplayScanner {
 struct InputSource {
     let code: UInt16
     let title: String
-    /// 滑块上的短名。分段宽度只有 ~63pt，全名放不下
+    /// 按钮上的短名
     let short: String
 
     init(code: UInt16, title: String, short: String? = nil) {
@@ -411,7 +411,7 @@ enum Store {
         ud.set(Int(v), forKey: monKey(index) + ".self")
     }
 
-    /// DDC 自动识别到的本机端口（持久保存，重启后即使屏幕在对端也能画出实心点）
+    /// DDC 自动识别到的本机端口（持久保存，重启后即使屏幕在对端也能标出本机）
     static func detectedSelfPort(_ index: Int) -> UInt16 {
         let v = ud.integer(forKey: monKey(index) + ".detectedSelf")
         return (v > 0 && v <= 0xFF) ? UInt16(v) : 0
@@ -729,7 +729,7 @@ enum Link {
     private static var _lastPeerVersion = ""
     static var onRestored: ((String, UInt16) -> Void)?
 
-    /// 对端插在哪一路（HELLO 报文里带过来的），持久保存以便重启后也能画空心点
+    /// 对端插在哪一路（HELLO 报文里带过来的），持久保存以便重启后也能标出对端
     static var peerPort: UInt16 {
         get {
             let v = UserDefaults.standard.integer(forKey: "PeerPort")
@@ -782,7 +782,7 @@ enum Link {
 
     // MARK: 配对（被动）
 
-    /// 本机接在这块屏的哪一路，回 HELLO 时带上，Windows 就能在滑块上打空心点
+    /// 本机接在这块屏的哪一路，回 HELLO 时带上，Windows 就能在按钮上标出对端
     static var selfPort: UInt16 {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _selfPort }
         set { stateLock.lock(); defer { stateLock.unlock() }; _selfPort = newValue }
@@ -1048,9 +1048,9 @@ struct PanelModel {
     var currentLabel: String = "未响应"
     var monitors: [String] = []
     var monIndex: Int = 0
-    /// 本机插在哪一路（实心点）
+    /// 本机插在哪一路
     var selfCode: UInt16?
-    /// 配对的那台电脑插在哪一路（空心点）
+    /// 配对的那台电脑插在哪一路
     var peerCode: UInt16?
     /// 配对对端 IP（用于简洁状态提示）
     var peerIp: String = ""
@@ -1206,14 +1206,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
+            let oldDisplay = self.current?.displayID
             self.displays = DisplayScanner.scan()
+            if self.current?.displayID != oldDisplay { self.lastKnownInput = nil }
             Store.selectedKey = self.current?.key ?? Store.shared
+            Link.selfPort = Store.effectiveSelfPort(self.currentIndex)
             self.updateSharedPort()
             self.settingsWC?.refreshDynamicLabels()
             if let v = self.panelView {
-                v.model.canMirror = (DisplayMirror.external != nil && DisplayMirror.builtin != nil)
-                v.model.isMirrored = DisplayMirror.isMirrored(target: self.current?.displayID)
-                v.needsDisplay = true
+                v.refresh(model: self.buildModel())
             }
             guard !self.applyingMirror else { return }
             if self.autoMirrored {
@@ -1235,9 +1236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             self.settingsWC?.refreshDynamicLabels()
             if let v = self.panelView {
-                v.model.peerCode = self.linkedSelection && Link.peerPort != 0 ? Link.peerPort : nil
-                v.model.peerIp = self.linkedSelection ? Link.peerIp : ""
-                v.needsDisplay = true
+                v.updateStatus(self.buildModel())
             }
         }
         Link.onSyncInput = { [weak self] key, code, title, short in
@@ -1297,11 +1296,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showPanel()
     }
 
-    private func isDark() -> Bool {
-        let appearance = NSApp.effectiveAppearance
-        return appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-    }
-
     private func buildModel() -> PanelModel {
         var m = PanelModel()
         m.inputs = Array(Config.inputs.prefix(8))
@@ -1327,7 +1321,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showPanel() {
+        let oldDisplay = current?.displayID
         displays = DisplayScanner.scan()
+        if current?.displayID != oldDisplay { lastKnownInput = nil }
         Link.selfPort = Store.effectiveSelfPort(currentIndex)
 
         Store.selectedKey = current?.key ?? Store.shared
@@ -1339,6 +1335,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         view.onPickInput = { [weak self] code in self?.commitInput(code) }
         view.onPickMonitor = { [weak self] i in self?.selectMonitor(i) }
         view.onToggleMirror = { [weak self] in self?.toggleMirrorManual() }
+        view.onLink = { [weak self] in
+            self?.closePanel()
+            self?.showSettings(openLink: true)
+        }
         view.onRow = { [weak self] kind in self?.handleRow(kind) }
 
         // 原生毛玻璃底层容器
@@ -1401,9 +1401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let screen = win.screen ?? NSScreen.main {
             let vf = screen.visibleFrame
             x = min(max(x, vf.minX + 6), vf.maxX - size.width - 6)
-            if y < vf.minY + 6 {
-                y = rectOnScreen.maxY + 6
-            }
+            y = max(vf.minY + 6, min(y, vf.maxY - size.height - 6))
         }
         return NSPoint(x: x, y: y)
     }
@@ -1455,12 +1453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 self.syncMirror(ddcOK: code != nil, currentCode: code)
                 if let v = self.panelView {
-                    let model = self.buildModel()
-                    v.model.selfCode = model.selfCode
-                    v.model.peerCode = model.peerCode
-                    v.model.peerIp = model.peerIp
-                    v.model.isMirrored = model.isMirrored
-                    v.apply(currentCode: model.currentCode,label: model.currentLabel,animated: true)
+                    v.updateStatus(self.buildModel())
                 }
             }
         }
@@ -1541,7 +1534,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func tick() {
-        if displays.isEmpty || autoMirrored { displays = DisplayScanner.scan() }
+        if displays.isEmpty || autoMirrored {
+            displays = DisplayScanner.scan()
+            Store.selectedKey = current?.key ?? Store.shared
+        }
         if currentIndex != sharedIndex { Link.localActive = false }
         if pendingTarget != nil && Date().timeIntervalSince(pendingSince) > 15 {
             pendingTarget = nil
@@ -1551,6 +1547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Link.startListening()
         Link.pair()
         settingsWC?.refreshDynamicLabels()
+        if let panelView { panelView.updateStatus(buildModel()) }
         refreshCurrentInput()
     }
 
@@ -1637,7 +1634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var settingsWC: SettingsWindowController?
 
-    private func showSettings() {
+    private func showSettings(openLink: Bool = false) {
         if settingsWC == nil {
             let c = SettingsWindowController()
             c.displayCount = { [weak self] in self?.displays.count ?? 0 }
@@ -1658,7 +1655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             c.onAbout = { [weak self] in self?.showAbout() }
             settingsWC = c
         }
-        settingsWC?.show()
+        settingsWC?.show(openLink: openLink)
     }
 
     private func title(for code: UInt16) -> String {

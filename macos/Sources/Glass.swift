@@ -103,6 +103,7 @@ final class PanelView: NSView {
     var onPickInput: ((UInt16) -> Void)?
     var onPickMonitor: ((Int) -> Void)?
     var onToggleMirror: (() -> Void)?
+    var onLink: (() -> Void)?
     var onRow: ((RowKind) -> Void)?
     private var glass: Glass { Glass(dark:effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua) }
     private var tracking: NSTrackingArea?
@@ -135,13 +136,19 @@ final class PanelView: NSView {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
     }
-    func apply(currentCode: UInt16?, label: String, animated: Bool) {
-        model.currentCode = currentCode
-        model.currentLabel = label
-        if animated { animate() } else { needsDisplay = true }
+    func updateStatus(_ newModel: PanelModel) {
+        if newModel.monitors != model.monitors || newModel.monIndex != model.monIndex ||
+           newModel.inputs.map({ $0.code }) != model.inputs.map({ $0.code }) {
+            refresh(model: newModel)
+            return
+        }
+        model = newModel
+        animate()
     }
     func refresh(model newModel:PanelModel) {
         model = newModel
+        pressed = false
+        start = .zero
         focus = nil
         phase = 1
         if let w = window {
@@ -162,6 +169,7 @@ final class PanelView: NSView {
         return NSRect(x:22+CGFloat(i)*w,y:60,width:w,height:30)
     }
     private func footer(_ i:Int) -> NSRect { NSRect(x:i==0 ? 14 : 276,y:model.footerY,width:78,height:34) }
+    private var statusPill: NSRect { NSRect(x:257,y:17,width:91,height:26) }
     private var mirror: NSRect { NSRect(x:99,y:model.footerY,width:170,height:34) }
     private func animate() {
         guard timer == nil else { return }
@@ -207,7 +215,7 @@ final class PanelView: NSView {
         g.brand(NSRect(x:20,y:17,width:26,height:26))
         text("MonitorInput",55,12,170,35,16,g.ink,.bold)
         let online = !model.peerIp.isEmpty
-        g.control(NSRect(x:257,y:17,width:91,height:26),13)
+        g.control(statusPill,13,statusPill.contains(pointer) ? 1 : 0)
         g.color(online ? (g.dark ? 0x4cedb7 : 0x009872) : (model.shared ? 0xf39d39 : 0x8498b5)).setFill()
         NSBezierPath(ovalIn:NSRect(x:270,y:26,width:8,height:8)).fill()
         text(online ? "对端在线" : (model.shared ? "对端离线" : "本机独用"),285,16,60,27,12,g.ink)
@@ -300,6 +308,7 @@ final class PanelView: NSView {
         needsDisplay = true
         let end = convert(event.locationInWindow,from:nil)
         func clicked(_ r:NSRect) -> Bool { r.contains(start) && r.contains(end) }
+        if clicked(statusPill) { onLink?();return }
         for i in model.inputs.indices where clicked(tile(i)) { onPickInput?(model.inputs[i].code);return }
         if model.monitors.count>1 {
             for i in model.monitors.indices where clicked(chip(i)) && i != model.monIndex { onPickMonitor?(i);return }

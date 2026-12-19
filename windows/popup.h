@@ -15,6 +15,7 @@ extern "C" {
 #define ID_MON_BASE     3000
 #define ID_RENAME_BASE  4000
 
+#define ID_LINK_SETTINGS 2012
 #define ID_EXIT       2005
 #define ID_RESTORE    2006   // 把之前摘掉的屏幕恢复回来
 #define ID_EDITCFG    2007   // 打开 inputs.ini 编辑
@@ -26,12 +27,12 @@ extern "C" {
 typedef struct {
     DWORD code;
     WCHAR label[48];     // 全名，用于标题
-    WCHAR shortName[24]; // 短名，用于滑块
+    WCHAR shortName[24]; // 短名，用于输入源按钮
 } PopupItem;
 
 // mons 为多显示器列表（monCount > 1 时面板上会多出一行显示器选择）
 // selfCode  = 本机接的端口，本机标记；0 = 未知
-// peerCode  = 局域网里配对设备的端口，滑块上打空心点；0 = 未知
+// peerCode  = 局域网里配对设备的端口，在按钮上标记对端；0 = 未知
 void PopupShow(HWND owner, POINT pt,
                const PopupItem *mons, int monCount, int monSel,
                const PopupItem *items, int itemCount,
@@ -40,6 +41,7 @@ void PopupShow(HWND owner, POINT pt,
                DWORD selfCode, DWORD peerCode, BOOL shared, BOOL online);
 
 void PopupDismiss(void);
+BOOL PopupIsOpen(void);
 
 // 供其它自绘窗口复用同一套配色
 typedef struct {

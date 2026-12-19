@@ -34,3 +34,18 @@ for dark in [false, true] {
     NSGraphicsContext.restoreGraphicsState()
     try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: dark ? "mac-dark.png" : "mac-light.png"))
 }
+
+// Capture the display tab on the isolated runner. Keep network settings out of previews.
+let settings = SettingsWindowController()
+settings.displayCount = { 1 }
+settings.displayKey = { _ in "LHC907D" }
+settings.inputList = { sample.inputs }
+settings.show()
+let window = app.windows.first { $0.title == "MonitorInput 设置" }!
+let content = window.contentView!
+content.layoutSubtreeIfNeeded()
+window.displayIfNeeded()
+let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds)!
+content.cacheDisplay(in: content.bounds, to: bitmap)
+try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "mac-settings.png"))
+window.close()

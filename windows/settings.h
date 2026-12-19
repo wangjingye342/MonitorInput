@@ -34,7 +34,7 @@ typedef struct {
 typedef void (*SetActionFn)(int id, int index);
 
 // 打开（或重建）设置窗口。rows 会被拷进内部缓冲，调用方不用保活
-void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn);
+void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn, BOOL openLink);
 // 状态变了以后原地刷新（窗口位置不动）
 void SettingsUpdate(const SetRow *rows, int n);
 void SettingsDismiss(void);

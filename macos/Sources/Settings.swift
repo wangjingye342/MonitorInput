@@ -201,8 +201,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    func show() {
+    func show(openLink: Bool = false) {
+        if openLink { selectedTab = 1 }
         if let w = window {
+            if openLink { switchTab(1) }
             refreshDynamicLabels()
             NSApp.activate(ignoringOtherApps: true)
             w.makeKeyAndOrderFront(nil)
@@ -352,10 +354,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let n = max(displayCount(), 0)
         let inputs = inputList()
 
-        // ---- 卡片 1：桌面收拢（外接屏切走后的处理） ----
-
-
-        // ---- 卡片 2：显示器与本机端口 ----
         addSectionHeader(stack, "显示器与本机端口")
         let monCard = CardView()
         if n == 0 {
@@ -404,7 +402,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         addFullWidth(stack, monCard)
 
-        // ---- 卡片 3：输入源命名 ----
         if !inputs.isEmpty {
             addSectionHeader(stack, "输入源名称")
             let inputCard = CardView()

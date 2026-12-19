@@ -17,6 +17,10 @@ int main(){
             assert(r.GetRight()<W && r.GetBottom()<ui.footerY);
         }
         assert(ui.hit(0,0)==-1);
+        for(int id : {monBase,monBase+1,settings,restore,quit,statusPill}){
+            RectF r=ui.rect(id);
+            assert(ui.hit((r.X+margin+r.Width/2)*dpi,(r.Y+margin+r.Height/2)*dpi)==id);
+        }
     }
     for(int scenario=0;scenario<3;scenario++){
         dark=scenario!=1;

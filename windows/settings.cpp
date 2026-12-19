@@ -571,9 +571,9 @@ static void ensureClass(void) {
 }
 
 // ---------------- 对外接口 ----------------
-void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn) {
+void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn, BOOL openLink) {
     ensureClass();
-    int prevTab = g_set.tab;
+    int prevTab = openLink ? STAB_LINK : g_set.tab;
     if (g_set.used) SettingsDismiss();
 
     ZeroMemory(&g_set, sizeof(g_set));

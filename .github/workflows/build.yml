@@ -132,6 +132,8 @@ jobs:
         run: |
           g++ -static tests/panel.cpp -lgdi32 -lgdiplus -o panel-test.exe
           ./panel-test.exe
+          g++ -static tests/settings.cpp windows/popup.cpp -lgdi32 -lgdiplus -o settings-test.exe
+          ./settings-test.exe
 
       - name: Determine version
         shell: pwsh

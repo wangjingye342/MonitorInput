@@ -50,7 +50,7 @@ static int     g_syncCount = 0;
 #define ID_RESCAN       2002
 #define ID_AUTOSTART    2003
 #define ID_ABOUT        2004
-#define ID_EXIT         2005
+
 
 // 设置窗口里的动作 id
 #define SID_RENAME_MON   100   // + 显示器下标
@@ -121,7 +121,7 @@ static int        g_cfgCount = 0;
 static WCHAR  g_monDesc[128] = L"";
 static WCHAR  g_devName[64] = L"";
 static WCHAR  g_monitorMatch[64] = L"";
-static BOOL   g_reopen = FALSE;        // 切换显示器后自动重新弹出面板
+
 static POINT  g_anchor = {0, 0};       // 面板锚点（首次点击时的光标位置）
 static BOOL   g_hasAnchor = FALSE;     // 为 TRUE 时重开面板沿用 g_anchor
 
@@ -735,8 +735,8 @@ static DWORD WINAPI workerProc(LPVOID unused) {
         }
 
         EnterCriticalSection(&g_cs);
-        g_curOk = ok;
-        if (ok) {
+        g_curOk = ok && reading==g_monSel && !g_rescan;
+        if (g_curOk) {
             g_cur = cur;
             g_curMon = g_monSel;
             if (g_monSel >= 0 && g_monSel < g_monTotal) {
@@ -1003,7 +1003,7 @@ static void writeDefaultConfig(const WCHAR *path) {
         "; DeviceID 里 MONITOR\\XXXX 的 XXXX（本文件已按检测结果生成好）。\r\n"
         ";\r\n"
         "; 每行格式：输入源代码(十六进制)=全名|短名\r\n"
-        ";   全名用在面板顶部，短名显示在滑块上（滑块很窄，建议不超过 5 个字符）\r\n"
+        ";   全名用在面板顶部，短名显示在输入源按钮上（建议不超过 5 个字符）\r\n"
         ";   例如把 10 改成 10=Windows 主机|Win，切换时点「Win」就行，不用记端口\r\n"
         ";\r\n"
         "; name=   给显示器起个名字，会出现在面板的显示器选择条上\r\n"
@@ -1020,8 +1020,8 @@ static void writeDefaultConfig(const WCHAR *path) {
         ";             收不到就检查 Windows 防火墙有没有放通 UDP 47823\r\n"
         ";\r\n"
         "; 想改端口名（比如把 10 显示成「Windows 主机」）：\r\n"
-        ";   面板里点「重命名输入源」，或者直接右键滑块上的那个端口\r\n"
-        ";   也可以手改下面的 10=全名|短名，短名是滑块上显示的字\r\n"
+        ";   设置里点「输入源名称」，或者直接右键面板上的端口\r\n"
+        ";   也可以手改下面的 10=全名|短名，短名是按钮上显示的字\r\n"
         ";\r\n"
         "; 改完保存后重启本程序即可生效。\r\n"
         "\r\n[*]\r\n"
@@ -1446,7 +1446,7 @@ static void doRenameInput(int idx) {
     DWORD code = its[idx].code;
     WCHAR out[24];
     if (!RenameBox(g_hwnd, L"重命名输入源",
-                   L"同时用于标题和滑块，改名后自动同步到对端（建议 6 字以内）",
+                   L"同时用于标题和按钮，改名后自动同步到对端（建议 6 字以内）",
                    its[idx].shortName, out, 24)) return;
     if (cfgSetItem(g_mons[g_monSel].key, its, n, idx, out)) {
         broadcastInputRename(g_mons[g_monSel].key, code, out, out);
@@ -1861,12 +1861,12 @@ static void refreshSettings(void) {
     SettingsUpdate(rows, n);
 }
 
-static void openSettings(void) {
+static void openSettings(BOOL openLink) {
     PopupDismiss();
     SetRow rows[48];
     int n = 0;
     buildSettingsRows(rows, &n);
-    SettingsShow(g_hwnd, rows, n, onSettingsAction);
+    SettingsShow(g_hwnd, rows, n, onSettingsAction, openLink);
 }
 
 // 设置窗口里点了某一行
@@ -1949,7 +1949,7 @@ static void onSettingsAction(int id, int index) {
         WCHAR out[24];
         WCHAR title[96];
         swprintf(title, 96, L"重命名「%s」", its[pick].label);
-        if (!RenameBox(g_hwnd, title, L"面板标题和滑块上都会用这个名字，改名后自动同步到对端",
+        if (!RenameBox(g_hwnd, title, L"面板标题和按钮上都会用这个名字，改名后自动同步到对端",
                        its[pick].shortName, out, 24)) return;
 
         if (cfgSetItem(g_mons[g_monSel].key, its, cnt, pick, out)) {
@@ -2138,10 +2138,9 @@ static BOOL loadSelfPort(const WCHAR *key, DWORD *out) {
 
 static void showMenu(void) {
     EnterCriticalSection(&g_cs);
-    DWORD cur = g_cur; BOOL ok = g_curOk;
-    LeaveCriticalSection(&g_cs);
-
-    // 显示器列表
+    DWORD cur = g_cur;
+    BOOL ok = g_curOk && g_curMon==g_monSel && g_monSel<g_monTotal;
+    popupKey[0]=0;
     PopupItem mons[4];
     int mn = g_monTotal > 4 ? 4 : g_monTotal;
     for (int i = 0; i < mn; i++) {
@@ -2177,7 +2176,6 @@ static void showMenu(void) {
         g_anchor = pt;
         g_hasAnchor = TRUE;
     }
-    SetForegroundWindow(g_hwnd);
     BOOL anyHidden = Disp_Pending() && g_monSel<g_monTotal &&
         (!g_hiddenKey[0] || !_wcsicmp(g_hiddenKey,g_mons[g_monSel].key));
     BOOL linked=sharedAt(g_monSel) && Link_Online();
@@ -2187,9 +2185,12 @@ static void showMenu(void) {
         ok=ok && g_curDev[0] && !_wcsicmp(g_curDev,g_mons[g_monSel].devName);
     }
     if(!ok && linked && peerActive && g_peerSelfPort){cur=g_peerSelfPort;ok=TRUE;}
-    PopupShow(g_hwnd, pt, mons, mn, g_monSel, items, n, cur, ok,
-              anyHidden,
-              selfPortFor(g_monSel), linked?g_peerSelfPort:0, sharedAt(g_monSel), linked);
+    int selected=g_monSel;
+    DWORD local=selfPortFor(selected),peer=linked?g_peerSelfPort:0;
+    BOOL shared=sharedAt(selected);
+    LeaveCriticalSection(&g_cs);
+    if(!PopupIsOpen())SetForegroundWindow(g_hwnd);
+    PopupShow(g_hwnd,pt,mons,mn,selected,items,n,cur,ok,anyHidden,local,peer,shared,linked);
 }
 
 static void handleCommand(int id) {
@@ -2202,7 +2203,7 @@ static void handleCommand(int id) {
             g_curOk=FALSE;
             saveSelected();
             InterlockedExchange(&g_rescan, 1);
-            g_reopen = TRUE;         // 读完新显示器状态后自动再弹一次面板
+            if(PopupIsOpen())showMenu();
             SetEvent(g_evtWork);
         }
         return;
@@ -2227,10 +2228,10 @@ static void handleCommand(int id) {
         InterlockedExchange(&pauseHide,1);
         doRestore();
     } else if (id >= ID_RENAME_BASE && id < ID_RENAME_BASE + n) {
-        // 右键滑块上的端口，直接改名
+        // 右键面板上的端口，直接改名
         doRenameInput(id - ID_RENAME_BASE);
-    } else if (id == ID_SETTINGS) {
-        openSettings();
+    } else if (id == ID_SETTINGS || id == ID_LINK_SETTINGS) {
+        openSettings(id == ID_LINK_SETTINGS);
     } else if (id == ID_EXIT) {
         DestroyWindow(g_hwnd);
     } else if (id >= 100 && id < 1000) {
@@ -2413,10 +2414,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DONE:
         updateTooltip();
         refreshSettings();
-        if (g_reopen) {
-            g_reopen = FALSE;
-            showMenu();          // 换完显示器，把面板重新弹出来
-        }
+        if(PopupIsOpen())showMenu();
         return 0;
 
     case WM_NOTICE: {
