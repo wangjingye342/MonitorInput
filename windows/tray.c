@@ -665,7 +665,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
                 if(shared && (!self || want==self) && Link_SendSwitch(kb,want)) {
                     InterlockedExchange(&awaitingAt,(LONG)GetTickCount());
                     InterlockedExchange(&awaiting,want);
-                } else notice(L"无法读取此屏。请检查共享屏、配对码及对端在线状态。");
+                } else notice(L"无法读取此屏。请检查共享显示器和对端在线状态。");
             }
         }
 
@@ -1737,7 +1737,7 @@ static BOOL cfgSetSelf(const WCHAR *key, DWORD port) {
 static MIPair *pairSession;
 static double pairTime(void) { return GetTickCount64()/1000.0; }
 static void pairSend(int ready) {
-    if (ready) Link_PairDatagram(mi_pair_packet(pairSession),mi_pair_target(pairSession));
+    if (ready) Link_SendDatagram(mi_pair_packet(pairSession),mi_pair_target(pairSession));
 }
 static void stopPairing(void) {
     mi_pair_listen(FALSE);
@@ -2296,7 +2296,7 @@ static void handleCommand(int id) {
         openSettings(id == ID_LINK_SETTINGS);
     } else if (id == ID_EXIT) {
         DestroyWindow(g_hwnd);
-    } else if (id >= 100 && id < 1000 && id!=SID_APPROVE) {
+    } else if (id >= 100 && id < 1000 && id!=SID_APPROVE && id!=SID_CANCEL_PAIR && id!=SID_PAIR) {
         // 设置窗口里的动作（SID_*）。正常走 setProc 的点击回调，
         // 这里只是让 --cmd 也能触发，方便自动化验证。
         onSettingsAction(id, g_monSel < 0 ? 0 : g_monSel);

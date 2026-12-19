@@ -22,7 +22,7 @@ jobs:
         run: |
           clang tests/wire.c shared/wire.c -o wire-test
           python3 tests/check_wire.py ./wire-test
-          clang -O2 tests/pair.c shared/pair.c shared/monocypher/monocypher.c -o pair-test
+          clang -O2 tests/pair.c shared/pair.c shared/wire.c shared/monocypher/monocypher.c -o pair-test
           ./pair-test
 
       - name: Build
@@ -117,7 +117,7 @@ jobs:
       - name: Test shared protocol
         run: |
           echo "GCC_DIR=$(cygpath -w /ucrt64/bin)" >> "$GITHUB_ENV"
-          gcc -O2 tests/pair.c shared/pair.c shared/monocypher/monocypher.c -lbcrypt -o pair-test.exe
+          gcc -O2 tests/pair.c shared/pair.c shared/wire.c shared/monocypher/monocypher.c -lbcrypt -o pair-test.exe
           ./pair-test.exe
           gcc tests/wire.c shared/wire.c -lbcrypt -o wire-test.exe
       - name: Check Windows HMAC compatibility
@@ -189,5 +189,6 @@ jobs:
           assets=("MonitorInput-Setup-$ver.exe" "MonitorInput-$ver.dmg" "MonitorInput-$ver.zip")
           for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum "${assets[@]}" > SHA256SUMS.txt
+          git for-each-ref --format='%(contents)' "refs/tags/$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" --verify-tag \
-            --title "$GITHUB_REF_NAME" --notes-from-tag "${assets[@]}" SHA256SUMS.txt
+            --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" "${assets[@]}" SHA256SUMS.txt

@@ -63,6 +63,21 @@ struct Glass {
     }
 }
 
+// Keep the full segment clickable, while centering the symbol and label as a unit.
+private final class TabButton: NSButton {
+    override func draw(_ dirtyRect:NSRect) {
+        let g = Glass(dark:effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua)
+        let tint = contentTintColor == .labelColor ? g.ink : g.sub
+        let attrs: [NSAttributedString.Key:Any] = [
+            .font:font ?? NSFont.systemFont(ofSize:13), .foregroundColor:tint]
+        let size = (title as NSString).size(withAttributes:attrs)
+        let x = (bounds.width-size.width-23)/2
+        if isHighlighted { g.highlight(bounds) }
+        g.symbol(["display","wifi","gearshape"][tag],NSRect(x:x,y:bounds.midY-8,width:16,height:16),tint)
+        (title as NSString).draw(at:NSPoint(x:x+23,y:bounds.midY-size.height/2),withAttributes:attrs)
+    }
+}
+
 final class SettingsTabs: NSView {
     var onSelect: ((Int) -> Void)?
     private var timer: Timer?
@@ -77,11 +92,9 @@ final class SettingsTabs: NSView {
     init(selected: Int) {
         super.init(frame:.zero)
         for (i,title) in ["显示器","局域网联动","通用与诊断"].enumerated() {
-            let button = NSButton(title:title,target:self,action:#selector(pick(_:)))
+            let button = TabButton(title:title,target:self,action:#selector(pick(_:)))
             button.isBordered = false
             button.tag = i
-            button.image = NSImage(systemSymbolName:["display","wifi","gearshape"][i],accessibilityDescription:nil)
-            button.imagePosition = .imageLeading
             button.setAccessibilityLabel(title)
             items.append(button)
             addSubview(button)
@@ -123,6 +136,7 @@ final class SettingsTabs: NSView {
             button.font = .systemFont(ofSize:13,weight:index == i ? .semibold : .regular)
             button.contentTintColor = index == i ? .labelColor : .secondaryLabelColor
             button.setAccessibilityValue(index == i ? 1 : 0)
+            button.needsDisplay = true
         }
         timer?.invalidate()
         if !animate || !glass.motion || position == CGFloat(index) {
@@ -162,6 +176,7 @@ final class PanelView: NSView {
     private var pointer = NSPoint(x:-1,y:-1)
     private var lifts = [CGFloat](repeating:0,count:8)
     private var mirrorAmount: CGFloat
+    private var slide: CGFloat = 0
     private var monitorPosition: CGFloat
     private var timer: Timer?
     private var pressed = false
@@ -181,7 +196,7 @@ final class PanelView: NSView {
     func stopMotion() { timer?.invalidate(); timer = nil }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { animate() } else { stopMotion() }
+        if window != nil { slide = glass.motion ? -6 : 0; animate() } else { stopMotion() }
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -240,6 +255,7 @@ final class PanelView: NSView {
             more = true
             return v
         }
+        slide = ease(slide,0)
         monitorPosition = ease(monitorPosition,CGFloat(model.monIndex))
         mirrorAmount = ease(mirrorAmount,model.isMirrored ? 1 : 0)
         for i in model.inputs.indices { lifts[i] = ease(lifts[i],tile(i).contains(pointer) ? 1 : 0) }
@@ -263,6 +279,9 @@ final class PanelView: NSView {
     override func draw(_ dirtyRect:NSRect) {
         let g = glass
         g.background(bounds,L.radius)
+        let translation = NSAffineTransform()
+        translation.translateX(by:0,yBy:slide)
+        translation.concat()
         g.brand(NSRect(x:13,y:10,width:32,height:32))
         text("MonitorInput",48,9,170,34,15,g.ink,.semibold)
         let online = !model.peerIp.isEmpty

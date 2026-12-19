@@ -17,6 +17,7 @@ static LinkCallback  g_cb = NULL;
 static unsigned      g_selfPort = 0;
 static int           g_port = LINK_DEFAULT_PORT;
 static char          g_peer[64] = "";
+static char          g_peerVer[24] = "";
 static char          g_localIp[64] = "0.0.0.0";
 static SRWLOCK configLock = SRWLOCK_INIT;
 static char secret[21], shared[32];
@@ -34,11 +35,12 @@ void Link_Configure(const char *key,const char *screen) {
         InterlockedExchange(&lastSeen,0);
         Link_SetActive(FALSE);
         g_peer[0]=0;
+        g_peerVer[0]=0;
     }
     ReleaseSRWLockExclusive(&configLock);
 }
 static char          g_ver[24] = "";
-static char          g_peerVer[24] = "";
+
 
 // 本机在局域网里的各个网段（ip 是主机序）
 #define LINK_MAX_NET 8
@@ -87,11 +89,11 @@ static BOOL broadcast(const char *body, const char *target) {
         }
     }
     if (!discovery) return sent;
-    return Link_PairDatagram(packet,"") || sent;
+    return Link_SendDatagram(packet,"") || sent;
 }
 
 // Pairing uses the same LAN interfaces and port as authenticated HELLO.
-BOOL Link_PairDatagram(const char *packet,const char *target) {
+BOOL Link_SendDatagram(const char *packet,const char *target) {
     if (g_sock==INVALID_SOCKET) return FALSE;
     if (*target) {
         DWORD ip=inet_addr(target);

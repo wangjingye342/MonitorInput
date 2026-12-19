@@ -609,7 +609,7 @@ enum Link {
     static var localActive = false
     static func reset() {
         stateLock.lock(); lastSeen = 0; stateLock.unlock()
-        peerIp = ""; peerPort = 0; peerActive = false; localActive = false
+        peerIp = ""; peerPort = 0; peerActive = false; localActive = false; lastPeerVersion = ""
         pair()
     }
     @discardableResult static func send(_ msg: String) -> Bool {
@@ -1676,7 +1676,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         info += "\n\n局域网联动端口：\(Link.port)"
         if !Link.online {
-            info += "（尚未配对，可在设置里点「搜索另一台电脑」）"
+            info += "（对端离线，首次连接请在两端打开「局域网联动」并搜索附近电脑）"
         } else {
             info += "（已配对：\(Link.peerIp)）"
         }

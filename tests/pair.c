@@ -1,5 +1,5 @@
 // Exercise the shared state machine without network traffic or user preferences.
-#include "../shared/pair.h"
+#include "../shared/wire.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -78,6 +78,14 @@ int main(void) {
         }
         assert(mi_pair_key(a) && mi_pair_key(b) && !strcmp(mi_pair_key(a),mi_pair_key(b)));
     }
+    // The credentials installed on both sides must work with the shipping v2 codec.
+    char packet[MI_CAP],body[MI_CAP];
+    assert(mi_pack(mi_pair_key(a),screen,"MONITORINPUT/2 HELLO 10 2.1.0 1",packet));
+    assert(mi_unpack(mi_pair_key(b),screen,packet,body));
+    assert(!strcmp(body,"MONITORINPUT/2 HELLO 10 2.1.0 1"));
+    assert(mi_pack(mi_pair_key(b),screen,"MONITORINPUT/2 HELLO 0F 2.1.0 0",packet));
+    assert(mi_unpack(mi_pair_key(a),screen,packet,body));
+    assert(!strcmp(body,"MONITORINPUT/2 HELLO 0F 2.1.0 0"));
     mi_pair_free(a);mi_pair_free(b);
     puts("Pairing passed: screen isolation, two approvals, expiry, cancellation, simultaneous search and loss.");
 }

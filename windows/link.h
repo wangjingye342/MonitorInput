@@ -17,7 +17,7 @@ void Link_SetSelfPort(unsigned int port);
 
 // 广播一条 HELLO，请对方回一条
 BOOL Link_SendHello(void);
-BOOL Link_PairDatagram(const char *packet, const char *target);
+BOOL Link_SendDatagram(const char *packet, const char *target);
 
 // 广播一条 RESTORE（带上目标显示器型号码）
 BOOL Link_SendRestore(const char *monKey, unsigned int targetPort);
