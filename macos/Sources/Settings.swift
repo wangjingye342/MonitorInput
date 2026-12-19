@@ -188,6 +188,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var peerDetailLabel: NSTextField?
     private var mirrorStatusLabel: NSTextField?
     private var mirrorBtn: NSButton?
+    var pairTransport: (Data,Bool,String) -> Bool = Link.transmit
+    var localAddress: () -> String = Link.localAddress
     private var pairTimer: Timer?
     private let pairing = mi_pair_new()
     private var lastPairState: Int = -1
@@ -204,15 +206,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         guard ready>0 else { return }
         let target = String(cString:mi_pair_target(pairing))
         let data = Data(String(cString:mi_pair_packet(pairing)).utf8)
-        Link.transmit(data,broadcast:target.isEmpty,destination:target)
+        _ = pairTransport(data,target.isEmpty,target)
     }
     private func abandonPairing() {
+        mi_pair_listen(0)
         sendPair(mi_pair_cancel(pairing))
         mi_pair_reset(pairing)
     }
     private func handlePairing() {
         let before = pairState
         let active = canPair
+        mi_pair_listen(active || before == MI_FINISH ? 1 : 0)
         if !active && before != MI_DONE && before != MI_FINISH && before != MI_IDLE { abandonPairing() }
         let screen = active || before == MI_FINISH ? Store.shared : ""
         let time = now
@@ -566,6 +570,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         card.addRow(makeSettingRow(title: "共享显示器", control: select))
         let stage = pairState
+        mi_pair_listen(canPair || stage == MI_FINISH ? 1 : 0)
         lastPairState = stage
         linkWasOnline = Link.online
         let pending = stage == MI_COMPARE || stage == MI_WAIT || stage == MI_FINISH
@@ -577,6 +582,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             let accept = NSButton(title:stage == MI_COMPARE ? "词组相同，确认配对" : (stage == MI_WAIT ? "等待对方确认" : "正在连接"),
                                   target:self,action:#selector(approvePairing))
             accept.isEnabled = stage == MI_COMPARE
+            if accept.isEnabled { accept.contentTintColor = .systemBlue }
             card.addRow(makeSettingRow(title:peer,control:accept))
             if stage != MI_FINISH {
                 card.addRow(makeSettingRow(title:"本次配对",control:NSButton(title:"取消",target:self,action:#selector(cancelPairing))))
@@ -591,6 +597,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             let button = NSButton(title:searching ? "取消搜索" : "搜索附近电脑",target:self,
                                   action:searching ? #selector(cancelPairing) : #selector(doPair))
             button.isEnabled = canPair && stage != MI_DONE
+            if button.isEnabled && !searching { button.contentTintColor = .systemBlue }
             card.addRow(makeSettingRow(title:"附近电脑",subtitle:hint,control:button))
         }
         addFullWidth(stack, card)
@@ -619,7 +626,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         status.addRow(makeSettingRow(title: "配对的电脑", subtitleView: detail, control: peerRight))
 
-        let addrLbl = NSTextField(labelWithString: "\(Link.localAddress()):\(Link.port)")
+        let addrLbl = NSTextField(labelWithString: "\(localAddress()):\(Link.port)")
         addrLbl.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         addrLbl.textColor = .secondaryLabelColor
         addrLbl.isSelectable = true
@@ -861,7 +868,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             peerDot?.color = .systemGray
             peerLabel?.stringValue = "离线"
             peerLabel?.textColor = .secondaryLabelColor
-            peerDetailLabel?.stringValue = "连接后可直接切换，共享屏以外的显示器不受影响。"
+            if pairState == MI_COMPARE || pairState == MI_WAIT || pairState == MI_FINISH {
+                peerLabel?.stringValue = "配对中"
+                peerDetailLabel?.stringValue = "两台电脑都确认后自动连接"
+            } else {
+                peerDetailLabel?.stringValue = "已配对的电脑会自动重连"
+            }
         } else {
             peerDot?.color = .systemGreen
             peerLabel?.stringValue = Link.peerIp
@@ -913,6 +925,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
     @objc private func doPair() {
         guard canPair else { return }
+        mi_pair_listen(1)
         sendPair(mi_pair_start(pairing,Store.shared,now))
         switchTab(1)
     }

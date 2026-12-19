@@ -27,6 +27,14 @@ static void discover(void) {
 int main(void) {
     a=mi_pair_new(); b=mi_pair_new();
     assert(!mi_pair_start(a,"",now));
+    assert(mi_pair_start(a,screen,now));
+    assert(!mi_pair_enqueue("192.0.2.1","MONITORINPUT/2"));
+    assert(mi_pair_enqueue("192.0.2.1",mi_pair_packet(a)));
+    assert(mi_pair_poll(b,screen,now)<0); // not listening
+    mi_pair_listen(1);
+    assert(mi_pair_enqueue("192.0.2.1",mi_pair_packet(a)));
+    assert(mi_pair_poll(b,screen,now)==1);
+    mi_pair_listen(0);
     discover();
     assert(mi_pair_accept(a,now));
     assert(!deliver(a,b));

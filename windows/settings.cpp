@@ -54,7 +54,8 @@ typedef struct {
     SetRow rows[MAX_ROWS];
     int    n;
     int    tab;            // 当前选中的标签页 0..2
-    float tabPosition;
+    float tabPosition, switchProgress;
+    int slidingSwitch;
     int maxWidth, maxHeight;
     SetActionFn cb;
     UiTheme th;
@@ -212,7 +213,7 @@ static void computeSize(void) {
 }
 
 // ---------------- 绘制 ----------------
-static void drawSwitch(Graphics &g, RECT r, BOOL on) {
+static void drawSwitch(Graphics &g, RECT r, BOOL on,float amount) {
     float w = (float)(r.right - r.left), h = (float)(r.bottom - r.top);
     RectF track((REAL)r.left, (REAL)r.top, w, h);
     GraphicsPath p;
@@ -225,7 +226,7 @@ static void drawSwitch(Graphics &g, RECT r, BOOL on) {
     }
     float pad = 2.5f;
     float knob = h - pad * 2;
-    float kx = on ? (track.X + w - knob - pad) : (track.X + pad);
+    float kx = track.X + pad + amount*(w-knob-2*pad);
     SolidBrush kb(Color(255, 255, 255, 255));
     g.FillEllipse(&kb, kx, track.Y + pad, knob, knob);
 }
@@ -350,7 +351,7 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
             Glass::glass(g,RectF(PAD_X+4,(REAL)y+3,SET_W-PAD_X*2-8,(REAL)rh-6),8,g_set.th.dark,0.55f);
         }
 
-        Color lc = C(r->enabled ? g_set.th.textMain : g_set.th.textSub);
+        Color lc = r->primary && r->enabled ? Glass::accent(g_set.th.dark) : C(r->enabled ? g_set.th.textMain : g_set.th.textSub);
         float textL = (REAL)(PAD_X + 14);
         float textR = (REAL)(SET_W - PAD_X - 14);
 
@@ -362,7 +363,8 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
             sw.right = (int)textR;
             sw.top = (int)(y + (rh - 22) / 2.0f);
             sw.bottom = (int)(y + (rh + 22) / 2.0f);
-            drawSwitch(g, sw, r->on);
+            float progress=g_set.slidingSwitch && r->id==g_set.slidingSwitch ? g_set.switchProgress : 1;
+            drawSwitch(g,sw,r->on,r->on ? progress : 1-progress);
         } else {
             float valRight = r->enabled ? (textR - 14) : textR;
             Text2(g, r->label, &fRow, RectF(textL, (REAL)y, 175, (REAL)rh),
@@ -518,11 +520,23 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (t >= 0) { switchTab(h, t); return 0; }
         int i = hitRow(h, x, y);
         if (i >= 0 && g_set.pressedAction==g_set.rows[i].id && g_set.rows[i].enabled && g_set.cb) {
+            if(g_set.rows[i].kind==SR_SWITCH && Glass::motion() && SetTimer(h,2,16,NULL)) {
+                g_set.switchProgress=0;
+                g_set.slidingSwitch=g_set.rows[i].id;
+            }
             g_set.cb(g_set.rows[i].id, g_set.rows[i].index);
         }
         return 0;
     }
     case WM_TIMER:
+        if(wp==2){
+            g_set.switchProgress+=(1-g_set.switchProgress)*.32f;
+            if(g_set.switchProgress>.99f){
+                g_set.slidingSwitch=0;
+                KillTimer(h,2);
+            }
+            InvalidateRect(h,NULL,FALSE);
+        }
         if (wp == 1) {
             float distance=g_set.tab-g_set.tabPosition;
             g_set.tabPosition+=distance*.32f;

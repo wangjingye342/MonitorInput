@@ -1740,6 +1740,7 @@ static void pairSend(int ready) {
     if (ready) Link_PairDatagram(mi_pair_packet(pairSession),mi_pair_target(pairSession));
 }
 static void stopPairing(void) {
+    mi_pair_listen(FALSE);
     pairSend(mi_pair_cancel(pairSession));
     mi_pair_reset(pairSession);
 }
@@ -1749,6 +1750,7 @@ static BOOL canPair(void) {
 static void pairingTick(void) {
     int before=mi_pair_state(pairSession);
     BOOL active=canPair() && !Link_Online();
+    mi_pair_listen(active || before==MI_FINISH);
     double now=pairTime();
     if (!active && before!=MI_DONE && before!=MI_FINISH && before!=MI_IDLE) stopPairing();
     char key[32]="";
@@ -1837,6 +1839,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         setRow(&rows[n++],STAB_LINK,SR_ROW,SID_APPROVE,0,
                stage==MI_COMPARE?L"词组相同，确认配对":stage==MI_WAIT?L"等待对方确认":L"正在连接",peer);
         rows[n-1].enabled=stage==MI_COMPARE;
+        rows[n-1].primary=stage==MI_COMPARE;
         if(stage!=MI_FINISH) setRow(&rows[n++],STAB_LINK,SR_ROW,SID_CANCEL_PAIR,0,L"取消本次配对",NULL);
     } else if(!online) {
         BOOL searching=stage==MI_SEARCH || stage==MI_OFFER;
@@ -1848,6 +1851,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         setRow(&rows[n++],STAB_LINK,SR_ROW,searching?SID_CANCEL_PAIR:SID_PAIR,0,
                searching?L"取消搜索":L"搜索附近电脑",hint);
         rows[n-1].enabled=g_linkOn && si>=0 && stage!=MI_DONE;
+        rows[n-1].primary=!searching;
     }
     setRow(&rows[n++],STAB_LINK,SR_GROUP,0,0,L"连接状态",NULL);
     WCHAR pairVal[96];
@@ -1868,8 +1872,6 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     setRow(&rows[n++], STAB_LINK, SR_ROW, 0, 0, L"本机地址", addrFull);
     rows[n - 1].enabled = FALSE;
 
-    setRow(&rows[n++], STAB_LINK, SR_ROW, 0, 0, L"自定义命名同步", g_linkOn ? L"已开启 · 改名自动同步" : L"随联动关闭");
-    rows[n - 1].enabled = FALSE;
 
     setRow(&rows[n++],STAB_LINK,SR_ROW,SID_RESET,0,L"解除配对",L"忘记已配对的电脑");
     rows[n-1].enabled=!pending;
@@ -2072,6 +2074,7 @@ static void onSettingsAction(int id, int index) {
 
     case SID_PAIR: {
         if(!canPair() || Link_Online()) return;
+        mi_pair_listen(TRUE);
         char screen[32]="";
         WideCharToMultiByte(CP_UTF8,0,sharedKey,-1,screen,sizeof screen,NULL,NULL);
         pairSend(mi_pair_start(pairSession,screen,pairTime()));
@@ -2293,7 +2296,7 @@ static void handleCommand(int id) {
         openSettings(id == ID_LINK_SETTINGS);
     } else if (id == ID_EXIT) {
         DestroyWindow(g_hwnd);
-    } else if (id >= 100 && id < 1000) {
+    } else if (id >= 100 && id < 1000 && id!=SID_APPROVE) {
         // 设置窗口里的动作（SID_*）。正常走 setProc 的点击回调，
         // 这里只是让 --cmd 也能触发，方便自动化验证。
         onSettingsAction(id, g_monSel < 0 ? 0 : g_monSel);

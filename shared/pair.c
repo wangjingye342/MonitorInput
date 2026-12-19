@@ -224,8 +224,14 @@ int mi_pair_input(MIPair *p,const char *screen,const char *ip,const char *s,doub
 typedef struct { char ip[16], packet[180]; } Incoming;
 static Incoming queue[32];
 static atomic_uint head,tail;
+static atomic_int accepting;
+void mi_pair_listen(int enabled) {
+    atomic_store(&accepting,enabled);
+    if(!enabled) atomic_store(&tail,atomic_load(&head));
+}
 int mi_pair_enqueue(const char *ip,const char *s) {
     if(strncmp(s,"MIP1 ",5)) return 0;
+    if(!atomic_load(&accepting)) return 1;
     unsigned i=atomic_load(&head);
     if(i-atomic_load(&tail)<32 && strlen(ip)<16 && strlen(s)<180) {
         strcpy(queue[i%32].ip,ip);

@@ -29,6 +29,7 @@ typedef struct {
     WCHAR value[72];
     BOOL  on;            // SR_SWITCH 用
     BOOL  enabled;
+    BOOL  primary;
 } SetRow;
 
 typedef void (*SetActionFn)(int id, int index);

@@ -23,5 +23,6 @@ const char *mi_pair_packet(const MIPair *p);
 const char *mi_pair_target(const MIPair *p);
 
 // Bounded handoff from the UDP listener to the UI. No control traffic enters here.
+void mi_pair_listen(int enabled);
 int mi_pair_enqueue(const char *ip, const char *packet);
 int mi_pair_poll(MIPair *p, const char *screen, double now);

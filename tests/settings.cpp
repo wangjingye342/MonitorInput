@@ -12,12 +12,11 @@ int main() {
         {1,SR_SWITCH,0,0,L"启用局域网联动",L"",TRUE,TRUE},
         {1,SR_ROW,0,0,L"共享显示器",L"主显示器 · LHC907D",FALSE,TRUE},
         {1,SR_ROW,0,0,L"核对两端词组",L"木马 · 青柠 · 月亮 · 吉他 · 山谷"},
-        {1,SR_ROW,0,0,L"词组相同，确认配对",L"192.0.2.10",FALSE,TRUE},
+        {1,SR_ROW,0,0,L"词组相同，确认配对",L"192.0.2.10",FALSE,TRUE,TRUE},
         {1,SR_ROW,0,0,L"取消本次配对",L"",FALSE,TRUE},
         {1,SR_GROUP,0,0,L"连接状态"},
         {1,SR_ROW,0,0,L"对端状态",L"配对中"},
         {1,SR_ROW,0,0,L"本机地址",L"192.0.2.11:47823"},
-        {1,SR_ROW,0,0,L"自定义命名同步",L"已开启 · 改名自动同步"},
         {1,SR_ROW,0,0,L"解除配对",L"忘记已配对的电脑"}
     };
     g_set.n=sizeof rows/sizeof rows[0];
