@@ -233,7 +233,7 @@ static void drawSwitch(Graphics &g, RECT r, BOOL on) {
 static void drawCard(Graphics &g, int topY, int botY) {
     if (botY <= topY) return;
     RectF card((REAL)PAD_X, (REAL)topY, (REAL)(SET_W - PAD_X * 2), (REAL)(botY - topY));
-    Glass::glass(g,card,17,g_set.th.dark);
+    Glass::glass(g,card,12,g_set.th.dark);
 }
 
 static float scOf(HWND h) {
@@ -252,13 +252,13 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
 
     g.ScaleTransform(sc, sc);
     Glass::background(g,RectF(.5f,.5f,SET_W-1,H/sc-1),9,g_set.th.dark,false);
-    Glass::mark(g,PAD_X,15,29);
+    Glass::mark(g,PAD_X-7,13,32);
 
     const WCHAR *fam = L"Microsoft YaHei UI";
     { FontFamily ff(fam); if (!ff.IsAvailable()) fam = L"Segoe UI"; }
     FontFamily ff(fam);
 
-    Font fTitle(&ff, 17.0f, FontStyleBold, UnitPixel);
+    Font fTitle(&ff, 16.0f, FontStyleBold, UnitPixel);
     Font fTab(&ff, 13.0f, FontStyleRegular, UnitPixel);
     Font fTabSel(&ff, 13.0f, FontStyleBold, UnitPixel);
     Font fGroup(&ff, 13.0f, FontStyleBold, UnitPixel);
@@ -266,13 +266,13 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
     Font fVal(&ff, 13.0f, FontStyleRegular, UnitPixel);
 
     // ---- 标题栏 ----
-    Text2(g, L"MonitorInput 设置", &fTitle, RectF((REAL)PAD_X + 40, 0, 260, (REAL)TITLE_H),
+    Text2(g, L"MonitorInput 设置", &fTitle, RectF((REAL)PAD_X + 28, 0, 260, (REAL)TITLE_H),
           C(g_set.th.textMain), StringAlignmentNear);
 
     // 关闭按钮
     {
         RectF crClose = closeBtnDip();
-        Glass::glass(g,crClose,12,g_set.th.dark,g_set.hoverClose ? 1 : 0);
+        if(g_set.hoverClose) Glass::glass(g,crClose,7,g_set.th.dark,1);
         float cx = crClose.X + crClose.Width / 2.0f;
         float cy = crClose.Y + crClose.Height / 2.0f;
         Pen pen(C(g_set.hoverClose ? g_set.th.textMain : g_set.th.textSub), 1.4f);
@@ -285,18 +285,17 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
     // ---- 顶部分段标签栏（显示器 | 局域网联动 | 通用与诊断） ----
     {
         RectF tr = tabTrackDip();
-        Glass::surface(g,tr,21,Glass::rgb(0x091530,g_set.th.dark?92:27),
-                       Glass::rgb(0x223456,30),Glass::rgb(0xffffff,54));
+        Glass::track(g,tr,g_set.th.dark);
         RectF pill = tabItemDip(0);
         pill.X += (tabItemDip(1).X-pill.X)*g_set.tabPosition;
-        Glass::glass(g,pill,17,g_set.th.dark,1);
+        Glass::slider(g,pill,g_set.th.dark);
         const WCHAR *icons[]={L"\xe7f4",L"\xe701",L"\xe713"};
         Font symbol(L"Segoe MDL2 Assets",15,FontStyleRegular,UnitPixel);
         for (int t = 0; t < TAB_COUNT; t++) {
             RectF ir = tabItemDip(t);
             BOOL sel = (t == g_set.tab);
-            if (!sel && t == g_set.hoverTab) Glass::glass(g,ir,17,g_set.th.dark);
-            Color c = sel ? Glass::rgb(g_set.th.dark ? 0x9ee4ff : 0x134fb3) : C(g_set.th.textSub);
+            if (!sel && t == g_set.hoverTab) Glass::flat(g,ir,7,Glass::rgb(g_set.th.dark?0xffffff:0x16171a,13));
+            Color c = sel ? C(g_set.th.textMain) : C(g_set.th.textSub);
             float x = ir.X + (ir.Width - 24 - wcslen(TAB_NAMES[t])*13)/2;
             Text2(g,icons[t],&symbol,RectF(x-2,ir.Y,20,ir.Height),c,StringAlignmentCenter);
             Text2(g,TAB_NAMES[t],sel ? &fTabSel : &fTab,RectF(x+23,ir.Y,94,ir.Height),c,StringAlignmentNear);
@@ -348,7 +347,7 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
 
         BOOL hov = (i == g_set.hover) && r->enabled;
         if (hov) {
-            Glass::glass(g,RectF(PAD_X+4,(REAL)y+3,SET_W-PAD_X*2-8,(REAL)rh-6),14,g_set.th.dark,0.4f);
+            Glass::glass(g,RectF(PAD_X+4,(REAL)y+3,SET_W-PAD_X*2-8,(REAL)rh-6),8,g_set.th.dark,0.55f);
         }
 
         Color lc = C(r->enabled ? g_set.th.textMain : g_set.th.textSub);

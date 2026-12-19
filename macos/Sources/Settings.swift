@@ -17,9 +17,9 @@ private final class SettingsBackdrop: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let g = Glass(dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
         g.background(bounds, 0)
-        g.brand(NSRect(x: 24, y: 12, width: 30, height: 30))
-        ("MonitorInput 设置" as NSString).draw(at: NSPoint(x: 65, y: 15), withAttributes: [
-            .font: NSFont.systemFont(ofSize: 17, weight: .bold), .foregroundColor: g.ink])
+        g.brand(NSRect(x: 15, y: 12, width: 32, height: 32))
+        ("MonitorInput 设置" as NSString).draw(at: NSPoint(x: 50, y: 17), withAttributes: [
+            .font: NSFont.systemFont(ofSize: 16, weight: .semibold), .foregroundColor: g.ink])
     }
 }
 
@@ -36,7 +36,7 @@ final class CardView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 17
+        layer?.cornerRadius = 12
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 1
 
@@ -64,8 +64,8 @@ final class CardView: NSView {
 
     private func updateColors() {
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        layer?.backgroundColor = NSColor(white: 1, alpha: dark ? 0.075 : 0.52).cgColor
-        layer?.borderColor = NSColor(white: 1, alpha: dark ? 0.17 : 0.85).cgColor
+        layer?.backgroundColor = NSColor(white: 1, alpha: dark ? 0.06 : 0.88).cgColor
+        layer?.borderColor = NSColor(white: dark ? 1 : 0, alpha: 0.06).cgColor
     }
 
     func addRow(_ row: NSView, divider: Bool = true) {
@@ -178,7 +178,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     var onAbout: () -> Void = {}
 
     private var window: NSWindow?
-    private var tabControl: NSSegmentedControl?
+    private var tabControl: SettingsTabs?
     private var contentHolder: NSView?
     private var selectedTab: Int = 0
 
@@ -299,27 +299,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         root.autoresizingMask = [.width, .height]
         effect.addSubview(root)
 
-        let seg = NSSegmentedControl(labels: ["显示器", "局域网联动", "通用与诊断"],
-                                     trackingMode: .selectOne,
-                                     target: self,
-                                     action: #selector(tabChanged(_:)))
-        seg.segmentStyle = .rounded
-        seg.controlSize = .large
-        seg.segmentDistribution = .fillEqually
-        seg.selectedSegment = selectedTab
+        let seg = SettingsTabs(selected:selectedTab)
         seg.translatesAutoresizingMaskIntoConstraints = false
-        if let img0 = NSImage(systemSymbolName: "display", accessibilityDescription: nil) {
-            seg.setImage(img0, forSegment: 0)
-            seg.setImageScaling(.scaleProportionallyDown, forSegment: 0)
-        }
-        if let img1 = NSImage(systemSymbolName: "network", accessibilityDescription: nil) {
-            seg.setImage(img1, forSegment: 1)
-            seg.setImageScaling(.scaleProportionallyDown, forSegment: 1)
-        }
-        if let img2 = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil) {
-            seg.setImage(img2, forSegment: 2)
-            seg.setImageScaling(.scaleProportionallyDown, forSegment: 2)
-        }
+        seg.heightAnchor.constraint(equalToConstant:42).isActive = true
+        seg.onSelect = { [weak self] index in self?.tabChanged(index) }
         tabControl = seg
 
         let holder = NSView()
@@ -340,20 +323,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         return effect
     }
 
-    @objc private func tabChanged(_ sender: NSSegmentedControl) {
-        if sender.selectedSegment != selectedTab && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+    private func tabChanged(_ index: Int) {
+        if index != selectedTab && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             let fade = CATransition()
             fade.type = .fade
-            fade.duration = 0.17
+            fade.duration = 0.13
             contentHolder?.layer?.add(fade, forKey: "tab")
         }
-        switchTab(sender.selectedSegment)
+        switchTab(index)
     }
 
     private func switchTab(_ index: Int) {
         if index != 1 && pairState != MI_DONE && pairState != MI_FINISH { abandonPairing() }
         selectedTab = index
-        tabControl?.selectedSegment = index
+        tabControl?.select(index)
         guard let holder = contentHolder else { return }
         holder.subviews.forEach { $0.removeFromSuperview() }
 

@@ -1043,7 +1043,7 @@ enum DisplayMirror {
 
 enum L {
     static let width: CGFloat = 368
-    static let radius: CGFloat = 27
+    static let radius: CGFloat = 18
 }
 
 struct PanelModel {
@@ -1076,10 +1076,10 @@ struct PanelModel {
     }
 
     var shared = false
-    var heroY: CGFloat { monitors.count > 1 ? 104 : 54 }
-    var gridY: CGFloat { heroY + 96 }
-    var footerY: CGFloat { gridY + CGFloat((inputs.count + 1) / 2) * 62 + 15 }
-    static func height(for m: PanelModel) -> CGFloat { m.footerY + 46 }
+    var heroY: CGFloat { monitors.count > 1 ? 93 : 44 }
+    var gridY: CGFloat { heroY + 70 }
+    var footerY: CGFloat { gridY + CGFloat((inputs.count + 1) / 2) * 57 + 11 }
+    static func height(for m: PanelModel) -> CGFloat { m.footerY + 42 }
 }
 
 enum RowKind: Int, CaseIterable {

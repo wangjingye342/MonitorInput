@@ -19,19 +19,19 @@ struct Panel {
     bool recovery,shared,online;
     DWORD local,peer;
     WCHAR title[64];
-    float scale,appear,hover[8],focusX,focusY;
+    float scale,appear,hover[8],focusX,focusY,monitorX;
     DWORD started,last;
     RectF rect(int id)const {
         if(id>=segBase && id<segBase+count) {
             int i=id-segBase;
             bool wide=(count%2 && i==count-1);
-            return RectF(18+(i%2)*170,gridY+(i/2)*62,wide?332:162,54);
+            return RectF(18+(i%2)*170,gridY+(i/2)*57,wide?332:162,49);
         }
         if(id>=monBase && id<monBase+monCount && monCount>1) {
             float w=324.f/monCount;
-            return RectF(22+(id-monBase)*w,60,w,30);
+            return RectF(22+(id-monBase)*w,56,w,28);
         }
-        if(id==statusPill)return RectF(W-111,17,91,26);
+        if(id==statusPill)return RectF(W-111,12,96,28);
         if(id==settings)return RectF(14,footerY,78,34);
         if(id==quit)return RectF(W-92,footerY,78,34);
         if(id==restore && recovery)return RectF(99,footerY,170,34);
@@ -76,78 +76,75 @@ static void port(Graphics &g,float x,float y,DWORD code,Color color) {
     g.Restore(save);
 }
 static void paintPanel(Graphics &g) {
-    const Color ink=rgb(dark?0xf5f9ff:0x122039),sub=rgb(dark?0xb7c9e3:0x465a76);
-    const Color blue=rgb(dark?0x8fdcff:0x1354bd);
+    const Color ink=rgb(dark?0xf3f3f5:0x202125),sub=muted(dark);
+    const Color blue=accent(dark);
     const float h=(float)ui.height;
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
     g.SetTextRenderingHint(TextRenderingHintAntiAlias);
     g.TranslateTransform(0,8*(1-ui.appear));
-    for(int j=14;j>0;j--){
-        GraphicsPath p;outline(p,RectF(-j*.86f,5-j*.75f,W+j*1.72f,h+j*1.5f),28+j*.75f);
-        SolidBrush shade(rgb(0x051433,(BYTE)(12-j*.75f)));g.FillPath(&shade,&p);
+    for(int j=10;j>0;j--){
+        GraphicsPath p;outline(p,RectF(-j*.86f,5-j*.75f,W+j*1.72f,h+j*1.5f),18+j*.75f);
+        SolidBrush shade(rgb(0x051433,(BYTE)(7-j*.55f)));g.FillPath(&shade,&p);
     }
-    background(g,RectF(.6f,.6f,W-1.2f,h-1.2f),27,dark,translucency);
-    mark(g,20,17,26);
-    label(g,L"MonitorInput",RectF(55,12,170,35),16,ink,true,StringAlignmentNear,L"Segoe UI");
-    glass(g,ui.rect(statusPill),13,dark,ui.hot==statusPill?1:0);
+    background(g,RectF(.6f,.6f,W-1.2f,h-1.2f),18,dark,translucency);
+    mark(g,13,10,32);
+    label(g,L"MonitorInput",RectF(48,9,170,34),15,ink,true,StringAlignmentNear,L"Segoe UI");
+    if(ui.hot==statusPill)flat(g,ui.rect(statusPill),8,rgb(dark?0xffffff:0x101014,14));
     SolidBrush dot(rgb(ui.online?(dark?0x4cedb7:0x009872):(ui.shared?0xf39d39:0x8498b5)));
-    g.FillEllipse(&dot,W-98,26,8,8);
-    label(g,ui.online?L"对端在线":ui.shared?L"对端离线":L"本机独用",RectF(W-83,16,60,27),11.5f,ink);
+    g.FillEllipse(&dot,W-91,23,6,6);
+    label(g,ui.online?L"对端在线":ui.shared?L"对端离线":L"本机独用",RectF(W-78,12,64,28),12,sub);
     if(ui.monCount>1) {
-        surface(g,RectF(18,56,332,38),19,rgb(0x0b1a3b,dark?79:26),rgb(0x182c54,dark?38:18),rgb(0xffffff,48));
+        track(g,RectF(18,52,332,36),dark);
+        RectF indicator=ui.rect(monBase);
+        indicator.X+=indicator.Width*ui.monitorX;
+        slider(g,indicator,dark);
         for(int i=0;i<ui.monCount;i++) {
             RectF r=ui.rect(monBase+i);
             bool selected=i==ui.mon;
-            if(selected)surface(g,r,15,rgb(0xffffff,dark?60:244),rgb(0xe6faff,dark?25:177),rgb(0xffffff,dark?92:255));
-            else if(ui.hot==monBase+i)glass(g,r,15,dark,.2f);
+            if(!selected && ui.hot==monBase+i)flat(g,r,7,rgb(dark?0xffffff:0x101014,12));
             r.Inflate(-6,0);
             label(g,ui.mons[i].label,r,12,selected?ink:sub,selected,StringAlignmentCenter);
         }
     }
     float y=ui.heroY;
-    display(g,23,y+10,1-ui.appear);
-    label(g,ui.monCount==1?ui.mons[0].label:L"当前输入",RectF(147,y+6,200,21),12,sub);
-    label(g,ui.title,RectF(146,y+25,205,36),wcslen(ui.title)>12?17:23,ink,true);
-    const WCHAR *source=L"";
-    if(ui.focus>=0)source=L"按回车键切换";
-    else if(ui.active>=0){
-        DWORD code=ui.inputs[ui.active].code;
-        source=code==ui.local?L"本机端口":code==ui.peer?L"对端端口":L"已选择";
-    } else source=ui.recovery?L"桌面已挂起":L"尚未确认输入";
-    label(g,source,RectF(147,y+59,200,21),12,blue);
+    display(g,23,y+19,sub);
+    const WCHAR *caption=ui.monCount==1?ui.mons[0].label:L"当前输入";
+    if(ui.recovery && ui.active<0)caption=L"桌面已挂起";
+    if(ui.focus>=0)caption=L"按回车键切换";
+    label(g,caption,RectF(76,y+10,272,19),12,sub);
+    label(g,ui.title,RectF(75,y+27,273,31),wcslen(ui.title)>16?16:20,ink,true);
     for(int i=0;i<ui.count;i++){
         int id=segBase+i;RectF r=ui.rect(id);
         bool on=i==ui.active;
-        r.Y-=ui.hover[i]*1.7f;
-        if(ui.down==id)r.Inflate(-2,-2);
-        if(on)cobalt(g,r,17);
-        else glass(g,r,17,dark,ui.hover[i]);
-        Color icon=on?rgb(0xffffff):blue;
+        r.Y-=ui.hover[i]*1.1f;
+        if(ui.down==id)r.Inflate(-1.5f,-1.5f);
+        if(on)flat(g,r,11,rgb(dark?0x233754:0xe4efff),rgb(dark?0x487ab8:0x9bc2f5));
+        else glass(g,r,11,dark,ui.hover[i]);
+        Color icon=on?blue:sub;
         const PopupItem &item=ui.inputs[i];
-        port(g,r.X+15,r.Y+20,item.code,icon);
+        port(g,r.X+15,r.Y+18,item.code,icon);
         const WCHAR *hint=item.code==ui.local?L"本机":item.code==ui.peer?L"对端":NULL;
         float available=r.Width-(on?80:58);
         label(g,item.shortName[0]?item.shortName:item.label,
-            RectF(r.X+46,r.Y+(hint?5:0),available,hint?24:r.Height),14,on?rgb(0xffffff):ink,true);
-        if(hint)label(g,hint,RectF(r.X+46,r.Y+27,available,19),11,on?rgb(0xeff8ff):sub);
+            RectF(r.X+46,r.Y+(hint?3:0),available,hint?24:r.Height),13.5f,on?blue:ink,true);
+        if(hint)label(g,hint,RectF(r.X+46,r.Y+25,available,18),11.5f,on?blue:sub);
         if(on){
-            SolidBrush check(rgb(0xffffff));g.FillEllipse(&check,r.GetRight()-32,r.Y+17,19.f,19.f);
-            Pen p(rgb(0x2557c9),2);p.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+            Pen p(blue,1.8f);p.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
             float x=r.GetRight()-27;
-            g.DrawLine(&p,x,r.Y+26,x+3,r.Y+29);g.DrawLine(&p,x+3,r.Y+29,x+9,r.Y+23);
+            g.DrawLine(&p,x,r.Y+24,x+3,r.Y+27);g.DrawLine(&p,x+3,r.Y+27,x+10,r.Y+20);
         }
     }
     if(ui.focus>=0) {
         RectF focus=ui.rect(segBase+ui.focus);focus.X=ui.focusX;focus.Y=ui.focusY;
-        focus.Inflate(2,2);GraphicsPath path;outline(path,focus,19);
+        focus.Inflate(2,2);GraphicsPath path;outline(path,focus,13);
         Pen p(blue,1.8f);g.DrawPath(&p,&path);
     }
     Pen divider(rgb(dark?0xffffff:0x38587a,36),1);
     g.DrawLine(&divider,21,ui.footerY-8,W-21,ui.footerY-8);
     for(int id=settings;id<=restore;id++) {
         RectF r=ui.rect(id);if(r.Width==0)continue;
-        if(id==ui.hot || id==restore)glass(g,r,17,dark,id==ui.hot?1:0);
+        if(id==ui.hot)flat(g,r,8,rgb(dark?0xffffff:0x101014,14));
         Color c=id==restore?blue:id==ui.hot?(id==quit?rgb(0xf36172):ink):sub;
         glyph(g,id==settings?L"\xE713":id==quit?L"\xE7E8":L"\xE7F4",RectF(r.X+7,r.Y,25,r.Height),15,c);
         label(g,id==settings?L"设置":id==quit?L"退出":L"仅恢复本机桌面",RectF(r.X+36,r.Y,r.Width-40,r.Height),12.5f,c);
@@ -184,6 +181,7 @@ static void animate(){
         if(fabsf(goal-value)<.015f)value=goal;else more=true;
     };
     for(int i=0;i<ui.count;i++)approach(ui.hover[i],ui.hot==segBase+i?1:0);
+    approach(ui.monitorX,(float)ui.mon);
     if(ui.focus>=0) {
         RectF r=ui.rect(segBase+ui.focus);approach(ui.focusX,r.X);approach(ui.focusY,r.Y);
     }
@@ -267,8 +265,9 @@ static void layout(const PopupItem *mons,int n,int selected,const PopupItem *ite
         ui.inputs[i]=items[i];
         if(ok && items[i].code==code){ui.active=i;wcscpy(ui.title,items[i].label);}
     }
-    ui.heroY=n>1?104:54;ui.gridY=ui.heroY+96;
-    ui.footerY=ui.gridY+((ui.count+1)/2)*62+15;ui.height=ui.footerY+46;
+    ui.monitorX=(float)ui.mon;
+    ui.heroY=n>1?93:44;ui.gridY=ui.heroY+70;
+    ui.footerY=ui.gridY+((ui.count+1)/2)*57+11;ui.height=ui.footerY+42;
     ui.started=ui.last=GetTickCount();
 }
 void PopupShow(HWND owner,POINT pt,const PopupItem *mons,int n,int selected,const PopupItem *items,int count,
@@ -281,6 +280,7 @@ void PopupShow(HWND owner,POINT pt,const PopupItem *mons,int n,int selected,cons
         // Preserve interaction during background reads, never carry a press to a new target.
         ui.started=previous.started;
         ui.appear=previous.appear;
+        if(previous.monCount==ui.monCount)ui.monitorX=previous.monitorX;
         bool same=ui.mon==previous.mon && ui.monCount==previous.monCount && ui.count==previous.count;
         for(int i=0;same && i<ui.monCount;++i)
             same=wcscmp(ui.mons[i].label,previous.mons[i].label)==0;
@@ -317,11 +317,11 @@ void PopupShow(HWND owner,POINT pt,const PopupItem *mons,int n,int selected,cons
 }
 void PopupGetTheme(UiTheme *t){
     ensure();t->dark=dark;
-    t->panel=dark?RGB(23,33,54):RGB(236,244,255);
-    t->border=dark?RGB(72,90,116):RGB(185,201,222);
-    t->textMain=dark?RGB(243,248,255):RGB(18,32,57);
-    t->textSub=dark?RGB(184,204,229):RGB(67,86,115);
+    t->panel=dark?RGB(32,33,37):RGB(245,245,247);
+    t->border=dark?RGB(66,68,74):RGB(213,214,220);
+    t->textMain=dark?RGB(243,243,245):RGB(32,33,37);
+    t->textSub=dark?RGB(177,179,187):RGB(100,104,112);
     t->accent=RGB(39,99,232);t->onAccent=RGB(255,255,255);
-    t->field=dark?RGB(16,25,44):RGB(255,255,255);
+    t->field=dark?RGB(25,26,30):RGB(255,255,255);
     t->fieldBorder=t->border;
 }
