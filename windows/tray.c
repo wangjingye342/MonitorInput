@@ -20,7 +20,7 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "1.7.0"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "2.0.0"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -1832,7 +1832,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v1.7.0");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.0.0");
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 
@@ -2187,7 +2187,7 @@ static void showMenu(void) {
     if(!ok && linked && peerActive && g_peerSelfPort){cur=g_peerSelfPort;ok=TRUE;}
     PopupShow(g_hwnd, pt, mons, mn, g_monSel, items, n, cur, ok,
               anyHidden,
-              selfPortFor(g_monSel), linked?g_peerSelfPort:0);
+              selfPortFor(g_monSel), linked?g_peerSelfPort:0, sharedAt(g_monSel), linked);
 }
 
 static void handleCommand(int id) {

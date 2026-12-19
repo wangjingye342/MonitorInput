@@ -27,6 +27,7 @@ xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/wire.c -o "$obj/wir
 swiftc -O -import-objc-header ../shared/wire.h "$obj/wire.o" \
     -target "${ARCH}-apple-macos12.0" \
     -o "$APP/Contents/MacOS/MonitorInput" \
+    Sources/Glass.swift \
     Sources/main.swift \
     Sources/Settings.swift \
     Sources/Update.swift \

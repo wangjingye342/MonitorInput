@@ -1,0 +1,36 @@
+// Offscreen AppKit smoke test, appended to the types in main.swift by CI.
+// Uses sample devices and never starts the app delegate or DDC service.
+let app = NSApplication.shared
+var sample = PanelModel()
+sample.inputs = [InputSource(code: 16, title: "DisplayPort", short: "DP"),
+                 InputSource(code: 17, title: "HDMI 1"),
+                 InputSource(code: 18, title: "HDMI 2"),
+                 InputSource(code: 15, title: "USB-C")]
+sample.currentCode = 15
+sample.currentLabel = "USB-C"
+sample.monitors = ["工作室"]
+sample.shared = true
+sample.peerIp = "192.0.2.1"
+sample.selfCode = 15
+sample.peerCode = 16
+sample.canMirror = true
+for dark in [false, true] {
+    let panel = PanelView(model: sample)
+    panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    let size = panel.bounds.size
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width)*2,
+                               pixelsHigh: Int(size.height)*2, bitsPerSample: 8, samplesPerPixel: 4,
+                               hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                               bytesPerRow: 0, bitsPerPixel: 0)!
+    rep.size = size
+    NSGraphicsContext.saveGraphicsState()
+    let ctx = NSGraphicsContext(bitmapImageRep: rep)!
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx.cgContext, flipped: true)
+    let transform = NSAffineTransform()
+    transform.translateX(by: 0, yBy: size.height)
+    transform.scaleX(by: 1, yBy: -1)
+    transform.concat()
+    panel.draw(panel.bounds)
+    NSGraphicsContext.restoreGraphicsState()
+    try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: dark ? "mac-dark.png" : "mac-light.png"))
+}

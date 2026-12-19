@@ -1,811 +1,297 @@
-// popup.cpp - 自绘弹出面板 v2
-//   布局：标题行 + 输入源滑块(分段控件) + 开机自启 + 关于/退出
-//   动效：面板淡入、滑块缓动滑动、悬停高亮
-//   实现：GDI+ 画到 32bpp PARGB 位图 → UpdateLayeredWindow 贴屏
+// MonitorInput 2 — per-pixel glass quick switcher.
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <windowsx.h>
 #include <gdiplus.h>
-#include <math.h>
 #include <stdio.h>
 #include "popup.h"
-
+#include "glass.h"
 using namespace Gdiplus;
+using namespace Glass;
 
-#define ID_AUTOSTART  2003
-#define ID_ABOUT      2004
-#define ID_EXIT       2005
-
-// ---------------- 主题 ----------------
-struct Theme {
-    Color panelTop, panelBottom, border, topLight;
-    Color textMain, textSub, textFaint;
-    Color hover, sep;
-    Color accent, accentText, onAccent, track, segActive;
-    BOOL  dark;
-};
-
-static Theme g_theme;
-static BOOL  g_inited = FALSE;
-
-static void LoadTheme(void) {
-    HKEY k;
-    DWORD light = 0, sz = sizeof(light), t = 0;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-            0, KEY_READ, &k) == ERROR_SUCCESS) {
-        RegQueryValueExW(k, L"SystemUsesLightTheme", NULL, &t, (LPBYTE)&light, &sz);
-        RegCloseKey(k);
-    }
-    BOOL dark = (light == 0);
-
-    BYTE ar = 76, ag = 194, ab = 255;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM",
-                      0, KEY_READ, &k) == ERROR_SUCCESS) {
-        DWORD acc = 0; sz = sizeof(acc);
-        if (RegQueryValueExW(k, L"AccentColor", NULL, &t, (LPBYTE)&acc, &sz) == ERROR_SUCCESS && acc != 0) {
-            ab = (BYTE)(acc & 0xFF);
-            ag = (BYTE)((acc >> 8) & 0xFF);
-            ar = (BYTE)((acc >> 16) & 0xFF);
+static HWND popup, ownerWindow;
+static bool initialized, dark, motionOn, translucency;
+static const int W=368, margin=18;
+static const int segBase=100,monBase=200,settings=300,quit=301,restore=302;
+struct Panel {
+    PopupItem mons[4], inputs[8];
+    int count,monCount,mon,active,focus,hot,down,height,heroY,gridY,footerY;
+    bool recovery,shared,online;
+    DWORD local,peer;
+    WCHAR title[64];
+    float scale,appear,hover[8],focusX,focusY;
+    DWORD started,last;
+    RectF rect(int id)const {
+        if(id>=segBase && id<segBase+count) {
+            int i=id-segBase;
+            bool wide=(count%2 && i==count-1);
+            return RectF(18+(i%2)*170,gridY+(i/2)*62,wide?332:162,54);
         }
-        RegCloseKey(k);
+        if(id>=monBase && id<monBase+monCount && monCount>1) {
+            float w=324.f/monCount;
+            return RectF(22+(id-monBase)*w,60,w,30);
+        }
+        if(id==settings)return RectF(14,footerY,78,34);
+        if(id==quit)return RectF(W-92,footerY,78,34);
+        if(id==restore && recovery)return RectF(99,footerY,170,34);
+        return RectF();
     }
-    // 强调色：原始值用于填充，按主题提亮/压暗后用于文字与滑块
-    BYTE tr = ar, tg = ag, tb = ab;
-    if (dark) {
-        tr = (BYTE)(ar + (255 - ar) * 0.42);
-        tg = (BYTE)(ag + (255 - ag) * 0.42);
-        tb = (BYTE)(ab + (255 - ab) * 0.42);
+    int hit(int x,int y)const {
+        PointF pt(x/scale-margin,y/scale-margin);
+        for(int i=0;i<count;i++)if(rect(segBase+i).Contains(pt))return segBase+i;
+        for(int i=0;i<monCount;i++)if(rect(monBase+i).Contains(pt))return monBase+i;
+        for(int i=settings;i<=restore;i++)if(rect(i).Contains(pt))return i;
+        return -1;
+    }
+} ui;
+static void readTheme(){
+    DWORD value=1,n=sizeof value;
+    RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"AppsUseLightTheme",RRF_RT_REG_DWORD,NULL,&value,&n);
+    dark=!value;motionOn=motion();translucency=transparent();
+}
+static void label(Graphics &g,const WCHAR *text,RectF r,float size,Color color,
+                  bool bold=false,StringAlignment align=StringAlignmentNear,const WCHAR *face=L"Microsoft YaHei UI") {
+    Font f(face,size,bold?FontStyleBold:FontStyleRegular,UnitPixel);
+    SolidBrush fill(color);StringFormat fmt;
+    fmt.SetFormatFlags(StringFormatFlagsNoWrap);
+    fmt.SetTrimming(StringTrimmingEllipsisCharacter);
+    fmt.SetAlignment(align);fmt.SetLineAlignment(StringAlignmentCenter);
+    g.DrawString(text,-1,&f,r,&fmt,&fill);
+}
+static void glyph(Graphics &g,const WCHAR *icon,RectF r,float size,Color color) {
+    label(g,icon,r,size,color,false,StringAlignmentCenter,L"Segoe MDL2 Assets");
+}
+static void port(Graphics &g,float x,float y,DWORD code,Color color) {
+    auto save=g.Save();g.TranslateTransform(x,y);
+    Pen p(color,1.65f);p.SetLineJoin(LineJoinRound);
+    if(code==0x11 || code==0x12) {
+        PointF path[]={{0,1},{20,1},{20,7},{16,12},{4,12},{0,7}};
+        g.DrawPolygon(&p,path,6);g.DrawLine(&p,5,5,15,5);
     } else {
-        tr = (BYTE)(ar * 0.82);
-        tg = (BYTE)(ag * 0.82);
-        tb = (BYTE)(ab * 0.82);
+        GraphicsPath plug;outline(plug,RectF(0,1,20,11),code==0x0f?6:2);
+        g.DrawPath(&p,&plug);g.DrawLine(&p,5,6,15,6);
     }
-    int lum = (tr * 299 + tg * 587 + tb * 114) / 1000;
-    BYTE onR = (lum > 140) ? 24 : 255;
-    BYTE onG = (lum > 140) ? 24 : 255;
-    BYTE onB = (lum > 140) ? 28 : 255;
-
-    g_theme.dark = dark;
-    g_theme.accent = Color(255, ar, ag, ab);
-    g_theme.accentText = Color(255, tr, tg, tb);
-    g_theme.onAccent = Color(255, onR, onG, onB);
-    g_theme.segActive = g_theme.accentText;
-    if (dark) {
-        g_theme.panelTop    = Color(253, 39, 40, 46);
-        g_theme.panelBottom = Color(253, 27, 28, 33);
-        g_theme.border      = Color(34, 255, 255, 255);
-        g_theme.topLight    = Color(20, 255, 255, 255);
-        g_theme.textMain    = Color(255, 247, 247, 249);
-        g_theme.textSub     = Color(200, 228, 228, 234);
-        g_theme.textFaint   = Color(115, 228, 228, 234);
-        g_theme.hover       = Color(18, 255, 255, 255);
-        g_theme.sep         = Color(24, 255, 255, 255);
-        g_theme.track       = Color(18, 255, 255, 255);
-    } else {
-        g_theme.panelTop    = Color(253, 252, 252, 253);
-        g_theme.panelBottom = Color(253, 245, 245, 248);
-        g_theme.border      = Color(26, 0, 0, 0);
-        g_theme.topLight    = Color(110, 255, 255, 255);
-        g_theme.textMain    = Color(255, 24, 24, 28);
-        g_theme.textSub     = Color(200, 58, 58, 64);
-        g_theme.textFaint   = Color(120, 58, 58, 64);
-        g_theme.hover       = Color(14, 0, 0, 0);
-        g_theme.sep         = Color(20, 0, 0, 0);
-        g_theme.track       = Color(14, 0, 0, 0);
+    g.Restore(save);
+}
+static void paintPanel(Graphics &g) {
+    const Color ink=rgb(dark?0xf5f9ff:0x122039),sub=rgb(dark?0xb7c9e3:0x465a76);
+    const Color blue=rgb(dark?0x8fdcff:0x1354bd);
+    const float h=(float)ui.height;
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    g.TranslateTransform(0,8*(1-ui.appear));
+    for(int j=14;j>0;j--){
+        GraphicsPath p;outline(p,RectF(-j*.86f,5-j*.75f,W+j*1.72f,h+j*1.5f),28+j*.75f);
+        SolidBrush shade(rgb(0x051433,(BYTE)(12-j*.75f)));g.FillPath(&shade,&p);
     }
-}
-
-// ---------------- 行模型 ----------------
-enum { RK_HEADER, RK_SEP, RK_MONS, RK_SEG, RK_FOOTER };
-
-struct Row {
-    int   kind;
-    int   id;
-    WCHAR text[64];
-    WCHAR glyph[8];
-    BOOL  enabled;
-    BOOL  current;
-    RectF rc;
-};
-
-static Row   g_rows[16];
-static int   g_rowCount = 0;
-static int   g_hoverRow = -1;
-
-static PopupItem g_segs[8];
-static int       g_segCount = 0;
-static WCHAR     g_curName[64] = L"输入未知";
-
-// 多显示器选择（只在 monCount > 1 时出现）
-static PopupItem g_mons[4];
-static int       g_monCount = 0;
-static BOOL      g_restorePending = FALSE;
-static DWORD     g_selfCode = 0;       // 本机端口，滑块上标实心点
-static DWORD     g_peerCode = 0;       // 配对设备的端口，标空心点
-static int       g_monSel = 0;
-static int       g_monHover = -1;
-static RectF     g_chipRc[4];
-static BOOL      g_showMons = FALSE;   // 本帧是否真的画了显示器选择条
-
-static HWND  g_popup = NULL;
-static HWND  g_owner = NULL;
-static float g_scale = 1.0f;
-static int   g_panelW = 0, g_panelH = 0;
-static const int MARGIN = 18;
-
-static const int PAD_V    = 7;
-static const int HEADER_H = 46;
-static const int SEP_H    = 9;
-static const int MON_H    = 42;
-static const int SEG_H    = 64;
-static const int ROW_H    = 36;
-static const int ROW_H2   = 34;
-static const int PANEL_W  = 300;
-static const int RADIUS   = 13;
-
-// 滑块几何（DIP，相对面板）
-static RectF g_track;
-static float g_segW = 0;
-static int   g_selSeg = -1;
-static const int SEG_GAP = 4;
-
-// 动画
-static float g_indX = 0, g_indFrom = 0, g_indTo = 0;
-static float g_fade = 1.0f;
-static DWORD g_animStart = 0, g_animDur = 0, g_fadeStart = 0, g_fadeDur = 0;
-static BOOL  g_indAnim = FALSE, g_fadeAnim = FALSE;
-// 点击后等待滑块滑到位再提交的段索引（-1 表示没有待提交的点击）
-static int   g_pendingSeg = -1;
-
-static void RoundRectPath(GraphicsPath *p, RectF r, float rad) {
-    float d = rad * 2;
-    if (d > r.Width) d = r.Width;
-    if (d > r.Height) d = r.Height;
-    p->AddArc(r.X, r.Y, d, d, 180, 90);
-    p->AddArc(r.X + r.Width - d, r.Y, d, d, 270, 90);
-    p->AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0, 90);
-    p->AddArc(r.X, r.Y + r.Height - d, d, d, 90, 90);
-    p->CloseFigure();
-}
-
-static void DrawText2(Graphics &g, const WCHAR *s, Font *f, RectF rc, Color c, StringAlignment al) {
-    SolidBrush br(c);
-    StringFormat sf;
-    sf.SetAlignment(al);
-    sf.SetLineAlignment(StringAlignmentCenter);
-    sf.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
-    sf.SetTrimming(StringTrimmingEllipsisCharacter);
-    g.DrawString(s, -1, f, rc, &sf, &br);
-}
-
-static float SegX(int idx) {
-    return g_track.X + SEG_GAP + idx * (g_segW + SEG_GAP);
-}
-
-// ---------------- 构建 ----------------
-static void BuildRows(void) {
-    g_rowCount = 0;
-    Row *r;
-
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_HEADER; r->enabled = TRUE;
-
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_SEP;
-
-    if (g_monCount > 1) {
-        r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-        r->kind = RK_MONS; r->enabled = TRUE;
-    }
-
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_SEG; r->enabled = TRUE;
-
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_SEP;
-
-    // 之前把某块屏摘掉了，给一个手动恢复入口
-    if (g_restorePending) {
-        r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-        r->kind = RK_FOOTER; r->id = ID_RESTORE;
-        wcscpy(r->text, L"仅恢复本机桌面");
-        wcscpy(r->glyph, L"\xE7E8");
-        r->enabled = TRUE;
-
-        r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-        r->kind = RK_SEP;
-    }
-
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_FOOTER; r->id = ID_SETTINGS;
-    wcscpy(r->text, L"设置…");
-    wcscpy(r->glyph, L"\xE713");
-    r->enabled = TRUE;
-
-    r = &g_rows[g_rowCount++]; ZeroMemory(r, sizeof(*r));
-    r->kind = RK_FOOTER; r->id = ID_EXIT;
-    wcscpy(r->text, L"退出");
-    wcscpy(r->glyph, L"\xE711");
-    r->enabled = TRUE;
-}
-
-static void Layout(void) {
-    g_panelW = PANEL_W + (g_segCount>4 ? (g_segCount-4)*65 : 0);
-    g_showMons = FALSE;
-    for (int k = 0; k < 4; k++) g_chipRc[k] = RectF(0, 0, 0, 0);
-    float y = (float)PAD_V;
-    for (int i = 0; i < g_rowCount; i++) {
-        Row *r = &g_rows[i];
-        float h = (r->kind == RK_SEP)    ? (float)SEP_H
-                : (r->kind == RK_HEADER) ? (float)HEADER_H
-                : (r->kind == RK_MONS)   ? (float)MON_H
-                : (r->kind == RK_SEG)    ? (float)SEG_H
-                : (r->id == ID_ABOUT || r->id == ID_EXIT) ? (float)ROW_H2
-                : (float)ROW_H;
-        r->rc.X = (float)PAD_V + 3;
-        r->rc.Y = y;
-        r->rc.Width = (float)g_panelW - (PAD_V + 3) * 2;
-        r->rc.Height = h;
-        y += h;
-        if (r->kind == RK_MONS && g_monCount > 0) {
-            g_showMons = TRUE;
-            const float chipH = 30, gap = 6;
-            float cw = (r->rc.Width - gap * (g_monCount - 1)) / g_monCount;
-            float y0 = r->rc.Y + (r->rc.Height - chipH) / 2;
-            for (int k = 0; k < g_monCount; k++)
-                g_chipRc[k] = RectF(r->rc.X + k * (cw + gap), y0, cw, chipH);
-        }
-        if (r->kind == RK_SEG) {
-            float trackH = 44;
-            g_track = RectF(r->rc.X, r->rc.Y + (r->rc.Height - trackH) / 2,
-                            r->rc.Width, trackH);
-            g_segW = (g_track.Width - SEG_GAP * (g_segCount + 1)) / (g_segCount > 0 ? g_segCount : 1);
+    background(g,RectF(.6f,.6f,W-1.2f,h-1.2f),27,dark,translucency);
+    mark(g,20,17,26);
+    label(g,L"MonitorInput",RectF(55,12,170,35),16,ink,true,StringAlignmentNear,L"Segoe UI");
+    glass(g,RectF(W-111,17,91,26),13,dark);
+    SolidBrush dot(rgb(ui.online?(dark?0x4cedb7:0x009872):(ui.shared?0xf39d39:0x8498b5)));
+    g.FillEllipse(&dot,W-98,26,8,8);
+    label(g,ui.online?L"对端在线":ui.shared?L"对端离线":L"本机独用",RectF(W-83,16,60,27),11.5f,ink);
+    if(ui.monCount>1) {
+        surface(g,RectF(18,56,332,38),19,rgb(0x0b1a3b,dark?79:26),rgb(0x182c54,dark?38:18),rgb(0xffffff,48));
+        for(int i=0;i<ui.monCount;i++) {
+            RectF r=ui.rect(monBase+i);
+            bool selected=i==ui.mon;
+            if(selected)surface(g,r,15,rgb(0xffffff,dark?60:244),rgb(0xe6faff,dark?25:177),rgb(0xffffff,dark?92:255));
+            else if(ui.hot==monBase+i)glass(g,r,15,dark,.2f);
+            r.Inflate(-6,0);
+            label(g,ui.mons[i].label,r,12,selected?ink:sub,selected,StringAlignmentCenter);
         }
     }
-    g_panelH = (int)(y + PAD_V);
+    float y=ui.heroY;
+    display(g,23,y+10,1-ui.appear);
+    label(g,ui.monCount==1?ui.mons[0].label:L"当前输入",RectF(147,y+6,200,21),12,sub);
+    label(g,ui.title,RectF(146,y+25,205,36),wcslen(ui.title)>12?17:23,ink,true);
+    const WCHAR *source=L"";
+    if(ui.focus>=0)source=L"按回车键切换";
+    else if(ui.active>=0){
+        DWORD code=ui.inputs[ui.active].code;
+        source=code==ui.local?L"本机端口":code==ui.peer?L"对端端口":L"已选择";
+    } else source=ui.recovery?L"桌面已挂起":L"尚未确认输入";
+    label(g,source,RectF(147,y+59,200,21),12,blue);
+    for(int i=0;i<ui.count;i++){
+        int id=segBase+i;RectF r=ui.rect(id);
+        bool on=i==ui.active;
+        r.Y-=ui.hover[i]*1.7f;
+        if(ui.down==id)r.Inflate(-2,-2);
+        if(on)cobalt(g,r,17);
+        else glass(g,r,17,dark,ui.hover[i]);
+        Color icon=on?rgb(0xffffff):blue;
+        const PopupItem &item=ui.inputs[i];
+        port(g,r.X+15,r.Y+20,item.code,icon);
+        const WCHAR *hint=item.code==ui.local?L"本机":item.code==ui.peer?L"对端":NULL;
+        float available=r.Width-(on?80:58);
+        label(g,item.shortName[0]?item.shortName:item.label,
+            RectF(r.X+46,r.Y+(hint?5:0),available,hint?24:r.Height),14,on?rgb(0xffffff):ink,true);
+        if(hint)label(g,hint,RectF(r.X+46,r.Y+27,available,19),11,on?rgb(0xeff8ff):sub);
+        if(on){
+            SolidBrush check(rgb(0xffffff));g.FillEllipse(&check,r.GetRight()-32,r.Y+17,19.f,19.f);
+            Pen p(rgb(0x2557c9),2);p.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+            float x=r.GetRight()-27;
+            g.DrawLine(&p,x,r.Y+26,x+3,r.Y+29);g.DrawLine(&p,x+3,r.Y+29,x+9,r.Y+23);
+        }
+    }
+    if(ui.focus>=0) {
+        RectF focus=ui.rect(segBase+ui.focus);focus.X=ui.focusX;focus.Y=ui.focusY;
+        focus.Inflate(2,2);GraphicsPath path;outline(path,focus,19);
+        Pen p(blue,1.8f);g.DrawPath(&p,&path);
+    }
+    Pen divider(rgb(dark?0xffffff:0x38587a,36),1);
+    g.DrawLine(&divider,21,ui.footerY-8,W-21,ui.footerY-8);
+    for(int id=settings;id<=restore;id++) {
+        RectF r=ui.rect(id);if(r.Width==0)continue;
+        if(id==ui.hot || id==restore)glass(g,r,17,dark,id==ui.hot?1:0);
+        Color c=id==restore?blue:id==ui.hot?(id==quit?rgb(0xf36172):ink):sub;
+        glyph(g,id==settings?L"\xE713":id==quit?L"\xE7E8":L"\xE7F4",RectF(r.X+7,r.Y,25,r.Height),15,c);
+        label(g,id==settings?L"设置":id==quit?L"退出":L"仅恢复本机桌面",RectF(r.X+36,r.Y,r.Width-40,r.Height),12.5f,c);
+    }
 }
-
-// ---------------- 绘制 ----------------
-static void Render(void) {
-    if (!g_popup) return;
-
-    int dpi = GetDpiForWindow(g_popup);
-    if (dpi <= 0) dpi = 96;
-    g_scale = dpi / 96.0f;
-
-    int wpx = (int)((g_panelW + MARGIN * 2) * g_scale);
-    int hpx = (int)((g_panelH + MARGIN * 2) * g_scale);
-    if (wpx <= 0 || hpx <= 0) return;
-
-    BITMAPINFO bi;
-    ZeroMemory(&bi, sizeof(bi));
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = wpx;
-    bi.bmiHeader.biHeight = -hpx;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-
-    HDC screen = GetDC(NULL);
-    void *bits = NULL;
-    HBITMAP hbm = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
-    if (!hbm) { ReleaseDC(NULL, screen); return; }
-
+static void render(){
+    int w=(int)ceil((W+2*margin)*ui.scale),h=(int)ceil((ui.height+2*margin)*ui.scale);
+    BITMAPINFO bi={};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth=w;bi.bmiHeader.biHeight=-h;bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;
+    HDC dc=GetDC(NULL);void *bits=NULL;
+    HBITMAP bitmap=CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&bits,NULL,0);
+    if(!bitmap){ReleaseDC(NULL,dc);return;}
     {
-        Bitmap bmp(wpx, hpx, wpx * 4, PixelFormat32bppPARGB, (BYTE *)bits);
-        Graphics g(&bmp);
-        g.SetSmoothingMode(SmoothingModeAntiAlias);
-        g.SetPixelOffsetMode(PixelOffsetModeHalf);
-        g.SetTextRenderingHint(TextRenderingHintAntiAlias);
-        g.Clear(Color(0, 0, 0, 0));
-
-        g.ScaleTransform(g_scale, g_scale);
-        g.TranslateTransform((float)MARGIN, (float)MARGIN);
-
-        RectF panel(0, 0, (float)g_panelW, (float)g_panelH);
-
-        // 投影
-        for (int i = 11; i >= 1; i--) {
-            GraphicsPath sp;
-            RectF r = panel;
-            r.X -= i * 0.85f;
-            r.Y -= i * 0.55f;
-            r.Width += i * 1.7f;
-            r.Height += i * 1.7f;
-            RoundRectPath(&sp, r, RADIUS + i * 0.55f);
-            int a = (int)(5.0f * (1.0f - i / 12.0f) + 2);
-            Pen pen(Color(a, 0, 0, 0), 2.0f);
-            g.DrawPath(&pen, &sp);
+        Bitmap canvas(w,h,w*4,PixelFormat32bppPARGB,(BYTE*)bits);
+        Graphics g(&canvas);g.Clear(Color(0,0,0,0));
+        g.ScaleTransform(ui.scale,ui.scale);g.TranslateTransform(margin,margin);
+        paintPanel(g);
+    }
+    HDC mem=CreateCompatibleDC(dc);HGDIOBJ old=SelectObject(mem,bitmap);
+    POINT src={};SIZE size={w,h};RECT rect;GetWindowRect(popup,&rect);POINT pos={rect.left,rect.top};
+    BLENDFUNCTION bf={AC_SRC_OVER,0,(BYTE)(ui.appear*255),AC_SRC_ALPHA};
+    UpdateLayeredWindow(popup,dc,&pos,&size,mem,&src,0,&bf,ULW_ALPHA);
+    SelectObject(mem,old);DeleteDC(mem);DeleteObject(bitmap);ReleaseDC(NULL,dc);
+}
+static void animate(){
+    DWORD now=GetTickCount();
+    float t=motionOn?fminf((now-ui.started)/185.f,1):1;
+    ui.appear=1-powf(1-t,3);
+    float fraction=motionOn?1-expf(-(float)(now-ui.last)/48.f):1;
+    ui.last=now;
+    bool more=t<1;
+    auto approach=[&](float &value,float goal){
+        value+=(goal-value)*fraction;
+        if(fabsf(goal-value)<.015f)value=goal;else more=true;
+    };
+    for(int i=0;i<ui.count;i++)approach(ui.hover[i],ui.hot==segBase+i?1:0);
+    if(ui.focus>=0) {
+        RectF r=ui.rect(segBase+ui.focus);approach(ui.focusX,r.X);approach(ui.focusY,r.Y);
+    }
+    render();
+    if(more)SetTimer(popup,1,15,NULL);else KillTimer(popup,1);
+}
+static void choose(int id){
+    int command=0;
+    if(id>=segBase && id<segBase+ui.count)command=ID_INPUT_BASE+id-segBase;
+    if(id>=monBase && id<monBase+ui.monCount && id!=monBase+ui.mon)command=ID_MON_BASE+id-monBase;
+    if(id==settings)command=ID_SETTINGS;
+    if(id==quit)command=ID_EXIT;
+    if(id==restore && ui.recovery)command=ID_RESTORE;
+    if(command){PostMessageW(ownerWindow,WM_POPUP_RESULT,command,0);DestroyWindow(popup);}
+}
+static LRESULT CALLBACK popupProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
+    switch(msg){
+        case WM_MOUSEMOVE:case WM_MOUSELEAVE:{
+            int id=msg==WM_MOUSELEAVE?-1:ui.hit(GET_X_LPARAM(lp),GET_Y_LPARAM(lp));
+            if(id!=ui.hot){
+                TRACKMOUSEEVENT ev={sizeof ev,TME_LEAVE,h,0};TrackMouseEvent(&ev);
+                ui.hot=id;animate();
+            }
+            SetCursor(LoadCursorW(NULL,MAKEINTRESOURCEW(id<0?32512:32649)));return 0;
         }
-
-        // 面板
-        {
-            GraphicsPath pp;
-            RoundRectPath(&pp, panel, RADIUS);
-            LinearGradientBrush lb(PointF(0, 0), PointF(0, (float)g_panelH),
-                                   g_theme.panelTop, g_theme.panelBottom);
-            g.FillPath(&lb, &pp);
-            Pen bp(g_theme.border, 1.0f);
-            g.DrawPath(&bp, &pp);
-            Pen hl(g_theme.topLight, 1.0f);
-            g.DrawLine(&hl, panel.X + RADIUS, panel.Y + 1.2f,
-                       panel.X + panel.Width - RADIUS, panel.Y + 1.2f);
+        case WM_LBUTTONDOWN:ui.down=ui.hit(GET_X_LPARAM(lp),GET_Y_LPARAM(lp));SetCapture(h);render();return 0;
+        case WM_LBUTTONUP:{
+            int hit=ui.hit(GET_X_LPARAM(lp),GET_Y_LPARAM(lp)),down=ui.down;
+            ui.down=-1;ReleaseCapture();if(hit==down)choose(hit);
+            if(popup)render();return 0;
         }
-
-        // 字体
-        const WCHAR *famText = L"Microsoft YaHei UI";
-        { FontFamily p(famText); if (!p.IsAvailable()) famText = L"Segoe UI"; }
-        const WCHAR *famIcon = L"Segoe Fluent Icons";
-        { FontFamily p(famIcon); if (!p.IsAvailable()) famIcon = L"Segoe MDL2 Assets"; }
-        FontFamily ff(famText);
-        FontFamily fi(famIcon);
-        BOOL icons = fi.IsAvailable();
-
-        Font fLabel(&ff, 11.5f, FontStyleRegular, UnitPixel);
-        Font fValue(&ff, 13.0f, FontStyleBold, UnitPixel);
-        Font fSeg(&ff, 11.5f, FontStyleRegular, UnitPixel);
-        Font fSegOn(&ff, 11.5f, FontStyleBold, UnitPixel);
-        Font fFoot(&ff, 12.0f, FontStyleRegular, UnitPixel);
-        Font fIcon(&fi, 14.0f, FontStyleRegular, UnitPixel);
-        Font fCheck(&fi, 12.0f, FontStyleRegular, UnitPixel);
-        Font fMon(&ff, 11.5f, FontStyleRegular, UnitPixel);
-        Font fMonOn(&ff, 11.5f, FontStyleBold, UnitPixel);
-
-        // 分割线
-        for (int i = 0; i < g_rowCount; i++) {
-            Row *r = &g_rows[i];
-            if (r->kind != RK_SEP) continue;
-            float y = r->rc.Y + r->rc.Height / 2;
-            Pen p(g_theme.sep, 1.0f);
-            g.DrawLine(&p, r->rc.X + 4, y, r->rc.X + r->rc.Width - 4, y);
+        case WM_RBUTTONUP:{
+            int id=ui.hit(GET_X_LPARAM(lp),GET_Y_LPARAM(lp));
+            if(id>=segBase && id<segBase+ui.count)PostMessageW(ownerWindow,WM_POPUP_RESULT,ID_RENAME_BASE+id-segBase,0);
+            DestroyWindow(h);return 0;
         }
-
-        // 标题行
-        for (int i = 0; i < g_rowCount; i++) {
-            Row *r = &g_rows[i];
-            if (r->kind != RK_HEADER) continue;
-            RectF rc = r->rc;
-
-            DrawText2(g, L"当前输入", &fLabel, RectF(rc.X + 10, rc.Y, 90, rc.Height),
-                      g_theme.textFaint, StringAlignmentNear);
-
-            DrawText2(g, g_curName, &fValue, RectF(rc.X, rc.Y, rc.Width - 12, rc.Height),
-                      g_theme.textMain, StringAlignmentFar);
-
-            RectF bound;
-            g.MeasureString(g_curName, -1, &fValue, PointF(0, 0), &bound);
-            float dotX = rc.X + rc.Width - 12 - bound.Width - 10;
-            SolidBrush db(g_theme.accentText);
-            g.FillEllipse(&db, (REAL)dotX, (REAL)(rc.Y + rc.Height / 2 - 3), (REAL)6, (REAL)6);
+        case WM_KEYDOWN:{
+            int cur=ui.focus>=0?ui.focus:ui.active;
+            if(wp==VK_ESCAPE){DestroyWindow(h);return 0;}
+            if(wp==VK_RETURN && cur>=0){choose(segBase+cur);return 0;}
+            if(ui.count && (wp==VK_LEFT||wp==VK_RIGHT||wp==VK_UP||wp==VK_DOWN)){
+                int step=wp==VK_LEFT?-1:wp==VK_RIGHT?1:wp==VK_UP?-2:2;
+                int next=cur<0?(step<0?ui.count-1:0):(cur+step+ui.count*2)%ui.count;
+                if(ui.focus<0){
+                    RectF r=ui.rect(segBase+(cur<0?next:cur));ui.focusX=r.X;ui.focusY=r.Y;ui.last=GetTickCount();
+                }
+                ui.focus=next;animate();return 0;
+            }
             break;
         }
-
-        // 显示器选择（多屏时）
-        if (g_showMons) {
-            Color ac = g_theme.accentText;
-            for (int k = 0; k < g_monCount; k++) {
-                BOOL on = (k == g_monSel);
-                GraphicsPath cp;
-                RoundRectPath(&cp, g_chipRc[k], 9);
-                if (on) {
-                    SolidBrush cb(Color(40, ac.GetR(), ac.GetG(), ac.GetB()));
-                    g.FillPath(&cb, &cp);
-                    Pen cp2(Color(130, ac.GetR(), ac.GetG(), ac.GetB()), 1.0f);
-                    g.DrawPath(&cp2, &cp);
-                } else if (k == g_monHover) {
-                    SolidBrush hb(g_theme.hover);
-                    g.FillPath(&hb, &cp);
-                }
-                DrawText2(g, g_mons[k].shortName[0] ? g_mons[k].shortName : g_mons[k].label,
-                          on ? &fMonOn : &fMon, g_chipRc[k],
-                          on ? g_theme.textMain : g_theme.textFaint, StringAlignmentCenter);
-            }
-        }
-
-        // 滑块底槽
-        {
-            GraphicsPath tp;
-            RoundRectPath(&tp, g_track, 11);
-            SolidBrush tb(g_theme.track);
-            g.FillPath(&tb, &tp);
-            Pen tpen(g_theme.dark ? Color(16, 255, 255, 255) : Color(10, 0, 0, 0), 1.0f);
-            g.DrawPath(&tpen, &tp);
-        }
-
-        // 指示器（实心强调色滑块，缓动位置）
-        if (g_segCount > 0) {
-            if(g_selSeg>=0) {
-            RectF ind(g_indX, g_track.Y + 4, g_segW, g_track.Height - 8);
-            GraphicsPath ip;
-            RoundRectPath(&ip, ind, 8);
-            SolidBrush ib(g_theme.segActive);
-            g.FillPath(&ib, &ip);
-            }
-
-            // 段文字
-            for (int i = 0; i < g_segCount; i++) {
-                RectF sr(SegX(i), g_track.Y, g_segW, g_track.Height);
-                BOOL on = (i == g_selSeg);
-                DrawText2(g, g_segs[i].shortName[0] ? g_segs[i].shortName : g_segs[i].label,
-                          on ? &fSegOn : &fSeg, sr,
-                          on ? g_theme.onAccent : g_theme.textSub, StringAlignmentCenter);
-
-                // 右上角两个小点：实心 = 本机接在这路；空心 = 局域网里配对的那台设备接在这路
-                // 颜色要跟背景反着来：选中段是橙底，点就得是深色，否则白点糊在橙底上看不见
-                float dy = g_track.Y + 8;
-                float dx = SegX(i) + g_segW - 13;
-                if (g_selfCode && g_segs[i].code == g_selfCode) {
-                    Color dc = on ? g_theme.panelTop : g_theme.accent;
-                    SolidBrush db(dc);
-                    g.FillEllipse(&db, (REAL)dx, (REAL)dy, (REAL)5, (REAL)5);
-                }
-                if (g_peerCode && g_segs[i].code == g_peerCode && g_segs[i].code != g_selfCode) {
-                    Color dc = on ? g_theme.panelTop : g_theme.textSub;
-                    Pen dp(dc, 1.0f);
-                    g.DrawEllipse(&dp, (REAL)dx, (REAL)dy, (REAL)5, (REAL)5);
-                }
-            }
-        }
-
-        // 底部功能行
-        for (int i = 0; i < g_rowCount; i++) {
-            Row *r = &g_rows[i];
-            if (r->kind != RK_FOOTER) continue;
-            RectF rc = r->rc;
-
-            if (i == g_hoverRow) {
-                GraphicsPath hp;
-                RoundRectPath(&hp, RectF(rc.X, rc.Y + 1, rc.Width, rc.Height - 2), 8);
-                SolidBrush hb(g_theme.hover);
-                g.FillPath(&hb, &hp);
-            }
-
-            if (icons && r->glyph[0])
-                DrawText2(g, r->glyph, &fIcon, RectF(rc.X + 12, rc.Y, 18, rc.Height),
-                          g_theme.textSub, StringAlignmentNear);
-
-            DrawText2(g, r->text, &fFoot, RectF(rc.X + 38, rc.Y, rc.Width - 52, rc.Height),
-                      g_theme.textSub, StringAlignmentNear);
-
-            if (r->id == ID_AUTOSTART && r->current)
-                DrawText2(g, L"\xE73E", &fCheck, RectF(rc.X, rc.Y, rc.Width - 12, rc.Height),
-                          g_theme.accentText, StringAlignmentFar);
-        }
+        case WM_TIMER:animate();return 0;
+        case WM_ACTIVATE:if(LOWORD(wp)==WA_INACTIVE)DestroyWindow(h);return 0;
+        case WM_DESTROY:KillTimer(h,1);if(h==popup)popup=NULL;return 0;
     }
-
-    // 淡入：整体 alpha 缩放（预乘格式，RGB 一起缩）
-    if (g_fade < 0.999f) {
-        BYTE *px = (BYTE *)bits;
-        int total = wpx * hpx;
-        for (int i = 0; i < total; i++) {
-            px[i*4]     = (BYTE)(px[i*4]     * g_fade);
-            px[i*4 + 1] = (BYTE)(px[i*4 + 1] * g_fade);
-            px[i*4 + 2] = (BYTE)(px[i*4 + 2] * g_fade);
-            px[i*4 + 3] = (BYTE)(px[i*4 + 3] * g_fade);
-        }
-    }
-
-    HDC mdc = CreateCompatibleDC(screen);
-    HGDIOBJ old = SelectObject(mdc, hbm);
-
-    POINT src = {0, 0};
-    SIZE  size = {wpx, hpx};
-    BLENDFUNCTION bf;
-    bf.BlendOp = AC_SRC_OVER;
-    bf.BlendFlags = 0;
-    bf.SourceConstantAlpha = 255;
-    bf.AlphaFormat = AC_SRC_ALPHA;
-
-    RECT wr;
-    GetWindowRect(g_popup, &wr);
-    POINT dst = {wr.left, wr.top};
-    UpdateLayeredWindow(g_popup, screen, &dst, &size, mdc, &src, 0, &bf, ULW_ALPHA);
-
-    SelectObject(mdc, old);
-    DeleteDC(mdc);
-    DeleteObject(hbm);
-    ReleaseDC(NULL, screen);
+    return DefWindowProcW(h,msg,wp,lp);
 }
-
-// ---------------- 交互 ----------------
-static int HitRow(int x, int y) {
-    float px = x / g_scale - MARGIN;
-    float py = y / g_scale - MARGIN;
-    for (int i = 0; i < g_rowCount; i++) {
-        Row *r = &g_rows[i];
-        if (r->kind != RK_FOOTER) continue;
-        if (px >= r->rc.X && px <= r->rc.X + r->rc.Width &&
-            py >= r->rc.Y && py <= r->rc.Y + r->rc.Height) return i;
+static void ensure(){
+    if(!initialized){
+        GdiplusStartupInput input;ULONG_PTR token;GdiplusStartup(&token,&input,NULL);
+        WNDCLASSEXW cls={};cls.cbSize=sizeof cls;cls.lpfnWndProc=popupProc;
+        cls.hInstance=GetModuleHandleW(NULL);cls.lpszClassName=L"MISPopupWnd";
+        RegisterClassExW(&cls);initialized=true;
     }
-    return -1;
+    readTheme();
 }
-
-static int HitSeg(int x, int y) {
-    float px = x / g_scale - MARGIN;
-    float py = y / g_scale - MARGIN;
-    if (px < g_track.X || px > g_track.X + g_track.Width) return -1;
-    if (py < g_track.Y || py > g_track.Y + g_track.Height) return -1;
-    for (int i = 0; i < g_segCount; i++) {
-        float sx = SegX(i);
-        if (px >= sx && px <= sx + g_segW) return i;
+void PopupDismiss(){if(popup)DestroyWindow(popup);}
+static void layout(const PopupItem *mons,int n,int selected,const PopupItem *items,int count,DWORD code,BOOL ok,
+                   BOOL recovery,DWORD local,DWORD peer,BOOL shared,BOOL online){
+    ui=Panel{};ui.focus=ui.active=ui.hot=ui.down=-1;
+    ui.monCount=n>4?4:n;ui.mon=selected;ui.count=count>8?8:count;
+    ui.recovery=recovery;ui.local=local;ui.peer=peer;ui.online=online;ui.shared=shared;
+    wcscpy(ui.title,L"输入未知");
+    if(ok)swprintf(ui.title,64,L"0x%02lX",code);
+    for(int i=0;i<ui.monCount;i++)ui.mons[i]=mons[i];
+    for(int i=0;i<ui.count;i++){
+        ui.inputs[i]=items[i];
+        if(ok && items[i].code==code){ui.active=i;wcscpy(ui.title,items[i].label);}
     }
-    return -1;
+    ui.heroY=n>1?104:54;ui.gridY=ui.heroY+96;
+    ui.footerY=ui.gridY+((ui.count+1)/2)*62+15;ui.height=ui.footerY+46;
+    ui.started=ui.last=GetTickCount();
 }
-
-static int HitMon(int x, int y) {
-    if (g_monCount <= 1) return -1;
-    float px = x / g_scale - MARGIN;
-    float py = y / g_scale - MARGIN;
-    for (int k = 0; k < g_monCount; k++) {
-        const RectF &c = g_chipRc[k];
-        if (px >= c.X && px <= c.X + c.Width &&
-            py >= c.Y && py <= c.Y + c.Height) return k;
-    }
-    return -1;
+void PopupShow(HWND owner,POINT pt,const PopupItem *mons,int n,int selected,const PopupItem *items,int count,
+               DWORD code,BOOL ok,BOOL recovery,DWORD local,DWORD peer,BOOL shared,BOOL online){
+    ensure();PopupDismiss();ownerWindow=owner;
+    layout(mons,n,selected,items,count,code,ok,recovery,local,peer,shared,online);
+    popup=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_LAYERED,L"MISPopupWnd",L"",WS_POPUP,
+                          pt.x,pt.y,1,1,owner,NULL,GetModuleHandleW(NULL),NULL);
+    if(!popup)return;
+    MONITORINFO mi={sizeof mi};GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST),&mi);
+    RECT area=mi.rcWork;
+    ui.scale=GetDpiForWindow(popup)/96.f;
+    ui.scale=fminf(ui.scale,fminf((area.right-area.left)/(float)(W+2*margin),(area.bottom-area.top)/(float)(ui.height+2*margin)));
+    int w=(int)ceil((W+2*margin)*ui.scale),h=(int)ceil((ui.height+2*margin)*ui.scale);
+    int x=pt.x-w/2,y=pt.y-h;
+    if(y<area.top)y=pt.y;
+    if(y+h>area.bottom)y=area.bottom-h;
+    if(x+w>area.right)x=area.right-w;
+    if(x<area.left)x=area.left;
+    SetWindowPos(popup,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE);
+    animate();ShowWindow(popup,SW_SHOW);SetForegroundWindow(popup);SetFocus(popup);
 }
-
-static void AnimateIndicator(int seg, BOOL instant) {    if (seg < 0 || g_segCount <= 0) return;
-    float target = SegX(seg);
-    if (instant) {
-        g_indX = target;
-        g_indFrom = g_indTo = target;
-        g_indAnim = FALSE;
-        return;
-    }
-    g_indFrom = g_indX;
-    g_indTo = target;
-    g_animStart = GetTickCount();
-    g_animDur = 170;
-    g_indAnim = TRUE;
-    SetTimer(g_popup, 1, 12, NULL);
-}
-
-static void TickAnim(void) {
-    DWORD now = GetTickCount();
-    BOOL more = FALSE;
-
-    if (g_fadeAnim) {
-        float t = (float)(now - g_fadeStart) / (float)g_fadeDur;
-        if (t >= 1.0f) { t = 1.0f; g_fadeAnim = FALSE; } else more = TRUE;
-        g_fade = 1.0f - (float)pow(1.0f - t, 2.0f);
-    }
-    if (g_indAnim) {
-        float t = (float)(now - g_animStart) / (float)g_animDur;
-        if (t >= 1.0f) { t = 1.0f; g_indAnim = FALSE; } else more = TRUE;
-        float e = 1.0f - (float)pow(1.0f - t, 3.0f);
-        g_indX = g_indFrom + (g_indTo - g_indFrom) * e;
-    }
-
-    Render();
-    if (!more) {
-        KillTimer(g_popup, 1);
-        // 滑块已停稳，这时才提交点击，避免"还没滑过去就切走了"
-        if (g_pendingSeg >= 0) {
-            int idx = g_pendingSeg;
-            g_pendingSeg = -1;
-            PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_INPUT_BASE + idx), 0);
-            DestroyWindow(g_popup);
-        }
-    }
-}
-
-static void ChooseRow(int idx) {
-    if (idx < 0 || idx >= g_rowCount) return;
-    Row *r = &g_rows[idx];
-    if (!r->enabled) return;
-    PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)r->id, 0);
-    DestroyWindow(g_popup);
-}
-
-static void ChooseSeg(int idx) {
-    if (idx < 0 || idx >= g_segCount) return;
-    if (idx == g_selSeg) {
-        // 点的是当前输入，没必要动
-        PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_INPUT_BASE + idx), 0);
-        DestroyWindow(g_popup);
-        return;
-    }
-    // 先把滑块滑到点中的那一格，滑到位再真正提交，点击才有落点感
-    g_selSeg = idx;
-    PostMessageW(g_owner,WM_POPUP_RESULT,(WPARAM)(ID_INPUT_BASE+idx),0);
-    DestroyWindow(g_popup);
-}
-
-// ---------------- 窗口过程 ----------------
-static LRESULT CALLBACK popupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
-    switch (m) {
-    case WM_MOUSEMOVE: {
-        // 只更新悬停高亮；滑块不跟随鼠标，点了才滑
-        int row = HitRow(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        int mon = HitMon(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        BOOL changed = FALSE;
-        if (row != g_hoverRow) { g_hoverRow = row; changed = TRUE; }
-        if (mon != g_monHover) { g_monHover = mon; changed = TRUE; }
-        if (changed) Render();
-        return 0;
-    }
-    case WM_LBUTTONUP: {
-        int mon = HitMon(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        if (mon >= 0) {
-            if (mon != g_monSel)
-                PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_MON_BASE + mon), 0);
-            DestroyWindow(g_popup);
-            return 0;
-        }
-        int seg = HitSeg(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        if (seg >= 0) { ChooseSeg(seg); return 0; }
-        ChooseRow(HitRow(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)));
-        return 0;
-    }
-    case WM_RBUTTONUP: {
-        // 右键端口 = 给这个端口改名，不用先翻菜单
-        int seg = HitSeg(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        if (seg >= 0) {
-            PostMessageW(g_owner, WM_POPUP_RESULT, (WPARAM)(ID_RENAME_BASE + seg), 0);
-            DestroyWindow(g_popup);
-            return 0;
-        }
-        DestroyWindow(g_popup);
-        return 0;
-    }
-    case WM_TIMER:
-        if (wp == 1) TickAnim();
-        return 0;
-    case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) { DestroyWindow(h); return 0; }
-        if (wp == VK_LEFT || wp == VK_RIGHT) {
-            int n = g_segCount;
-            if (n > 0) {
-                int s = (g_selSeg >= 0) ? g_selSeg : (wp == VK_RIGHT ? -1 : 0);
-                s += (wp == VK_RIGHT) ? 1 : -1;
-                if (s < 0) s = n - 1;
-                if (s >= n) s = 0;
-                g_selSeg = s;
-                AnimateIndicator(s, FALSE);
-            }
-            return 0;
-        }
-        if (wp == VK_RETURN) {
-            if (g_selSeg >= 0) ChooseSeg(g_selSeg);
-            else if (g_hoverRow >= 0) ChooseRow(g_hoverRow);
-            return 0;
-        }
-        return 0;
-    case WM_ACTIVATE:
-        if (LOWORD(wp) == WA_INACTIVE) DestroyWindow(h);
-        return 0;
-    case WM_DESTROY:
-        KillTimer(h, 1);
-        if (g_popup == h) g_popup = NULL;
-        return 0;
-    }
-    return DefWindowProcW(h, m, wp, lp);
-}
-
-static void EnsureClass(void) {
-    if (g_inited) return;
-    GdiplusStartupInput gsi;
-    ULONG_PTR token = 0;
-    GdiplusStartup(&token, &gsi, NULL);
-
-    WNDCLASSEXW wc;
-    ZeroMemory(&wc, sizeof(wc));
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = popupProc;
-    wc.hInstance = GetModuleHandleW(NULL);
-    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
-    wc.lpszClassName = L"MISPopupWnd";
-    RegisterClassExW(&wc);
-    LoadTheme();
-    g_inited = TRUE;
-}
-
-// ---------------- 对外接口 ----------------
-extern "C" void PopupDismiss(void) {
-    if (g_popup) DestroyWindow(g_popup);
-}
-
-extern "C" void PopupShow(HWND owner, POINT pt,
-                          const PopupItem *mons, int monCount, int monSel,
-                          const PopupItem *items, int itemCount,
-                          DWORD curCode, BOOL curOk,
-                          BOOL restorePending,
-                          DWORD selfCode, DWORD peerCode) {
-    EnsureClass();
-    LoadTheme();
-    if (g_popup) { DestroyWindow(g_popup); g_popup = NULL; }
-
-    g_owner = owner;
-    g_hoverRow = -1;
-    g_monHover = -1;
-    g_pendingSeg = -1;
-    g_restorePending = restorePending;
-    g_selfCode = selfCode;
-    g_peerCode = peerCode;
-
-    g_monCount = monCount > 4 ? 4 : (monCount < 0 ? 0 : monCount);
-    for (int i = 0; i < g_monCount; i++) g_mons[i] = mons[i];
-    g_monSel = (monSel >= 0 && monSel < g_monCount) ? monSel : 0;
-
-    g_segCount = itemCount > 8 ? 8 : itemCount;
-    for (int i = 0; i < g_segCount; i++) g_segs[i] = items[i];
-
-    g_selSeg = -1;
-    wcscpy(g_curName, L"输入未知");
-    if (curOk) {
-        for (int i = 0; i < g_segCount; i++) {
-            if (g_segs[i].code == curCode) {
-                g_selSeg = i;
-                wcsncpy(g_curName, g_segs[i].label, 63);
-                g_curName[63] = 0;
-                break;
-            }
-        }
-        // 读到了值但配置里没这个编码：直接把原始值显示出来，别谎报"未响应"
-        if (g_selSeg < 0) swprintf(g_curName, 64, L"0x%02lX", curCode);
-    }
-
-    BuildRows();
-    Layout();
-
-    g_popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
-                              L"MISPopupWnd", L"", WS_POPUP,
-                              0, 0, 10, 10, owner, NULL, GetModuleHandleW(NULL), NULL);
-    if (!g_popup) return;
-
-    int dpi = GetDpiForWindow(g_popup);
-    if (dpi <= 0) dpi = 96;
-    g_scale = dpi / 96.0f;
-
-    int wpx = (int)((g_panelW + MARGIN * 2) * g_scale);
-    int hpx = (int)((g_panelH + MARGIN * 2) * g_scale);
-
-    int x = pt.x - (int)(MARGIN * g_scale);
-    int y = pt.y - (int)(MARGIN * g_scale);
-
-    MONITORINFO mi;
-    mi.cbSize = sizeof(mi);
-    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    GetMonitorInfoW(mon, &mi);
-
-    if (x + wpx > mi.rcWork.right)  x = pt.x - wpx + (int)(MARGIN * g_scale);
-    if (y + hpx > mi.rcWork.bottom) y = pt.y - hpx + (int)(MARGIN * g_scale);
-    if (x < mi.rcWork.left) x = mi.rcWork.left;
-    if (y < mi.rcWork.top)  y = mi.rcWork.top;
-
-    SetWindowPos(g_popup, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-
-    // 入场：淡入 + 指示器从第一格滑到当前格
-    g_fade = 0.0f;
-    g_fadeStart = GetTickCount();
-    g_fadeDur = 130;
-    g_fadeAnim = TRUE;
-
-    g_indX = SegX(0);
-    g_indFrom = g_indX;
-    g_indTo = (g_selSeg >= 0) ? SegX(g_selSeg) : SegX(0);
-    g_animStart = GetTickCount();
-    g_animDur = 280;
-    g_indAnim = (fabs(g_indTo - g_indFrom) > 0.5f);
-
-    SetTimer(g_popup, 1, 12, NULL);
-    Render();
-
-    SetForegroundWindow(g_popup);
-    SetFocus(g_popup);
-}
-
-// ---------------- 主题导出（给重命名小窗用） ----------------
-extern "C" void PopupGetTheme(UiTheme *t) {
-    EnsureClass();
-    t->dark = g_theme.dark;
-    t->panel       = RGB(g_theme.panelBottom.GetR(), g_theme.panelBottom.GetG(), g_theme.panelBottom.GetB());
-    t->border      = RGB(g_theme.dark ? 62 : 205, g_theme.dark ? 63 : 205, g_theme.dark ? 70 : 212);
-    t->textMain    = RGB(g_theme.textMain.GetR(), g_theme.textMain.GetG(), g_theme.textMain.GetB());
-    t->textSub     = RGB(g_theme.textSub.GetR(), g_theme.textSub.GetG(), g_theme.textSub.GetB());
-    t->accent      = RGB(g_theme.segActive.GetR(), g_theme.segActive.GetG(), g_theme.segActive.GetB());
-    t->onAccent    = RGB(g_theme.onAccent.GetR(), g_theme.onAccent.GetG(), g_theme.onAccent.GetB());
-    t->field       = g_theme.dark ? RGB(32, 33, 39) : RGB(255, 255, 255);
-    t->fieldBorder = g_theme.dark ? RGB(74, 75, 84) : RGB(200, 200, 206);
+void PopupGetTheme(UiTheme *t){
+    ensure();t->dark=dark;
+    t->panel=dark?RGB(23,33,54):RGB(236,244,255);
+    t->border=dark?RGB(72,90,116):RGB(185,201,222);
+    t->textMain=dark?RGB(243,248,255):RGB(18,32,57);
+    t->textSub=dark?RGB(184,204,229):RGB(67,86,115);
+    t->accent=RGB(39,99,232);t->onAccent=RGB(255,255,255);
+    t->field=dark?RGB(16,25,44):RGB(255,255,255);
+    t->fieldBorder=t->border;
 }

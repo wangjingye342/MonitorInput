@@ -6,6 +6,22 @@
 //   3. 通用与诊断   开机自启 / 配置文件 / 检查更新与关于 / 运行日志
 
 import Cocoa
+import QuartzCore
+
+private final class SettingsBackdrop: NSView {
+    override var isFlipped: Bool { true }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let g = Glass(dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+        g.background(bounds, 0)
+        g.brand(NSRect(x: 24, y: 12, width: 30, height: 30))
+        ("MonitorInput 设置" as NSString).draw(at: NSPoint(x: 65, y: 15), withAttributes: [
+            .font: NSFont.systemFont(ofSize: 17, weight: .bold), .foregroundColor: g.ink])
+    }
+}
 
 // MARK: - 通用 UI 组件
 
@@ -20,7 +36,8 @@ final class CardView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = 17
+        layer?.cornerCurve = .continuous
         layer?.borderWidth = 1
 
         stack.orientation = .vertical
@@ -47,12 +64,8 @@ final class CardView: NSView {
 
     private func updateColors() {
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        layer?.backgroundColor = (dark
-            ? NSColor(white: 1.0, alpha: 0.045)
-            : NSColor(white: 0.0, alpha: 0.028)).cgColor
-        layer?.borderColor = (dark
-            ? NSColor(white: 1.0, alpha: 0.09)
-            : NSColor(white: 0.0, alpha: 0.08)).cgColor
+        layer?.backgroundColor = NSColor(white: 1, alpha: dark ? 0.075 : 0.52).cgColor
+        layer?.borderColor = NSColor(white: 1, alpha: dark ? 0.17 : 0.85).cgColor
     }
 
     func addRow(_ row: NSView, divider: Bool = true) {
@@ -196,12 +209,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             return
         }
 
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 500),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 570, height: 590),
                          styleMask: [.titled, .closable],
                          backing: .buffered,
                          defer: false)
         w.title = "MonitorInput 设置"
-        w.titlebarAppearsTransparent = false
+        w.titlebarAppearsTransparent = true
+        w.titleVisibility = .hidden
         w.isReleasedWhenClosed = false
         w.delegate = self
         w.contentView = buildRoot()
@@ -229,13 +243,21 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     // MARK: 根布局与顶部分段导航
 
     private func buildRoot() -> NSView {
-        let root = NSView()
+        let effect = NSVisualEffectView()
+        effect.material = .underWindowBackground
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        let root = SettingsBackdrop(frame: effect.bounds)
+        root.autoresizingMask = [.width, .height]
+        effect.addSubview(root)
 
         let seg = NSSegmentedControl(labels: ["显示器", "局域网联动", "通用与诊断"],
                                      trackingMode: .selectOne,
                                      target: self,
                                      action: #selector(tabChanged(_:)))
         seg.segmentStyle = .rounded
+        seg.controlSize = .large
+        seg.segmentDistribution = .fillEqually
         seg.selectedSegment = selectedTab
         seg.translatesAutoresizingMaskIntoConstraints = false
         if let img0 = NSImage(systemSymbolName: "display", accessibilityDescription: nil) {
@@ -252,46 +274,31 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         tabControl = seg
 
-        let topBar = NSView()
-        topBar.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(seg)
-
-        let topSep = NSBox()
-        topSep.boxType = .separator
-        topSep.translatesAutoresizingMaskIntoConstraints = false
-
         let holder = NSView()
         holder.translatesAutoresizingMaskIntoConstraints = false
+        holder.wantsLayer = true
         contentHolder = holder
-
-        root.addSubview(topBar)
-        root.addSubview(topSep)
+        root.addSubview(seg)
         root.addSubview(holder)
-
         NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: root.topAnchor),
-            topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            topBar.heightAnchor.constraint(equalToConstant: 48),
-
-            seg.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
-            seg.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            seg.widthAnchor.constraint(equalToConstant: 360),
-
-            topSep.topAnchor.constraint(equalTo: topBar.bottomAnchor),
-            topSep.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            topSep.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-
-            holder.topAnchor.constraint(equalTo: topSep.bottomAnchor),
+            seg.topAnchor.constraint(equalTo: root.topAnchor, constant: 56),
+            seg.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+            seg.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+            holder.topAnchor.constraint(equalTo: seg.bottomAnchor, constant: 4),
             holder.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             holder.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             holder.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
-
-        return root
+        return effect
     }
 
     @objc private func tabChanged(_ sender: NSSegmentedControl) {
+        if sender.selectedSegment != selectedTab && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.17
+            contentHolder?.layer?.add(fade, forKey: "tab")
+        }
         switchTab(sender.selectedSegment)
     }
 
@@ -346,38 +353,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let inputs = inputList()
 
         // ---- 卡片 1：桌面收拢（外接屏切走后的处理） ----
-        addSectionHeader(stack, "切走后的外接屏行为")
-        let mirrorCard = CardView()
 
-        let collapseToggle = ClosureToggle(on: Store.collapseDesktop)
-        collapseToggle.onToggle = { [weak self] on in
-            Store.collapseDesktop = on
-            self?.onChanged()
-            self?.updateMirrorUI()
-        }
-        mirrorCard.addRow(makeSettingRow(
-            title: "切走后自动收拢桌面到内建屏",
-            subtitle: "切换到 DP 等其它设备时，临时将外接屏镜像到笔记本屏幕，避免窗口和光标跑到看不见的屏幕上；切回 Mac 时自动恢复扩展。",
-            control: collapseToggle
-        ))
-
-        let statusLbl = NSTextField(labelWithString: "")
-        statusLbl.font = NSFont.systemFont(ofSize: 12)
-        statusLbl.textColor = .secondaryLabelColor
-        mirrorStatusLabel = statusLbl
-
-        let actionBtn = NSButton(title: "", target: self, action: #selector(doToggleMirror))
-        actionBtn.bezelStyle = .rounded
-        actionBtn.controlSize = .small
-        mirrorBtn = actionBtn
-
-        let mirrorActionBox = NSStackView(views: [statusLbl, actionBtn])
-        mirrorActionBox.orientation = .horizontal
-        mirrorActionBox.spacing = 10
-        mirrorActionBox.alignment = .centerY
-        mirrorCard.addRow(makeSettingRow(title: "当前外接屏状态", control: mirrorActionBox))
-        addFullWidth(stack, mirrorCard)
-        updateMirrorUI()
 
         // ---- 卡片 2：显示器与本机端口 ----
         addSectionHeader(stack, "显示器与本机端口")
@@ -459,16 +435,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 nameField.stringValue = src?.title ?? ""
                 shortField.stringValue = src?.short ?? ""
             }
-            nameField.onCommit = { [weak self] v in
-                let s = shortField.stringValue
+            nameField.onCommit = { [weak self, weak shortField] v in
+                guard let s = shortField?.stringValue else { return }
                 Store.setInput(selCode, title: v, short: s)
                 if let self {
                     Link.sendSyncInput(code: selCode, title: v, short: s, key: Store.selectedKey)
                     self.onChanged()
                 }
             }
-            shortField.onCommit = { [weak self] v in
-                let t = nameField.stringValue
+            shortField.onCommit = { [weak self, weak nameField] v in
+                guard let t = nameField?.stringValue else { return }
                 Store.setInput(selCode, title: t, short: v)
                 if let self {
                     Link.sendSyncInput(code: selCode, title: t, short: v, key: Store.selectedKey)
@@ -477,10 +453,43 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             }
 
             inputCard.addRow(makeSettingRow(title: "选择端口", control: pick))
-            inputCard.addRow(makeSettingRow(title: "显示全名", subtitle: "显示在面板顶部状态栏", control: nameField))
-            inputCard.addRow(makeSettingRow(title: "滑块短名", subtitle: "建议 5 字以内", control: shortField))
+            inputCard.addRow(makeSettingRow(title: "显示全名", subtitle: "显示在当前输入区域", control: nameField))
+            inputCard.addRow(makeSettingRow(title: "按钮短名", subtitle: "建议 5 字以内", control: shortField))
             addFullWidth(stack, inputCard)
         }
+
+        addSectionHeader(stack, "桌面与镜像")
+        let mirrorCard = CardView()
+
+        let collapseToggle = ClosureToggle(on: Store.collapseDesktop)
+        collapseToggle.onToggle = { [weak self] on in
+            Store.collapseDesktop = on
+            self?.onChanged()
+            self?.updateMirrorUI()
+        }
+        mirrorCard.addRow(makeSettingRow(
+            title: "切走后自动收拢桌面到内建屏",
+            subtitle: "切走后临时镜像到内建屏，切回本机时恢复扩展桌面。",
+            control: collapseToggle
+        ))
+
+        let statusLbl = NSTextField(labelWithString: "")
+        statusLbl.font = NSFont.systemFont(ofSize: 12)
+        statusLbl.textColor = .secondaryLabelColor
+        mirrorStatusLabel = statusLbl
+
+        let actionBtn = NSButton(title: "", target: self, action: #selector(doToggleMirror))
+        actionBtn.bezelStyle = .rounded
+        actionBtn.controlSize = .small
+        mirrorBtn = actionBtn
+
+        let mirrorActionBox = NSStackView(views: [statusLbl, actionBtn])
+        mirrorActionBox.orientation = .horizontal
+        mirrorActionBox.spacing = 10
+        mirrorActionBox.alignment = .centerY
+        mirrorCard.addRow(makeSettingRow(title: "当前外接屏状态", control: mirrorActionBox))
+        addFullWidth(stack, mirrorCard)
+        updateMirrorUI()
 
         return stack
     }
@@ -490,7 +499,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private func buildLinkTab() -> NSView {
         let stack = makePageStack()
 
-        addSectionHeader(stack, "多设备互切与恢复")
+        addSectionHeader(stack, "共享与配对")
         let card = CardView()
 
         let enableToggle = ClosureToggle(on: Store.linkEnabled)
@@ -529,8 +538,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         card.addRow(makeSettingRow(title: "共享显示器", control: select))
         let edit = NSButton(title: "查看或输入对端的码",target: self,action: #selector(editCode))
         card.addRow(makeSettingRow(title: "配对码", control: edit))
+        addFullWidth(stack, card)
+
+        addSectionHeader(stack, "连接状态")
+        let status = CardView()
         let reset = NSButton(title: "更换配对码",target: self,action: #selector(resetCode))
-        card.addRow(makeSettingRow(title: "解除配对", control: reset))
 
         let dot = StatusDotView(color: .systemGray)
         peerDot = dot
@@ -553,19 +565,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         detail.textColor = .secondaryLabelColor
         peerDetailLabel = detail
 
-        card.addRow(makeSettingRow(title: "配对的电脑", subtitleView: detail, control: peerRight))
+        status.addRow(makeSettingRow(title: "配对的电脑", subtitleView: detail, control: peerRight))
 
         let addrLbl = NSTextField(labelWithString: "\(Link.localAddress()):\(Link.port)")
         addrLbl.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         addrLbl.textColor = .secondaryLabelColor
         addrLbl.isSelectable = true
-        card.addRow(makeSettingRow(
+        status.addRow(makeSettingRow(
             title: "本机地址与端口",
-            subtitle: "两台电脑需处于同一局域网，滑块上实心点 = 本机、空心点 = 对端。",
+            subtitle: "两台电脑需连接同一局域网。",
             control: addrLbl
         ))
 
-        addFullWidth(stack, card)
+        status.addRow(makeSettingRow(title: "解除配对", control: reset))
+        addFullWidth(stack, status)
         updatePeerUI()
 
         return stack
@@ -680,8 +693,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     private func addSectionHeader(_ stack: NSStackView, _ title: String) {
         let l = NSTextField(labelWithString: title)
-        l.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        l.textColor = .secondaryLabelColor
+        l.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        l.textColor = .labelColor
         if !stack.arrangedSubviews.isEmpty {
             stack.setCustomSpacing(16, after: stack.arrangedSubviews.last!)
         }

@@ -1037,85 +1037,10 @@ enum DisplayMirror {
 
 // MARK: - 主题
 
-struct Theme {
-    let dark: Bool
-
-    /// 强调色与 Windows 版保持一致（琥珀），也和应用图标同色
-    static let accentRGB: (CGFloat, CGFloat, CGFloat) = (1.0, 0.69, 0.125)
-
-    var bgTint: NSColor
-    var border: NSColor
-    var divider: NSColor
-    var textPrimary: NSColor
-    var textSecondary: NSColor
-    var textTertiary: NSColor
-    var track: NSColor
-    var hover: NSColor
-    var pillBg: NSColor
-    var pillActiveBg: NSColor
-    var accent: NSColor
-    var onAccent: NSColor
-    var switchOff: NSColor
-
-    static func make(dark: Bool) -> Theme {
-        let (ar, ag, ab) = Theme.accentRGB
-        if dark {
-            let accent = NSColor(srgbRed: ar, green: ag, blue: ab, alpha: 1)
-            return Theme(
-                dark: true,
-                bgTint: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.13, alpha: 0.35),
-                border: NSColor(white: 1.0, alpha: 0.14),
-                divider: NSColor(white: 1.0, alpha: 0.08),
-                textPrimary: NSColor(white: 0.96, alpha: 1),
-                textSecondary: NSColor(white: 0.66, alpha: 1),
-                textTertiary: NSColor(white: 0.48, alpha: 1),
-                track: NSColor(white: 1.0, alpha: 0.075),
-                hover: NSColor(white: 1.0, alpha: 0.085),
-                pillBg: NSColor(white: 1.0, alpha: 0.08),
-                pillActiveBg: accent.withAlphaComponent(0.18),
-                accent: accent,
-                onAccent: NSColor(srgbRed: 0.12, green: 0.08, blue: 0.02, alpha: 1),
-                switchOff: NSColor(white: 1.0, alpha: 0.18)
-            )
-        } else {
-            let accent = NSColor(srgbRed: 0.95, green: 0.62, blue: 0.08, alpha: 1)
-            return Theme(
-                dark: false,
-                bgTint: NSColor(white: 1.0, alpha: 0.30),
-                border: NSColor(white: 0.0, alpha: 0.11),
-                divider: NSColor(white: 0.0, alpha: 0.075),
-                textPrimary: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.13, alpha: 1),
-                textSecondary: NSColor(srgbRed: 0.38, green: 0.41, blue: 0.46, alpha: 1),
-                textTertiary: NSColor(srgbRed: 0.54, green: 0.57, blue: 0.62, alpha: 1),
-                track: NSColor(white: 0.0, alpha: 0.055),
-                hover: NSColor(white: 0.0, alpha: 0.06),
-                pillBg: NSColor(white: 0.0, alpha: 0.055),
-                pillActiveBg: accent.withAlphaComponent(0.16),
-                accent: accent,
-                onAccent: NSColor(srgbRed: 0.14, green: 0.09, blue: 0.02, alpha: 1),
-                switchOff: NSColor(white: 0.0, alpha: 0.16)
-            )
-        }
-    }
-}
-
-// MARK: - 布局常量
-
 enum L {
-    static let width: CGFloat = 312
-    static let pad: CGFloat = 14
-    static let headerH: CGFloat = 32
-    static let monH: CGFloat = 28
-    static let segH: CGFloat = 54
-    static let legendH: CGFloat = 18
-    static let mirrorH: CGFloat = 40
-    static let footerH: CGFloat = 34
-    static let radius: CGFloat = 14
-    static let gap: CGFloat = 10
-    static let segGap: CGFloat = 4
+    static let width: CGFloat = 368
+    static let radius: CGFloat = 27
 }
-
-// MARK: - 面板数据
 
 struct PanelModel {
     var inputs: [InputSource] = []
@@ -1146,18 +1071,11 @@ struct PanelModel {
         return inputs.firstIndex { $0.code == c }
     }
 
-    static func height(for m: PanelModel) -> CGFloat {
-        var h = L.pad + L.headerH + L.gap
-        if m.monitors.count > 1 { h += L.monH + L.gap }
-        if m.hasDisplay {
-            h += L.segH + 6 + L.legendH + L.gap
-        }
-        if m.canMirror {
-            h += 1 + L.gap + L.mirrorH + L.gap
-        }
-        h += 1 + 8 + L.footerH + 10
-        return h
-    }
+    var shared = false
+    var heroY: CGFloat { monitors.count > 1 ? 104 : 54 }
+    var gridY: CGFloat { heroY + 96 }
+    var footerY: CGFloat { gridY + CGFloat((inputs.count + 1) / 2) * 62 + 15 }
+    static func height(for m: PanelModel) -> CGFloat { m.footerY + 46 }
 }
 
 enum RowKind: Int, CaseIterable {
@@ -1179,549 +1097,6 @@ enum RowKind: Int, CaseIterable {
 }
 
 // MARK: - 自绘面板视图
-
-final class PanelView: NSView {
-
-    var model: PanelModel
-    private let theme: Theme
-
-    var onPickInput: ((UInt16) -> Void)?
-    var onPickMonitor: ((Int) -> Void)?
-    var onToggleMirror: (() -> Void)?
-    var onRow: ((RowKind) -> Void)?
-
-    // 命中区域
-    private var headerRect: NSRect = .zero
-    private var monRect: NSRect = .zero
-    private var segRect: NSRect = .zero
-    private var legendRect: NSRect = .zero
-    private var divMirrorRect: NSRect = .zero
-    private var mirrorRowRect: NSRect = .zero
-    private var divFooterRect: NSRect = .zero
-    private var footerRects: [NSRect] = []
-
-    // 交互状态
-    private var hoverFooter: Int = -1
-    private var hoverMon: Int = -1
-    private var hoverSeg: Int = -1
-    private var hoverMirror: Bool = false
-    private var trackingArea: NSTrackingArea?
-
-    // 指示器动画
-    private var indX: CGFloat = 0
-    private var indFrom: CGFloat = 0
-    private var indTo: CGFloat = 0
-    private var indStart: TimeInterval = 0
-    private var indDur: TimeInterval = 0
-    private var animTimer: Timer?
-    private var keyboardIndex: Int?
-
-    init(model: PanelModel, theme: Theme) {
-        self.model = model
-        self.theme = theme
-        super.init(frame: NSRect(x: 0, y: 0, width: L.width, height: PanelModel.height(for: model)))
-        wantsLayer = true
-        layoutRects()
-        syncIndicator(animated: false)
-    }
-
-    deinit {
-        animTimer?.invalidate()
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    // MARK: 布局
-
-    private var contentW: CGFloat { L.width - L.pad * 2 }
-
-    private func layoutRects() {
-        var y: CGFloat = L.pad
-
-        headerRect = NSRect(x: L.pad, y: y, width: contentW, height: L.headerH)
-        y += L.headerH + L.gap
-
-        if model.monitors.count > 1 {
-            monRect = NSRect(x: L.pad, y: y, width: contentW, height: L.monH)
-            y += L.monH + L.gap
-        } else {
-            monRect = .zero
-        }
-
-        if model.hasDisplay {
-            segRect = NSRect(x: L.pad, y: y, width: contentW, height: L.segH)
-            y += L.segH + 6
-            legendRect = NSRect(x: L.pad + 2, y: y, width: contentW - 4, height: L.legendH)
-            y += L.legendH + L.gap
-        } else {
-            segRect = .zero
-            legendRect = .zero
-        }
-
-        if model.canMirror {
-            divMirrorRect = NSRect(x: L.pad, y: y, width: contentW, height: 1)
-            y += 1 + L.gap
-            mirrorRowRect = NSRect(x: L.pad - 4, y: y, width: contentW + 8, height: L.mirrorH)
-            y += L.mirrorH + L.gap
-        } else {
-            divMirrorRect = .zero
-            mirrorRowRect = .zero
-        }
-
-        divFooterRect = NSRect(x: L.pad, y: y, width: contentW, height: 1)
-        y += 1 + 8
-
-        let halfW = (contentW - 8) / 2
-        footerRects = [
-            NSRect(x: L.pad, y: y, width: halfW, height: L.footerH),
-            NSRect(x: L.pad + halfW + 8, y: y, width: halfW, height: L.footerH)
-        ]
-    }
-
-    private func segFrames() -> [NSRect] {
-        let n = model.inputs.count
-        guard n > 0 else { return [] }
-        let inner = segRect.insetBy(dx: L.segGap, dy: L.segGap)
-        let count = CGFloat(n)
-        let w = (inner.width - L.segGap * (count - 1)) / count
-        return (0..<n).map { i in
-            NSRect(x: inner.minX + CGFloat(i) * (w + L.segGap),
-                   y: inner.minY, width: w, height: inner.height)
-        }
-    }
-
-    private func monFrames() -> [NSRect] {
-        let n = model.monitors.count
-        guard n > 0 else { return [] }
-        let inner = monRect.insetBy(dx: 3, dy: 3)
-        let count = CGFloat(n)
-        let w = (inner.width - L.segGap * (count - 1)) / count
-        return (0..<n).map { i in
-            NSRect(x: inner.minX + CGFloat(i) * (w + L.segGap),
-                   y: inner.minY, width: w, height: inner.height)
-        }
-    }
-
-    // MARK: 指示器
-
-    private func syncIndicator(animated: Bool) {
-        guard let idx = model.selectedSeg, idx < segFrames().count else {
-            indX = 0
-            return
-        }
-        let target = segFrames()[idx].minX
-        if animated {
-            animateIndicator(to: target, duration: 0.24)
-        } else {
-            indX = target
-            indTo = target
-        }
-    }
-
-    private func animateIndicator(to x: CGFloat, duration: TimeInterval) {
-        indFrom = indX
-        indTo = x
-        indStart = CACurrentMediaTime()
-        indDur = duration
-        animTimer?.invalidate()
-        animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
-            guard let self else { t.invalidate(); return }
-            let p = min(1.0, (CACurrentMediaTime() - self.indStart) / self.indDur)
-            let e = 1 - pow(1 - p, 3)          // easeOutCubic
-            self.indX = self.indFrom + (self.indTo - self.indFrom) * CGFloat(e)
-            self.needsDisplay = true
-            if p >= 1 {
-                t.invalidate()
-                self.animTimer = nil
-                self.indX = self.indTo
-            }
-        }
-    }
-
-    // MARK: 外部更新
-
-    func apply(currentCode: UInt16?, label: String, animated: Bool) {
-        guard keyboardIndex == nil else { return }
-        model.currentCode = currentCode
-        model.currentLabel = label
-        syncIndicator(animated: animated)
-        needsDisplay = true
-    }
-
-    func flushPendingInput() {
-        animTimer?.invalidate()
-        animTimer = nil
-    }
-
-    func refresh(model newModel: PanelModel) {
-        keyboardIndex = nil
-        model = newModel
-        layoutRects()
-        syncIndicator(animated: false)
-        needsDisplay = true
-    }
-
-    // MARK: 绘制
-
-    override func draw(_ dirtyRect: NSRect) {
-        let bounds = self.bounds
-
-        // 轻柔半透明叠色 + 细边高光（配合底层 NSVisualEffectView 毛玻璃）
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
-                                xRadius: L.radius, yRadius: L.radius)
-        theme.bgTint.setFill()
-        path.fill()
-        theme.border.setStroke()
-        path.lineWidth = 1
-        path.stroke()
-
-        drawHeader()
-        if model.monitors.count > 1 { drawMonitorRow() }
-        if model.hasDisplay {
-            drawSegments()
-            drawLegend()
-        }
-        if model.canMirror {
-            fill(divMirrorRect, theme.divider)
-            drawMirrorRow()
-        }
-        fill(divFooterRect, theme.divider)
-        drawFooter()
-    }
-
-    private func fill(_ r: NSRect, _ color: NSColor) {
-        guard r.width > 0, r.height > 0 else { return }
-        color.setFill()
-        NSBezierPath(rect: r).fill()
-    }
-
-    private func drawHeader() {
-        // 左侧标题（显示器名）
-        text(model.headerTitle,
-             in: NSRect(x: headerRect.minX, y: headerRect.minY,
-                        width: headerRect.width * 0.52, height: headerRect.height),
-             size: 13.5, weight: .semibold, color: theme.textPrimary)
-
-        // 右侧状态胶囊（● USB-C 或 不在这一路）
-        let ok = model.currentCode != nil
-        let value = model.currentLabel
-        let font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        let textW = (value as NSString).size(withAttributes: [.font: font]).width
-        let dotSize: CGFloat = 6
-        let padH: CGFloat = 9
-        let pillH: CGFloat = 24
-        let pillW = padH * 2 + textW + (ok ? dotSize + 6 : 0)
-        let pillRect = NSRect(x: headerRect.maxX - pillW,
-                              y: headerRect.midY - pillH / 2,
-                              width: pillW, height: pillH)
-
-        (ok ? theme.pillActiveBg : theme.pillBg).setFill()
-        NSBezierPath(roundedRect: pillRect, xRadius: pillH / 2, yRadius: pillH / 2).fill()
-
-        var tx = pillRect.minX + padH
-        if ok {
-            let dotRect = NSRect(x: tx, y: pillRect.midY - dotSize / 2, width: dotSize, height: dotSize)
-            theme.accent.setFill()
-            NSBezierPath(ovalIn: dotRect).fill()
-            tx += dotSize + 6
-        }
-        text(value,
-             in: NSRect(x: tx, y: pillRect.minY, width: textW + 2, height: pillRect.height),
-             size: 11.5, weight: .semibold,
-             color: ok ? theme.accent : theme.textSecondary)
-    }
-
-    private func drawMonitorRow() {
-        let bg = NSBezierPath(roundedRect: monRect, xRadius: 8, yRadius: 8)
-        theme.track.setFill()
-        bg.fill()
-
-        let frames = monFrames()
-        for (i, f) in frames.enumerated() {
-            let selected = (i == model.monIndex)
-            let hovered = (i == hoverMon)
-
-            if selected {
-                theme.pillActiveBg.setFill()
-                NSBezierPath(roundedRect: f, xRadius: 6, yRadius: 6).fill()
-            } else if hovered {
-                theme.hover.setFill()
-                NSBezierPath(roundedRect: f, xRadius: 6, yRadius: 6).fill()
-            }
-
-            text(model.monitors[i], in: f, size: 11.5, weight: selected ? .semibold : .regular,
-                 color: selected ? theme.accent : theme.textSecondary, align: .center)
-        }
-    }
-
-    private func drawSegments() {
-        let track = NSBezierPath(roundedRect: segRect, xRadius: 11, yRadius: 11)
-        theme.track.setFill()
-        track.fill()
-
-        let frames = segFrames()
-        guard !frames.isEmpty else { return }
-
-        // 悬停提示（非选中段）
-        if hoverSeg >= 0, hoverSeg < frames.count, hoverSeg != model.selectedSeg {
-            let f = frames[hoverSeg]
-            theme.hover.setFill()
-            NSBezierPath(roundedRect: f, xRadius: 8, yRadius: 8).fill()
-        }
-
-        // 选中高亮块（带柔和阴影和滑动动画）
-        if let idx = model.selectedSeg, idx < frames.count {
-            let f = frames[idx]
-            let r = NSRect(x: indX, y: f.minY, width: f.width, height: f.height)
-            NSGraphicsContext.saveGraphicsState()
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(theme.dark ? 0.30 : 0.16)
-            shadow.shadowOffset = NSSize(width: 0, height: -1)
-            shadow.shadowBlurRadius = 4
-            shadow.set()
-            theme.accent.setFill()
-            NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8).fill()
-            NSGraphicsContext.restoreGraphicsState()
-        }
-
-        for (i, f) in frames.enumerated() {
-            let selected = (i == model.selectedSeg)
-            text(model.inputs[i].short, in: f, size: 12, weight: selected ? .semibold : .medium,
-                 color: selected ? theme.onAccent : theme.textPrimary.withAlphaComponent(0.82),
-                 align: .center)
-        }
-
-        // 右上角小圆点：实心 = 本机，空心 = 对端
-        let dot: CGFloat = 5.5
-        for (i, f) in frames.enumerated() {
-            let selected = (i == model.selectedSeg)
-            let code = model.inputs[i].code
-            let dx = f.maxX - 11.5
-            let dy = f.minY + 6.5
-            let rect = NSRect(x: dx, y: dy, width: dot, height: dot)
-
-            if let selfCode = model.selfCode, code == selfCode {
-                (selected ? theme.onAccent : theme.accent).setFill()
-                NSBezierPath(ovalIn: rect).fill()
-            }
-            if let peer = model.peerCode, code == peer, peer != model.selfCode {
-                let p = NSBezierPath(ovalIn: rect)
-                p.lineWidth = 1.25
-                (selected ? theme.onAccent : theme.textSecondary).setStroke()
-                p.stroke()
-            }
-        }
-    }
-
-    private func drawLegend() {
-        let dotSize: CGFloat = 5
-        var x = legendRect.minX
-        let cy = legendRect.midY
-
-        // 实心 = 本机
-        theme.accent.setFill()
-        NSBezierPath(ovalIn: NSRect(x: x, y: cy - dotSize / 2, width: dotSize, height: dotSize)).fill()
-        x += dotSize + 5
-        text("本机", in: NSRect(x: x, y: legendRect.minY, width: 32, height: legendRect.height),
-             size: 10.5, weight: .regular, color: theme.textTertiary)
-        x += 34
-
-        // 空心 = 对端
-        let ring = NSBezierPath(ovalIn: NSRect(x: x, y: cy - dotSize / 2, width: dotSize, height: dotSize))
-        ring.lineWidth = 1.1
-        theme.textTertiary.setStroke()
-        ring.stroke()
-        x += dotSize + 5
-        text("对端", in: NSRect(x: x, y: legendRect.minY, width: 32, height: legendRect.height),
-             size: 10.5, weight: .regular, color: theme.textTertiary)
-
-        // 右侧显示配对状态
-        let status = !Store.linkEnabled ? "联动已关闭" : (Store.selectedKey != Store.shared || Store.shared.isEmpty ? "本机独用" : (model.peerIp.isEmpty ? "离线" : "已联机 · \(model.peerIp)"))
-        text(status,
-             in: NSRect(x: x + 32, y: legendRect.minY, width: legendRect.maxX - (x + 32), height: legendRect.height),
-             size: 10.5, weight: .regular, color: theme.textTertiary, align: .right)
-    }
-
-    private func drawMirrorRow() {
-        let r = mirrorRowRect
-        if hoverMirror {
-            theme.hover.setFill()
-            NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8).fill()
-        }
-
-        let sw = switchRect(in: r)
-        let titleRect = NSRect(x: r.minX + 8, y: r.minY + 3, width: sw.minX - r.minX - 16, height: 18)
-        let subRect = NSRect(x: r.minX + 8, y: r.minY + 20, width: sw.minX - r.minX - 16, height: 15)
-
-        text("收拢外接屏", in: titleRect, size: 12.5, weight: .medium, color: theme.textPrimary)
-        text(model.isMirrored ? "已镜像到内建屏，窗口不再跑偏" : "当前为扩展桌面",
-             in: subRect, size: 10.5, weight: .regular,
-             color: model.isMirrored ? theme.accent : theme.textTertiary)
-
-        drawSwitch(model.isMirrored, in: sw)
-    }
-
-    private func drawFooter() {
-        for kind in RowKind.allCases {
-            let i = kind.rawValue
-            guard i < footerRects.count else { continue }
-            let r = footerRects[i]
-            let hovered = (i == hoverFooter)
-
-            if hovered {
-                theme.hover.setFill()
-                NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8).fill()
-            }
-
-            let fg = kind == .quit ? theme.textSecondary : theme.textPrimary
-            let iconSize: CGFloat = 13
-            let font = NSFont.systemFont(ofSize: 12, weight: .medium)
-            let tw = (kind.title as NSString).size(withAttributes: [.font: font]).width
-            let totalW = iconSize + 5 + tw
-            let startX = r.midX - totalW / 2
-
-            if let sym = NSImage(systemSymbolName: kind.symbol, accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 12, weight: .medium)) {
-                let tinted = tint(image: sym, color: fg)
-                tinted.draw(in: NSRect(x: startX, y: r.midY - iconSize / 2, width: iconSize, height: iconSize))
-            }
-            text(kind.title,
-                 in: NSRect(x: startX + iconSize + 5, y: r.minY, width: tw + 2, height: r.height),
-                 size: 12, weight: .medium, color: fg)
-        }
-    }
-
-    private func tint(image: NSImage, color: NSColor) -> NSImage {
-        let out = image.copy() as! NSImage
-        out.lockFocus()
-        color.set()
-        NSRect(origin: .zero, size: out.size).fill(using: .sourceAtop)
-        out.unlockFocus()
-        out.isTemplate = false
-        return out
-    }
-
-    private func switchRect(in row: NSRect) -> NSRect {
-        let w: CGFloat = 34, h: CGFloat = 20
-        return NSRect(x: row.maxX - w - 8, y: row.midY - h / 2, width: w, height: h)
-    }
-
-    private func drawSwitch(_ on: Bool, in r: NSRect) {
-        let radius = r.height / 2
-        (on ? theme.accent : theme.switchOff).setFill()
-        NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius).fill()
-
-        let d = r.height - 4
-        let x = on ? r.maxX - d - 2 : r.minX + 2
-        let knob = NSRect(x: x, y: r.minY + 2, width: d, height: d)
-        NSColor.white.setFill()
-        NSBezierPath(ovalIn: knob).fill()
-    }
-
-    private func text(_ s: String, in rect: NSRect, size: CGFloat, weight: NSFont.Weight,
-                      color: NSColor, align: NSTextAlignment = .left) {
-        let p = NSMutableParagraphStyle()
-        p.alignment = align
-        p.lineBreakMode = .byTruncatingTail
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: size, weight: weight),
-            .foregroundColor: color,
-            .paragraphStyle: p
-        ]
-        let h = (s as NSString).size(withAttributes: attrs).height
-        let drawRect = NSRect(x: rect.minX, y: rect.midY - h / 2, width: rect.width, height: h)
-        (s as NSString).draw(in: drawRect, withAttributes: attrs)
-    }
-
-    // MARK: 交互
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let t = trackingArea { removeTrackingArea(t) }
-        let t = NSTrackingArea(rect: bounds,
-                               options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                               owner: self, userInfo: nil)
-        addTrackingArea(t)
-        trackingArea = t
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        let p = convert(event.locationInWindow, from: nil)
-        let ftr = footerRects.firstIndex { $0.contains(p) } ?? -1
-        let mon = monFrames().firstIndex { $0.contains(p) } ?? -1
-        let seg = segFrames().firstIndex { $0.contains(p) } ?? -1
-        let mir = model.canMirror && mirrorRowRect.contains(p)
-        if ftr != hoverFooter || mon != hoverMon || seg != hoverSeg || mir != hoverMirror {
-            hoverFooter = ftr
-            hoverMon = mon
-            hoverSeg = seg
-            hoverMirror = mir
-            needsDisplay = true
-        }
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        if hoverFooter != -1 || hoverMon != -1 || hoverSeg != -1 || hoverMirror {
-            hoverFooter = -1; hoverMon = -1; hoverSeg = -1; hoverMirror = false
-            needsDisplay = true
-        }
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        let p = convert(event.locationInWindow, from: nil)
-
-        if let i = monFrames().firstIndex(where: { $0.contains(p) }) {
-            if i != model.monIndex { onPickMonitor?(i) }
-            return
-        }
-
-        if let i = segFrames().firstIndex(where: { $0.contains(p) }) {
-            pickSegment(i)
-            return
-        }
-
-        if model.canMirror && mirrorRowRect.contains(p) {
-            onToggleMirror?()
-            return
-        }
-
-        if let i = footerRects.firstIndex(where: { $0.contains(p) }) {
-            onRow?(RowKind.allCases[i])
-            return
-        }
-    }
-
-    private func pickSegment(_ i: Int) {
-        guard model.inputs.indices.contains(i) else { return }
-        onPickInput?(model.inputs[i].code)
-    }
-
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { window?.resignKey(); return }
-        let n = model.inputs.count
-        guard n > 0 else { return }
-        switch event.keyCode {
-        case 123,124:
-            let right = event.keyCode == 124
-            let idx = keyboardIndex ?? model.selectedSeg ?? (right ? -1 : 0)
-            let next = (idx + (right ? 1 : -1) + n) % n
-            keyboardIndex = next
-            model.currentCode = model.inputs[next].code
-            model.currentLabel = "回车切换 · " + model.inputs[next].title
-            syncIndicator(animated: true)
-            needsDisplay = true
-        case 36,76:
-            if let idx = keyboardIndex ?? model.selectedSeg { pickSegment(idx) }
-        default: super.keyDown(with: event)
-        }
-    }
-}
-
-// MARK: - 无边框面板
 
 final class PopupPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -1929,7 +1304,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func buildModel() -> PanelModel {
         var m = PanelModel()
-        m.inputs = Config.inputs
+        m.inputs = Array(Config.inputs.prefix(8))
+        m.shared = Store.linkEnabled && !Store.shared.isEmpty && Store.selectedKey == Store.shared
         m.monitors = displays.map { $0.name }
         m.monIndex = currentIndex
         let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
@@ -1955,12 +1331,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Link.selfPort = Store.effectiveSelfPort(currentIndex)
 
         Store.selectedKey = current?.key ?? Store.shared
-        let theme = Theme.make(dark: isDark())
         let model = buildModel()
         let h = PanelModel.height(for: model)
         let size = NSSize(width: L.width, height: h)
 
-        let view = PanelView(model: model, theme: theme)
+        let view = PanelView(model: model)
         view.onPickInput = { [weak self] code in self?.commitInput(code) }
         view.onPickMonitor = { [weak self] i in self?.selectMonitor(i) }
         view.onToggleMirror = { [weak self] in self?.toggleMirrorManual() }
@@ -1973,6 +1348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         effect.state = .active
         effect.wantsLayer = true
         effect.layer?.cornerRadius = L.radius
+        effect.layer?.cornerCurve = .continuous
         effect.layer?.masksToBounds = true
         view.frame = effect.bounds
         view.autoresizingMask = [.width, .height]
@@ -1997,13 +1373,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel = p
         panelView = view
 
-        p.alphaValue = 0
+        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        p.alphaValue = animate ? 0 : 1
         NSApp.activate(ignoringOtherApps: true)
         p.makeKeyAndOrderFront(nil)
         p.makeFirstResponder(view)
 
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.13
+            ctx.duration = animate ? 0.18 : 0
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             p.animator().alphaValue = 1
         }
@@ -2041,7 +1418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel = nil
         panelView = nil
         closingPanel = false
-        view?.flushPendingInput()
+        view?.stopMotion()
     }
 
     private func refreshCurrentInput() {

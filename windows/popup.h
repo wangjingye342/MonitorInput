@@ -15,6 +15,7 @@ extern "C" {
 #define ID_MON_BASE     3000
 #define ID_RENAME_BASE  4000
 
+#define ID_EXIT       2005
 #define ID_RESTORE    2006   // 把之前摘掉的屏幕恢复回来
 #define ID_EDITCFG    2007   // 打开 inputs.ini 编辑
 #define ID_RENAME_MON 2008   // 给当前显示器改名
@@ -29,14 +30,14 @@ typedef struct {
 } PopupItem;
 
 // mons 为多显示器列表（monCount > 1 时面板上会多出一行显示器选择）
-// selfCode  = 本机接的端口，滑块上打实心点；0 = 未知
+// selfCode  = 本机接的端口，本机标记；0 = 未知
 // peerCode  = 局域网里配对设备的端口，滑块上打空心点；0 = 未知
 void PopupShow(HWND owner, POINT pt,
                const PopupItem *mons, int monCount, int monSel,
                const PopupItem *items, int itemCount,
                DWORD curCode, BOOL curOk,
                BOOL restorePending,
-               DWORD selfCode, DWORD peerCode);
+               DWORD selfCode, DWORD peerCode, BOOL shared, BOOL online);
 
 void PopupDismiss(void);
 
