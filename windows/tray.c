@@ -20,7 +20,7 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "2.2.0"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "2.2.1"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -123,7 +123,7 @@ static WCHAR  g_monitorMatch[64] = L"";
 static POINT  g_anchor = {0, 0};       // 面板锚点（首次点击时的光标位置）
 static BOOL   g_hasAnchor = FALSE;     // 为 TRUE 时重开面板沿用 g_anchor
 
-static BOOL   g_autoHide = TRUE;       // 切走后是否把该屏幕从桌面摘掉
+static BOOL   g_autoHide = TRUE;       // 是否在对端占用时临时复制桌面
 static int    g_linkPort = LINK_DEFAULT_PORT;   // 联动 UDP 端口
 static DWORD  g_defSelf = 0;           // [*] 段的 self=
 static BOOL   g_hasDefSelf = FALSE;
@@ -159,7 +159,7 @@ static DWORD g_prev = 0;
 static BOOL  g_hasPrev = FALSE;
 static int   g_prevMon = -1;
 static WCHAR g_prevDev[64] = L"";
-static int   g_darkTicks = 0;      // 连续几次读不到（判断"用户按显示器按键切走了"）
+static int   g_darkTicks = 0;      // 连续确认对端占用的次数，负值用于失败后退避
 
 static WCHAR sharedKey[32];
 static char pairingCode[21], autoIdentity[65], peerPin[65];
@@ -251,6 +251,9 @@ static BOOL CALLBACK monScanCB(HMONITOR h, HDC dc, LPRECT r, LPARAM p) {
         dd.cb = sizeof(dd);
         if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0))
             keyFromDeviceId(dd.DeviceID, m->key, 32);
+        // A clone exposes one logical monitor. Device index 0 may be the
+        // shared sink even though the desktop belongs to the independent one.
+        Disp_CloneLocal(mi.szDevice,m->key);
     }
     g_monTotal++;
     return TRUE;
@@ -288,6 +291,12 @@ static void nameMonitors(void) {
 }
 
 static void scanMonitors(void) {
+    // Repeat after hotplug: the first enumeration during logon can be partial.
+    Disp_Reconcile();
+    if(!Disp_Pending()) {
+        g_hiddenKey[0]=0;
+        g_hiddenSelfPort=0;
+    } else Disp_ReadHiddenKey(g_hiddenKey);
     EnterCriticalSection(&g_cs);
     WCHAR prevKey[32] = L"";
     if (g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0]) {
@@ -318,6 +327,10 @@ static void scanMonitors(void) {
         m->isHidden = TRUE;
     }
 
+    if(Disp_IsClone()) {
+        int idx=findMonitorByKey(g_hiddenKey);
+        if(idx>=0)g_mons[idx].isHidden=TRUE;
+    }
     nameMonitors();
     if (prevKey[0]) {
         int idx = findMonitorByKey(prevKey);
@@ -550,6 +563,10 @@ static BOOL sharedAt(int i) {
     return g_linkOn && i>=0 && i==uniqueMonitor(sharedKey);
 }
 
+static BOOL peerInput(int i,DWORD value) {
+    return value && sharedAt(i) && Link_Online() && peerActive && value==g_peerSelfPort;
+}
+
 static void configureLink(void) {
     char key[64]="";
     if(g_linkOn) WideCharToMultiByte(CP_UTF8,0,sharedKey,-1,key,64,NULL,NULL);
@@ -568,14 +585,21 @@ static DWORD WINAPI workerProc(LPVOID unused) {
     int ticks = 0;
     for (;;) {
         WaitForSingleObject(g_evtWork, 4000);
-        if(InterlockedExchange(&restoreRequest,0)) {
+        BOOL requested=InterlockedExchange(&restoreRequest,0);
+        BOOL releaseClone=Disp_IsClone() && (!g_linkOn || !g_autoHide || _wcsicmp(sharedKey,g_hiddenKey));
+        static DWORD failedRestoreAt=0;
+        if(requested || (releaseClone && (!failedRestoreAt || GetTickCount()-failedRestoreAt>60000))) {
             g_darkTicks=0;InterlockedExchange(&peerActive,0);
             releaseMonitor();
-            if(Disp_Restore() || Disp_RecoverIfNeeded()) {
+            if(Disp_Restore() || (!Disp_IsClone() && Disp_RecoverIfNeeded())) {
+                failedRestoreAt=0;
                 g_hiddenSelfPort=0;
                 g_hiddenKey[0]=0;
                 InterlockedExchange(&g_rescan,1);
-            } else notice(L"无法恢复原布局，请在显示设置中手动启用目标屏。");
+            } else {
+                if(!failedRestoreAt || requested)notice(L"无法恢复原布局，请在 Windows 显示设置中选择扩展。");
+                failedRestoreAt=GetTickCount();
+            }
         }
         if(awaiting && GetTickCount()-(DWORD)awaitingAt > 15000) {
             InterlockedExchange(&awaiting,0);
@@ -642,7 +666,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
             if(openMonitorAt(targetIdx)) {
                 DWORD before=0,maximum=0,type=0;
                 if(pGetVCP(g_hMon,0x60,&type,&before,&maximum) && before && before!=want) {
-                    if(knownInput(targetIdx,before) && !(findCfg(pendKey) && findCfg(pendKey)->hasSelf)) {
+                    if(knownInput(targetIdx,before) && !peerInput(targetIdx,before) && !(findCfg(pendKey) && findCfg(pendKey)->hasSelf)) {
                         self=before;
                         saveSelfPort(pendKey,self);
                     }
@@ -674,14 +698,17 @@ static DWORD WINAPI workerProc(LPVOID unused) {
 
         if (didSwitch && targetIdx == g_monSel) dbglog("切换后回读 ok=%d 值=0x%02lX", ok, cur);
 
-        // DDC 只有"当前正显示的那一路"能读通。既然读到了，就说明这块屏此刻
-        // 就接在本机这一路上，读到的值就是本机端口——直接采信。
-        if (ok && !didSwitch && knownInput(reading,cur) &&
+        // Some panels expose the active input over DDC on both cables.
+        // Never learn the remote port as our own while the peer owns it.
+        if (ok && !didSwitch && !peerInput(reading,cur) && knownInput(reading,cur) &&
             g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0]) {
             MON_CFG *c = findCfg(g_mons[g_monSel].key);
             DWORD known = 0;
             BOOL have = loadSelfPort(g_mons[g_monSel].key, &known);
-            if (!(c && c->hasSelf) && (!have || known != cur)) {
+            // On startup the first peer heartbeat can arrive after a DDC
+            // read. Keep a known local port while waiting for that heartbeat.
+            BOOL waitingForPeer=sharedAt(reading) && have && known && !Link_Online();
+            if (!waitingForPeer && !(c && c->hasSelf) && (!have || known != cur)) {
                 saveSelfPort(g_mons[g_monSel].key, cur);
                 dbglog("识别本机端口 0x%02lX（显示器 %d，原记录 0x%02lX）",
                        cur, g_monSel + 1, have ? known : 0);
@@ -700,7 +727,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
                 releaseMonitor();
             }
             DWORD local=selfPortFor(si);
-            if(accessible && !didSwitch && knownInput(si,input) && !local) {
+            if(accessible && !didSwitch && !peerInput(si,input) && knownInput(si,input) && !local) {
                 saveSelfPort(g_mons[si].key,input);
                 local=input;
             }
@@ -711,20 +738,31 @@ static DWORD WINAPI workerProc(LPVOID unused) {
                 InterlockedExchange(&awaiting,0);
                 notice(L"已确认共享屏切回本机。");
             }
-            if(accessible || !Link_Online() || !peerActive || !g_peerSelfPort || awaiting || pauseHide)
+            if(!g_autoHide || !peerInput(si,g_peerSelfPort) || awaiting || pauseHide ||
+               (accessible && input!=g_peerSelfPort) || g_mons[si].isHidden || !local || local==g_peerSelfPort)
                 g_darkTicks=0;
             else if(g_darkTicks<100)g_darkTicks++;
-            if(g_monTotal>1 && g_darkTicks>=2 && !didSwitch && !g_mons[si].isHidden && g_autoHide &&
-               local && local!=g_peerSelfPort && !Disp_Pending()) {
+            if(g_darkTicks>=2 && Disp_Pending() && !Disp_IsClone()) {
+                // A stale legacy file may outlive a partial logon enumeration.
+                Disp_Reconcile();
+                if(!Disp_Pending()) g_hiddenKey[0]=0;
+            }
+            if(g_monTotal>1 && g_darkTicks>=2 && !didSwitch && !Disp_Pending()) {
                 WCHAR dev[64],key[32];
                 wcscpy(dev,g_mons[si].devName);
                 wcscpy(key,g_mons[si].key);
                 releaseMonitor();
-                if(dev[0] && sharedAt(si) && Disp_Hide(dev,key)) {
+                if(!dev[0] || !sharedAt(si) || !peerInput(si,g_peerSelfPort) || !g_autoHide || g_rescan)continue;
+                if(Disp_Clone(dev,key)) {
+                    dbglog("已复制共享屏，保留本机屏幕模式");
                     wcscpy(g_hiddenKey,key);
                     g_hiddenSelfPort=local;
                     scanMonitors();
                     ok=FALSE;
+                } else {
+                    dbglog("复制共享屏失败，Windows 错误 %ld",Disp_LastError());
+                    notice(L"未能复制共享屏，请检查两块屏幕的显示设置。");
+                    g_darkTicks=-12; // do not repeatedly reconfigure an incompatible layout
                 }
             }
         } else {
@@ -1007,14 +1045,13 @@ static void writeDefaultConfig(const WCHAR *path) {
         "; name=   给显示器起个名字，会出现在面板的显示器选择条上\r\n"
         ";         （也可以直接在面板里点「重命名显示器」改）\r\n"
         "; self=   本机接在这块屏的哪一路输入（十六进制）。切到别的输入时，\r\n"
-        ";         程序会把这块屏从桌面摘掉，避免窗口跑到看不见的地方\r\n"
-        ";         留空 = 不自动摘（只切换输入源）\r\n"
-        ";         （不填也行：切过一次之后程序会自己记住本机端口）\r\n"
+        ";         程序会让共享屏复制本机桌面，避免窗口跑到看不见的地方\r\n"
+        ";         留空时会自动识别本机端口\r\n"
         ";\r\n"
-        "; autohide=1  切走后自动摘掉屏幕（默认 1）；0 = 关闭此行为\r\n"
+        "; autohide=1  切走后自动复制桌面（默认 1）；0 = 关闭此行为\r\n"
         "; port=47823  局域网联动端口，需与 Mac 端一致\r\n"
         ";             联动：Mac 切回本机端口前会广播一个 UDP 包，\r\n"
-        ";             本程序收到后把摘掉的屏恢复成原来的样子（含排布）\r\n"
+        ";             本程序收到后恢复原来的扩展布局\r\n"
         ";             收不到就检查 Windows 防火墙有没有放通 UDP 47823\r\n"
         ";\r\n"
         "; 想改端口名（比如把 10 显示成「Windows 主机」）：\r\n"
@@ -1481,7 +1518,9 @@ static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey
     if(!strcmp(verb,"HELLO")) {
         Link_SetPeerIp(fromIp);
         g_peerSelfPort=port;
-        InterlockedExchange(&peerActive,payload && payload[0]=='1');
+        LONG active=payload && payload[0]=='1';
+        LONG old=InterlockedExchange(&peerActive,active);
+        if(old!=active && g_evtWork)SetEvent(g_evtWork);
         if(g_hwnd)PostMessageW(g_hwnd,WM_DONE,0,0);
         return;
     }
@@ -1830,7 +1869,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"输入源与桌面", NULL);
     if (g_monSel>=0 && g_monSel<g_monTotal)
         setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_RENAME_ITEM, 0, L"输入源名称", g_mons[g_monSel].name);
-    setRow(&rows[n],STAB_DISPLAY,SR_SWITCH,SID_HIDE,0,L"切走后挂起共享屏",NULL);
+    setRow(&rows[n],STAB_DISPLAY,SR_SWITCH,SID_HIDE,0,L"切走后自动复制桌面",NULL);
     rows[n++].on=g_autoHide;
 
     setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"自动连接", NULL);
@@ -1889,7 +1928,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.2.0");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.2.1");
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 
@@ -2057,11 +2096,11 @@ static void onSettingsAction(int id, int index) {
         }
         return;
     case SID_HIDE:
-        g_autoHide=!g_autoHide;saveOptions();refreshSettings();return;
+        g_autoHide=!g_autoHide;saveOptions();SetEvent(g_evtWork);refreshSettings();return;
     case SID_LINK:
         stopPairing();
         g_linkOn = !g_linkOn;
-        saveOptions();configureLink();
+        saveOptions();configureLink();SetEvent(g_evtWork);
         refreshSettings();
         break;
 
@@ -2582,6 +2621,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 3 && !_wcsicmp(argv[1], L"--set")) {
         if (loadDdc()) {
+            InitializeCriticalSection(&g_cs);
             scanMonitors();
             restoreSelected();
             if (argc >= 4) g_monSel = (int)wcstoul(argv[3], NULL, 10) - 1;
@@ -2661,10 +2701,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
             }
             if(hidden>=0)wcscpy(g_hiddenKey,g_mons[hidden].key);
         }
-    }
-    if(g_hiddenKey[0]) {
-        int idx=uniqueMonitor(g_hiddenKey);
-        if(idx>=0 && !g_mons[idx].isHidden){Disp_Forget();g_hiddenKey[0]=0;}
     }
     scanMonitors();
     restoreSelected();

@@ -110,7 +110,7 @@ static void paintPanel(Graphics &g) {
     float y=ui.heroY;
     display(g,23,y+19,sub);
     const WCHAR *caption=ui.monCount==1?ui.mons[0].label:L"当前输入";
-    if(ui.recovery && ui.active<0)caption=L"桌面已挂起";
+    if(ui.recovery && ui.active<0)caption=L"桌面已折叠";
     if(ui.focus>=0)caption=L"按回车键切换";
     label(g,caption,RectF(76,y+10,272,19),12,sub);
     label(g,ui.title,RectF(75,y+27,273,31),wcslen(ui.title)>16?16:20,ink,true);

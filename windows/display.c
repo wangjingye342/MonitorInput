@@ -1,13 +1,6 @@
-// display.c — 显示器挂起 / 恢复
-//
-// 思路：
-//   显示器切到别的输入源后，Windows 仍然认为它连着，桌面继续扩展过去，
-//   窗口就跑到看不见的地方了。这里用 SetDisplayConfig 把该输出从
-//   拓扑里摘掉（等于"关掉这块屏"），并把摘之前的完整路径/模式存下来，
-//   之后原样还原——分辨率、位置、旋转、刷新率、主屏关系一个不差。
-//
-// 注意：只把 *活动路径* 交给 SetDisplayConfig，不要把 QDC_ALL_PATHS
-// 返回的一大堆未激活路径一起塞进去，否则容易 ERROR_INVALID_PARAMETER。
+// Automatic folding duplicates the local desktop onto the shared output.
+// The explicit --hide command still removes a path. Never persist a temporary
+// display configuration in the Windows topology database.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -25,17 +18,19 @@ static DISPLAYCONFIG_MODE_INFO *g_origModes = NULL;
 static UINT32 g_nOrigModes = 0;
 
 static BOOL   g_hidden = FALSE;
+static BOOL   g_clone = FALSE;
+static WCHAR  g_cloneSource[64],g_cloneLocal[32];
+typedef struct { WCHAR path[128]; } TargetName;
+static TargetName g_targets[16];
 static WCHAR  g_hiddenName[64] = L"";
 static LONG   g_lastErr = 0;      // 最近一次 SetDisplayConfig 的返回码，便于排查
 
 // ---------------- 快照落盘 ----------------
 //
-// 只在内存里存快照是不够的：程序崩了 / 被任务管理器杀掉 / 用户重启，
-// 那块屏就再也回不来（除非手动去显示设置里重新启用）。
-// 所以挂起成功后把快照写到 exe 同目录，下次启动时自动恢复。
+// 应用前先原子保存扩展布局。重启后按实际桌面判断是否仍需恢复。
 
 typedef struct {
-    char   magic[8];      // "MIHIDE1\0"
+    char   magic[8];      // MIHIDE1 or MICLONE1
     UINT32 nActive;
     UINT32 nMode;
     WCHAR  hiddenName[64];
@@ -46,11 +41,11 @@ static void snapPath(WCHAR *out, int cap) {
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     WCHAR *slash = wcsrchr(exe, L'\\');
     if (slash) slash[1] = 0; else exe[0] = 0;
-    swprintf(out, (size_t)cap, L"%shidden.dat", exe);
+    swprintf(out, (size_t)cap, L"%lshidden.dat", exe);
     out[cap - 1] = 0;
 }
 
-static BOOL saveSnapshotFile(const WCHAR *key) {
+static BOOL saveSnapshotFile(const WCHAR *key,BOOL clone) {
     if (g_nOrigActive == 0 || !g_origModes) return FALSE;
     WCHAR path[MAX_PATH];
     snapPath(path, MAX_PATH);
@@ -62,7 +57,7 @@ static BOOL saveSnapshotFile(const WCHAR *key) {
 
     SNAP_HDR hdr;
     ZeroMemory(&hdr, sizeof(hdr));
-    memcpy(hdr.magic, "MIHIDE1", 7);
+    memcpy(hdr.magic, clone ? "MICLONE1" : "MIHIDE1", 8);
     hdr.nActive = g_nOrigActive;
     hdr.nMode = g_nOrigModes;
     wcsncpy(hdr.hiddenName, g_hiddenName, 63);
@@ -70,10 +65,12 @@ static BOOL saveSnapshotFile(const WCHAR *key) {
     DWORD wr=0,np=g_nOrigActive*sizeof(*g_origActive),nm=g_nOrigModes*sizeof(*g_origModes);
     WCHAR saved[32]={0};
     wcsncpy(saved,key,31);
+    DWORD nt=g_nOrigActive*sizeof(TargetName);
     BOOL ok=WriteFile(h,&hdr,sizeof hdr,&wr,NULL)&&wr==sizeof hdr &&
         WriteFile(h,g_origActive,np,&wr,NULL)&&wr==np &&
         WriteFile(h,g_origModes,nm,&wr,NULL)&&wr==nm &&
-        WriteFile(h,saved,sizeof saved,&wr,NULL)&&wr==sizeof saved && FlushFileBuffers(h);
+        WriteFile(h,saved,sizeof saved,&wr,NULL)&&wr==sizeof saved &&
+        (!clone || (WriteFile(h,g_targets,nt,&wr,NULL) && wr==nt)) && FlushFileBuffers(h);
     CloseHandle(h);
     if(ok && MoveFileExW(temp,path,MOVEFILE_WRITE_THROUGH))return TRUE;
     DeleteFileW(temp);return FALSE;
@@ -84,7 +81,7 @@ void Disp_ReadHiddenKey(WCHAR key[32]) {
     FILE *fp=_wfopen(path,L"rb");
     if(!fp)return;
     SNAP_HDR hdr;
-    if(fread(&hdr,sizeof hdr,1,fp)==1 && !memcmp(hdr.magic,"MIHIDE1",7) &&
+    if(fread(&hdr,sizeof hdr,1,fp)==1 && (!memcmp(hdr.magic,"MIHIDE1",7) || !memcmp(hdr.magic,"MICLONE1",8)) &&
        hdr.nActive<=16 && hdr.nMode<=512 &&
        !fseek(fp,hdr.nActive*sizeof(DISPLAYCONFIG_PATH_INFO)+hdr.nMode*sizeof(DISPLAYCONFIG_MODE_INFO),SEEK_CUR)) {
         WCHAR saved[32]={0};
@@ -101,6 +98,8 @@ static void deleteSnapshotFile(void) {
 
 // 启动时调用：上次没恢复成功就补上
 BOOL Disp_RecoverIfNeeded(void) {
+    Disp_Reconcile();
+    if(Disp_IsClone()) return Disp_Restore();
     WCHAR path[MAX_PATH];
     snapPath(path, MAX_PATH);
 
@@ -113,7 +112,6 @@ BOOL Disp_RecoverIfNeeded(void) {
         memcmp(hdr.magic, "MIHIDE1", 7) != 0 ||
         hdr.nActive == 0 || hdr.nActive > 16 || hdr.nMode == 0 || hdr.nMode > 512) {
         CloseHandle(h);
-        deleteSnapshotFile();
         return FALSE;
     }
 
@@ -126,19 +124,13 @@ BOOL Disp_RecoverIfNeeded(void) {
               ReadFile(h, modes, szMode, &rd, NULL) && rd == szMode;
     CloseHandle(h);
 
-    // 先看看现在是不是真的少了屏。快照里的活动路径数不比现在多，
-    // 说明桌面是齐的——这时候再照快照重放一遍，等于把用户后来手动改过的
-    // 分辨率和排布按老样子覆盖回去。宁可不动。
-    if (ok) {
-        UINT32 curPaths = 0, curModes = 0;
-        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &curPaths, &curModes) == ERROR_SUCCESS &&
-            curPaths >= hdr.nActive) {
-            free(paths); free(modes);
-            deleteSnapshotFile();
-            return FALSE;
-        }
-    }
-
+    // Disp_Reconcile has already retired snapshots of an extended desktop.
+    // Never apply a legacy layout unless exactly one output is absent.
+    DISPLAYCONFIG_PATH_INFO active[16];
+    DISPLAYCONFIG_MODE_INFO current[64];
+    UINT32 np=16,nm=64;
+    if(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&np,active,&nm,current,NULL)!=ERROR_SUCCESS ||
+       np+1!=hdr.nActive) ok=FALSE;
     BOOL done = FALSE;
     if (ok) {
         LONG r = SetDisplayConfig(hdr.nActive, paths, hdr.nMode, modes,
@@ -158,6 +150,8 @@ static void freeSnapshot(void) {
     g_origModes = NULL;
     g_nOrigModes = 0;
     g_nOrigActive = 0;
+    g_clone=FALSE;
+    g_cloneLocal[0]=g_cloneSource[0]=0;
 }
 
 static BOOL queryAll(DISPLAYCONFIG_PATH_INFO **outPaths, UINT32 *outNPath,
@@ -196,6 +190,253 @@ static void gdiNameOf(const DISPLAYCONFIG_PATH_INFO *p, WCHAR *out, int cap) {
 }
 
 static void keyFromTargetPath(const WCHAR *path, WCHAR *out, int cap);
+
+// Use actual path counts, not the buffer size estimate. A clone has two
+// physical targets and one source, so counting active targets isn't enough.
+typedef struct {
+    DISPLAYCONFIG_PATH_INFO paths[16];
+    DISPLAYCONFIG_MODE_INFO modes[64];
+    UINT32 np,nm;
+} Layout;
+
+static BOOL queryActive(Layout *l) {
+    l->np=16;l->nm=64;
+    g_lastErr=QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&l->np,l->paths,&l->nm,l->modes,NULL);
+    return g_lastErr==ERROR_SUCCESS && l->np && l->nm;
+}
+
+static BOOL sameAdapter(LUID a,LUID b) {
+    return a.LowPart==b.LowPart && a.HighPart==b.HighPart;
+}
+
+static BOOL sameSource(const DISPLAYCONFIG_PATH_INFO *a,const DISPLAYCONFIG_PATH_INFO *b) {
+    return a->sourceInfo.id==b->sourceInfo.id &&
+           sameAdapter(a->sourceInfo.adapterId,b->sourceInfo.adapterId);
+}
+
+static UINT32 desktops(const Layout *l) {
+    UINT32 n=0;
+    for(UINT32 i=0;i<l->np;i++) {
+        UINT32 j=0;
+        while(j<i && !sameSource(&l->paths[i],&l->paths[j])) j++;
+        if(j==i)n++;
+    }
+    return n;
+}
+
+static BOOL targetName(const DISPLAYCONFIG_PATH_INFO *p,TargetName *t) {
+    DISPLAYCONFIG_TARGET_DEVICE_NAME info={0};
+    info.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    info.header.size=sizeof info;
+    info.header.adapterId=p->targetInfo.adapterId;
+    info.header.id=p->targetInfo.id;
+    if(DisplayConfigGetDeviceInfo(&info.header)!=ERROR_SUCCESS || !info.monitorDevicePath[0])return FALSE;
+    memcpy(t->path,info.monitorDevicePath,sizeof t->path);
+    t->path[127]=0;
+    return TRUE;
+}
+
+static DISPLAYCONFIG_SOURCE_MODE *sourceMode(Layout *l,UINT32 i) {
+    UINT32 idx=l->paths[i].sourceInfo.modeInfoIdx;
+    if(idx>=l->nm || l->modes[idx].infoType!=DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)return NULL;
+    return &l->modes[idx].sourceMode;
+}
+
+BOOL Disp_IsClone(void) {return g_clone;}
+
+BOOL Disp_CloneLocal(const WCHAR *gdiName,WCHAR key[32]) {
+    if(!g_clone || !*g_cloneSource || !*g_cloneLocal || _wcsicmp(gdiName,g_cloneSource))return FALSE;
+    wcscpy(key,g_cloneLocal);
+    return TRUE;
+}
+
+// Match actual physical connectors before using a saved layout. The OS can
+// reassign GDI names and adapter LUIDs during a reboot.
+static int matchTargets(const Layout *l,const TargetName *targets,UINT32 count,int *map) {
+    if(l->np!=count)return FALSE;
+    for(UINT32 i=0;i<count;i++)map[i]=-1;
+    for(UINT32 j=0;j<count;j++) {
+        TargetName t;
+        if(!targetName(&l->paths[j],&t))return FALSE;
+        UINT32 i=0;
+        while(i<count && _wcsicmp(t.path,targets[i].path))i++;
+        if(i==count || map[i]!=-1)return FALSE;
+        map[i]=(int)j;
+    }
+    return TRUE;
+}
+
+void Disp_Reconcile(void) {
+    WCHAR path[MAX_PATH];snapPath(path,MAX_PATH);
+    FILE *file=_wfopen(path,L"rb");
+    if(!file)return;
+    SNAP_HDR hdr;
+    if(fread(&hdr,sizeof hdr,1,file)!=1 || hdr.nActive<2 || hdr.nActive>16 ||
+       !hdr.nMode || hdr.nMode>512) {fclose(file);return;}
+    Layout current;
+    if(!queryActive(&current)) {fclose(file);return;}
+    if(!memcmp(hdr.magic,"MIHIDE1",7)) {
+        fclose(file);
+        // v1.6 did not append a model key. Windows has already restored all
+        // independent desktops, so the old DISPLAY number must not be reused.
+        if(desktops(&current)>=hdr.nActive)Disp_Forget();
+        return;
+    }
+    if(memcmp(hdr.magic,"MICLONE1",8) || hdr.nMode>64) {fclose(file);return;}
+    Layout orig={.np=hdr.nActive,.nm=hdr.nMode};
+    TargetName names[16];
+    WCHAR shared[32];
+    BOOL ok=fread(orig.paths,sizeof *orig.paths,orig.np,file)==orig.np &&
+        fread(orig.modes,sizeof *orig.modes,orig.nm,file)==orig.nm &&
+        fread(shared,sizeof shared,1,file)==1 && shared[7]==0 && wcslen(shared)==7 &&
+        fread(names,sizeof *names,orig.np,file)==orig.np;
+    fclose(file);
+    if(!ok || desktops(&orig)!=orig.np)return;
+    int map[16];
+    for(UINT32 i=0;i<orig.np;i++)names[i].path[127]=0;
+    if(!matchTargets(&current,names,orig.np,map))return;
+    if(desktops(&current)==orig.np) {
+        // Cold boot or an explicit change to Extend. Respect current modes.
+        Disp_Forget();return;
+    }
+    if(desktops(&current)+1!=orig.np)return;
+    int sharedIdx=-1,donor=-1;
+    for(UINT32 i=0;i<orig.np;i++) {
+        WCHAR key[32];keyFromTargetPath(names[i].path,key,32);
+        if(!_wcsicmp(shared,key)) {
+            if(sharedIdx>=0)return;
+            sharedIdx=i;
+        }
+    }
+    if(sharedIdx<0)return;
+    for(UINT32 i=0;i<orig.np;i++) {
+        if((int)i!=sharedIdx && sameSource(&current.paths[map[i]],&current.paths[map[sharedIdx]]))
+            donor=i;
+    }
+    if(donor<0)return;
+    // Rebind adapter IDs by physical device path. Never reuse an old connector
+    // index when the display moved to another socket.
+    for(UINT32 i=0;i<orig.np;i++) {
+        DISPLAYCONFIG_PATH_INFO *p=&orig.paths[i],*now=&current.paths[map[i]];
+        UINT32 src=p->sourceInfo.modeInfoIdx,dst=p->targetInfo.modeInfoIdx;
+        if(!sourceMode(&orig,i) || dst>=orig.nm || p->targetInfo.id!=now->targetInfo.id ||
+           orig.modes[dst].infoType!=DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)return;
+        p->sourceInfo.adapterId=orig.modes[src].adapterId=now->sourceInfo.adapterId;
+        p->targetInfo.adapterId=orig.modes[dst].adapterId=now->targetInfo.adapterId;
+    }
+    DISPLAYCONFIG_MODE_INFO *m=malloc(orig.nm*sizeof(*m));
+    if(!m)return;
+    memcpy(m,orig.modes,orig.nm*sizeof(*m));
+    freeSnapshot();
+    g_origModes=m;g_nOrigModes=orig.nm;g_nOrigActive=orig.np;
+    memcpy(g_origActive,orig.paths,orig.np*sizeof(*orig.paths));
+    memcpy(g_targets,names,orig.np*sizeof(*names));
+    gdiNameOf(&current.paths[map[donor]],g_cloneSource,64);
+    keyFromTargetPath(names[donor].path,g_cloneLocal,32);
+    g_hidden=g_clone=TRUE;
+}
+
+static BOOL restoreClone(void) {
+    // Recheck the live layout, including the connected targets, immediately
+    // before changing it. Do not blindly replay a snapshot after hotplug.
+    Layout current;
+    int map[16];
+    if(!queryActive(&current) || !matchTargets(&current,g_targets,g_nOrigActive,map))return FALSE;
+    if(desktops(&current)==g_nOrigActive) {Disp_Forget();return TRUE;}
+    if(desktops(&current)+1!=g_nOrigActive)return FALSE;
+    WCHAR key[32]=L"";
+    Disp_ReadHiddenKey(key);
+    int shared=-1,local=-1;
+    for(UINT32 i=0;i<g_nOrigActive;i++) {
+        WCHAR k[32];keyFromTargetPath(g_targets[i].path,k,32);
+        if(!_wcsicmp(key,k))shared=map[i];
+        if(!_wcsicmp(g_cloneLocal,k))local=map[i];
+    }
+    if(shared<0 || local<0 || !sameSource(&current.paths[shared],&current.paths[local]))return FALSE;
+    const DWORD use=SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+    g_lastErr=SetDisplayConfig(g_nOrigActive,g_origActive,g_nOrigModes,g_origModes,use|SDC_VALIDATE);
+    if(!g_lastErr)g_lastErr=SetDisplayConfig(g_nOrigActive,g_origActive,g_nOrigModes,g_origModes,use|SDC_APPLY);
+    if(g_lastErr)return FALSE;
+    if(!queryActive(&current) || !matchTargets(&current,g_targets,g_nOrigActive,map) ||
+       desktops(&current)!=g_nOrigActive)return FALSE;
+    Disp_Forget();
+    return TRUE;
+}
+
+BOOL Disp_Clone(const WCHAR *gdiName,const WCHAR *key) {
+    Layout l;
+    if(Disp_Pending() || !gdiName || !*gdiName || !key || wcslen(key)!=7 || !queryActive(&l))return FALSE;
+    g_lastErr=ERROR_NOT_SUPPORTED;
+    if(l.np<2 || desktops(&l)!=l.np)return FALSE;
+    int shared=-1,local=-1;
+    for(UINT32 i=0;i<l.np;i++) {
+        DISPLAYCONFIG_SOURCE_MODE *mode=sourceMode(&l,i);
+        WCHAR actual[32],name[64];
+        if(!mode || !targetName(&l.paths[i],&g_targets[i]) ||
+           l.paths[i].targetInfo.modeInfoIdx>=l.nm ||
+           l.modes[l.paths[i].targetInfo.modeInfoIdx].infoType!=DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+            return FALSE;
+        keyFromTargetPath(g_targets[i].path,actual,32);
+        if(!_wcsicmp(actual,key)) {
+            gdiNameOf(&l.paths[i],name,64);
+            if(shared!=-1 || _wcsicmp(name,gdiName))return FALSE;
+            shared=(int)i;
+        } else if(!mode->position.x && !mode->position.y)local=(int)i;
+    }
+    if(shared<0)return FALSE;
+    if(local<0 && l.np==2)local=1-shared;
+    if(local<0 || !sameAdapter(l.paths[local].sourceInfo.adapterId,l.paths[shared].sourceInfo.adapterId))return FALSE;
+    const DWORD use=SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+    g_lastErr=SetDisplayConfig(l.np,l.paths,l.nm,l.modes,use|SDC_VALIDATE);
+    if(g_lastErr)return FALSE;
+    Layout proposal=l;
+    sourceMode(&proposal,local)->position=(POINTL){0,0};
+    proposal.paths[shared].sourceInfo=proposal.paths[local].sourceInfo;
+    // Give the independent screen priority. Keep every existing source mode.
+    if(local>shared) {
+        DISPLAYCONFIG_PATH_INFO temp=proposal.paths[shared];
+        proposal.paths[shared]=proposal.paths[local];proposal.paths[local]=temp;
+    }
+    DISPLAYCONFIG_PATH_TARGET_INFO *to=&proposal.paths[local>shared?local:shared].targetInfo;
+    to->scaling=DISPLAYCONFIG_SCALING_PREFERRED;
+    g_lastErr=SetDisplayConfig(l.np,proposal.paths,l.nm,proposal.modes,use|SDC_VALIDATE);
+    if(g_lastErr) {
+        // Allow selection of a timing for the shared sink only.
+        to->modeInfoIdx=DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        g_lastErr=SetDisplayConfig(l.np,proposal.paths,l.nm,proposal.modes,use|SDC_VALIDATE);
+    }
+    if(g_lastErr)return FALSE;
+    freeSnapshot();
+    g_origModes=malloc(l.nm*sizeof *g_origModes);
+    if(!g_origModes){g_lastErr=ERROR_OUTOFMEMORY;return FALSE;}
+    memcpy(g_origModes,l.modes,l.nm*sizeof *g_origModes);
+    memcpy(g_origActive,l.paths,l.np*sizeof *g_origActive);
+    g_nOrigActive=l.np;g_nOrigModes=l.nm;
+    wcsncpy(g_hiddenName,gdiName,63);
+    if(!saveSnapshotFile(key,TRUE)) {
+        g_lastErr=GetLastError();freeSnapshot();return FALSE;
+    }
+    g_lastErr=SetDisplayConfig(l.np,proposal.paths,l.nm,proposal.modes,use|SDC_APPLY);
+    if(g_lastErr) {Disp_Forget();return FALSE;}
+    Layout actual;
+    int map[16];
+    if(queryActive(&actual) && matchTargets(&actual,g_targets,l.np,map)) {
+        if(!sameSource(&actual.paths[map[shared]],&actual.paths[map[local]])) {
+            if(desktops(&actual)==l.np)Disp_Forget();
+            g_lastErr=ERROR_BAD_CONFIGURATION;
+            return FALSE;
+        }
+        gdiNameOf(&actual.paths[map[local]],g_cloneSource,64);
+    } else {
+        // Keep recovery data if a hotplug interrupts verification.
+        g_lastErr=ERROR_RETRY;
+        return FALSE;
+    }
+    keyFromTargetPath(g_targets[local].path,g_cloneLocal,32);
+    g_hidden=g_clone=TRUE;
+    return TRUE;
+}
+
 BOOL Disp_Hide(const WCHAR *gdiName,const WCHAR *key) {
     if(Disp_Pending())return FALSE;
     if (!gdiName || !gdiName[0]) return FALSE;
@@ -294,7 +535,7 @@ BOOL Disp_Hide(const WCHAR *gdiName,const WCHAR *key) {
     // 先按"完全照我给的来"提交。带 SDC_ALLOW_CHANGES 时 Windows 可能自作主张
     // 换掉剩下的屏的分辨率（实测会把 3840x1620 打回 2560x1080），所以能用就不带。
     wcsncpy(g_hiddenName,gdiName,63);
-    if(!saveSnapshotFile(key)){
+    if(!saveSnapshotFile(key,FALSE)){
         free(shifted); free(paths);free(modes);freeSnapshot();return FALSE;
     }
     LONG r = SetDisplayConfig(nKeep, keep, nMode, callModes,
@@ -318,6 +559,7 @@ BOOL Disp_Hide(const WCHAR *gdiName,const WCHAR *key) {
 }
 
 BOOL Disp_Restore(void) {
+    if(g_clone) return restoreClone();
     if (!g_hidden || g_nOrigActive == 0 || !g_origModes) return FALSE;
 
     LONG r = SetDisplayConfig(g_nOrigActive, g_origActive, g_nOrigModes, g_origModes,

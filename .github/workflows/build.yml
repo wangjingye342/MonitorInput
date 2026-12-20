@@ -119,6 +119,8 @@ jobs:
           echo "GCC_DIR=$(cygpath -w /ucrt64/bin)" >> "$GITHUB_ENV"
           gcc -O2 tests/pair.c shared/pair.c shared/wire.c shared/monocypher/monocypher.c -lbcrypt -o pair-test.exe
           ./pair-test.exe
+          gcc -O2 tests/display.c -o display-test.exe -luser32
+          ./display-test.exe
           gcc tests/wire.c shared/wire.c -lbcrypt -o wire-test.exe
       - name: Check Windows HMAC compatibility
         shell: pwsh

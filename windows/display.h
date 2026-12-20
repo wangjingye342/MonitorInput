@@ -1,6 +1,12 @@
-// display.h — 显示器挂起 / 恢复（Windows 显示拓扑）
+// display.h — 显示器复制、挂起与恢复（Windows 显示拓扑）
 #pragma once
 #include <windows.h>
+
+// 自动联动时临时复制本机屏幕。仅在实际布局仍为应用创建的复制时恢复。
+BOOL Disp_Clone(const WCHAR *gdiName,const WCHAR *key);
+BOOL Disp_IsClone(void);
+void Disp_Reconcile(void);
+BOOL Disp_CloneLocal(const WCHAR *gdiName,WCHAR key[32]);
 
 // 把指定 GDI 输出（如 L"\\\\.\\DISPLAY11"）从桌面拓扑里摘掉，
 // 同时把当前完整拓扑存进快照，供 Disp_Restore 原样还原。
@@ -17,7 +23,7 @@ BOOL Disp_Pending(void);      // 内存或磁盘上有待恢复的快照
 // 丢掉快照（不恢复）
 void Disp_Forget(void);
 
-// 启动时调用：如果上次挂起后没恢复（程序崩溃/被强杀），这里补上
+// 收到恢复请求时读取磁盘上的快照
 BOOL Disp_RecoverIfNeeded(void);
 
 // 挂起的是哪台（GDI 名），供 UI 显示
