@@ -178,7 +178,9 @@ bool render(Tick now,float opacity) {
         paint(g,current,animate?(now-current.started)%900*.4f-90.f:-90.f);
     }
     HDC mem=CreateCompatibleDC(nullptr);
+    if(!mem){DeleteObject(bitmap);return false;}
     HGDIOBJ old=SelectObject(mem,bitmap);
+    if(!old){DeleteDC(mem);DeleteObject(bitmap);return false;}
     POINT src={},pos=location(work,size,(int)roundf((margin+6*(1-opacity))*scale));
     BLENDFUNCTION blend={AC_SRC_OVER,0,(BYTE)(opacity*255),AC_SRC_ALPHA};
     BOOL ok=UpdateLayeredWindow(pill,nullptr,&pos,&size,mem,&src,0,&blend,ULW_ALPHA);
@@ -221,7 +223,13 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
     case WM_NCHITTEST:return HTTRANSPARENT;
     case WM_TIMER:if(wp==1 && hwnd==pill)frame();return 0;
-    case WM_DISPLAYCHANGE:hide();return 0;
+    case WM_DISPLAYCHANGE:
+        // Invalidate the anchor. A subsequent progress event, even for the
+        // same transfer, chooses a monitor again after display hotplug.
+        current={};
+        hide();
+        return 0;
+    case WM_NCDESTROY:if(hwnd==pill)pill=nullptr;break;
     }
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
@@ -271,7 +279,7 @@ void ClipHud_Dispatch() {
     bool fresh=current.token!=next.token;
     current=next;
     if(current.silent()){hide();return;}
-    if((fresh || !pill || !appeared) && !place()){hide();return;}
+    if((fresh || !pill) && !place()){current={};hide();return;}
     frame();
 }
 

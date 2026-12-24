@@ -22,7 +22,7 @@ stubs = r'''
 static char stored[3][33], ip[16]="192.0.2.1";
 static DWORD limit;
 static int online, enabled, changed, choice, listenerReady, registered;
-static int cleanupCount;
+static int cleanupCount,hudResetCount;
 static uint64_t sequence=123;
 
 // Only clipboard preferences survive a simulated restart. The current
@@ -62,7 +62,7 @@ unsigned char *ImageClip_ReadAny(uint64_t s,size_t m,int e,int *kind,size_t *n){
 int ImageClip_WriteAny(uint64_t s,int kind,const unsigned char *p,size_t n){assert(0);return 0;}
 int mi_clip_status(void){return enabled ? MI_CLIP_READY : MI_CLIP_OFF;}
 void mi_clip_disable(void){enabled=0;}
-void ClipHud_Reset(void){assert(!enabled);}
+void ClipHud_Reset(void){assert(!enabled);hudResetCount++;}
 void mi_clip_changed(uint64_t s){assert(enabled && s==sequence);changed++;}
 void mi_clip_configure_content(const char *code,const char *peer,int port,int mb,int mask,
                                MIClipSequence seq,MIClipReadAny read,MIClipWriteAny write){
@@ -144,7 +144,8 @@ int main(void){
     assert(enabled==all && changed==1);
     sequence++;clipChanged();assert(changed==2);
 
-    choice=2;click(SID_CLIP_LIMIT);assert(limit==50);
+    int before=hudResetCount;
+    choice=2;click(SID_CLIP_LIMIT);assert(limit==50 && hudResetCount==before+1 && enabled==all);
     choice=1;click(SID_CLIP_LIMIT);assert(limit==30);
     choice=0;click(SID_CLIP_LIMIT);assert(limit==10);
     choice=-1;click(SID_CLIP_LIMIT);assert(limit==10);

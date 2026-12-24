@@ -143,17 +143,31 @@ UINT big32(const BYTE *p) {
 // WIC tolerates some damaged PNGs. Check each PNG chunk's CRC before
 // accepting it so a bad transfer never replaces a valid local clipboard.
 UINT chunkCRC(const BYTE *p,size_t count) {
+    // Slicing-by-eight evaluates eight independent table lookups per word.
+    // CRC32 instructions on x86 use a different polynomial than PNG.
     static const auto table=[] {
-        std::array<UINT,256> values{};
+        std::array<std::array<UINT,256>,8> values{};
         for(UINT i=0;i<256;i++) {
             UINT v=i;
-            for(int j=0;j<8;j++)v=(v>>1)^((v&1)?0xedb88320u:0u);
-            values[i]=v;
+            for(auto &part:values) {
+                for(int j=0;j<8;j++)v=(v>>1)^((v&1)?0xedb88320u:0u);
+                part[i]=v;
+            }
         }
         return values;
     }();
     UINT crc=~0u;
-    while(count--)crc=(crc>>8)^table[(crc^*p++)&255];
+    while(count>=8) {
+        UINT first;
+        memcpy(&first,p,4); // little-endian, input can be unaligned
+        first^=crc;
+        crc=table[7][first&255]^table[6][(first>>8)&255]^
+            table[5][(first>>16)&255]^table[4][first>>24]^
+            table[3][p[4]]^table[2][p[5]]^table[1][p[6]]^table[0][p[7]];
+        p+=8;
+        count-=8;
+    }
+    while(count--)crc=(crc>>8)^table[0][(crc^*p++)&255];
     return ~crc;
 }
 

@@ -56,6 +56,15 @@ struct ClipboardTests {
             precondition(bitmap.pixelsWide == 5 && bitmap.pixelsHigh == 3 && bitmap.hasAlpha)
         }
 
+        // Raw 3x2 RGBA with two IDAT chunks and an ancillary tEXt chunk.
+        // Identical compressed bytes prove that neither direction recompresses.
+        let annotated = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAGHRFWHRzb3VyY2UAcHJpdmF0ZS10ZXN0LXRleHThcNZIAAAACElEQVR4AQEaAOX/AOqLb6kAAAAdSURBVP88AP8AAP9/AAAAAAD/PAD/AAD/fwAAAABwWgdxuwJfYgAAAABJRU5ErkJggg==")!
+        let stripped = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAACElEQVR4AQEaAOX/AOqLb6kAAAAdSURBVP88AP8AAP9/AAAAAAD/PAD/AAD/fwAAAABwWgdxuwJfYgAAAABJRU5ErkJggg==")!
+        guard case .send(let clean) = ImageClipboard.outgoing(annotated, limit: limit),
+              clean == stripped, let received = ImageClipboard.incoming(annotated),
+              received.png == stripped, NSBitmapImageRep(data: received.tiff)?.hasAlpha == true
+        else { fatalError("Screenshot metadata or compressed pixels changed unexpectedly") }
+
         // Never use the general pasteboard, even on CI.
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }

@@ -14,6 +14,7 @@ KEY = b"A0123456789BCDEF0123"
 (OFF, READY, SENT, RECEIVED, LIMIT, UNREACHABLE, PORT, SKIPPED, RECOVERED, REPLACED,
  SENT_TEXT, RECEIVED_TEXT, SENT_FILES, RECEIVED_FILES, UNSUPPORTED, DECLINED) = range(16)
 IMAGE, TEXT, FILES = 1, 2, 4
+PREPARING, SENDING, RECEIVING, APPLYING, WAITING, DONE, HIDE = range(1, 8)
 
 
 def fixture(color, large=False):
@@ -38,6 +39,20 @@ def peer(lib, port, pipe):
     item_type = IMAGE
     api.mi_clip_committed.argtypes = [C.c_uint64]
     api.mi_clip_committed.restype = None
+    events = []
+    api.mi_clip_last_activity.restype = C.c_uint64
+    api.mi_clip_preparing.argtypes = [C.c_uint64, C.c_int]
+    api.mi_clip_preparing.restype = None
+
+    @C.CFUNCTYPE(None, C.c_uint64, C.c_int, C.c_int, C.c_int, C.c_int)
+    def observe(token, phase, kind, percent, result):
+        # A callback must not be invoked under the transport mutex.
+        watermark = api.mi_clip_last_activity()
+        events.append((token, phase, kind, percent, result, watermark))
+
+    api.mi_clip_observe.argtypes = [type(observe)]
+    api.mi_clip_observe.restype = None
+    api.mi_clip_observe(observe)
 
     @C.CFUNCTYPE(C.c_int, C.c_uint64, C.c_uint64)
     def replacement(previous, current):
@@ -61,6 +76,7 @@ def peer(lib, port, pipe):
             return None
         data = image
         kind[0] = item_type
+        api.mi_clip_preparing(expected, item_type)
         length[0] = len(data)
         return api.test_copy(data, len(data)) if len(data) <= limit else None
 
@@ -116,6 +132,10 @@ def peer(lib, port, pipe):
             resume.set()
         elif cmd == "matches":
             value = image == (fixture(*args) if args else None)
+        elif cmd == "events":
+            value = events.copy()
+            if args:
+                events.clear()
         elif cmd == "state":
             value = (api.mi_clip_status(), writes, reads, writing.is_set())
         elif cmd == "stop":
@@ -405,6 +425,71 @@ def test_items():
     assert b("state")[1] == before
 
 
+def test_progress():
+    # Slow the socket and then hold the receiver's native commit. Neither
+    # computer is allowed to announce success until publication succeeds.
+    a("disable")
+    b("disable")
+    b.enable(a, kinds=7)
+    a("events", True)
+    b("events", True)
+
+    def exactly(sock, n):
+        data = bytearray()
+        while len(data) < n:
+            chunk = sock.recv(n - len(data))
+            assert chunk
+            data.extend(chunk)
+        return data
+
+    b("hold")
+    batch = files([("progress.bin", bytes(range(256))*4096)])
+    with reserve() as relay:
+        relay.listen()
+        relay.settimeout(5)
+        a("enable", relay.getsockname()[1], 30, KEY, 7)
+        a("raw", FILES, batch)
+        with relay.accept()[0] as client, socket.create_connection((HOST, b.port), timeout=4) as server:
+            client.settimeout(4)
+            server.sendall(exactly(client, 48))
+            client.sendall(exactly(server, 41))
+            data = exactly(client, 16 + len(batch))
+            server.sendall(data[:16+131072])
+            time.sleep(.12)
+            server.sendall(data[16+131072:16+524288])
+            time.sleep(.12)
+            server.sendall(data[16+524288:])
+            wait(lambda: b("state")[3])
+            assert a("events")[-1][1] == WAITING
+            assert b("events")[-1][1] == APPLYING
+            b("release")
+            ack = exactly(server, 17)
+            assert b("events")[-1][1:5] == (DONE, FILES, -1, RECEIVED_FILES)
+            assert a("events")[-1][1] == WAITING
+            client.sendall(ack)
+            wait(lambda: a("events")[-1][1] == DONE)
+    assert a("events")[-1][4] == SENT_FILES and b("same", FILES, batch)
+    for device, order in [(a, [PREPARING, SENDING, WAITING, DONE]), (b, [RECEIVING, APPLYING, DONE])]:
+        events = device("events", True)
+        assert list(dict.fromkeys(e[1] for e in events)) == order, events
+        assert len({e[0] for e in events}) == 1
+        assert all(e[0] == e[5] and e[2] == FILES for e in events)
+        measured = [e[3] for e in events if e[3] >= 0]
+        assert measured and measured == sorted(set(measured)) and measured[-1] <= 100
+        if device == b:
+            assert any(0 < p < 100 for p in measured)
+    # No activity when a local clipboard event carries no supported item.
+    a("copy")
+    time.sleep(.1)
+    assert a("events") == []
+    a.enable(b, kinds=7)
+    b.enable(a, kinds=IMAGE)
+    a("raw", TEXT, b"declined")
+    wait(lambda: a("state")[0] == DECLINED)
+    wait(lambda: any(e[4] == DECLINED for e in a("events")))
+    assert b("events") == []
+
+
 if __name__ == "__main__":
     mp.set_start_method("spawn")
     check_identity()
@@ -415,7 +500,8 @@ if __name__ == "__main__":
         verify_transport()
         test_competing_writer()
         test_items()
+        test_progress()
     finally:
         a.stop()
         b.stop()
-    print("Bidirectional text, file and image transport, type consent, identity, limits, echo, reconnect and stale write tests passed.")
+    print("Activity sequencing, real byte progress, bidirectional text, file and image transport, type consent, identity, limits, echo, reconnect and stale write tests passed.")

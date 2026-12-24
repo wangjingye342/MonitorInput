@@ -2399,6 +2399,8 @@ static void onSettingsAction(int id, int index) {
         int selected=clipLimitMB==10?0:clipLimitMB==50?2:1;
         int choice=PickBox(g_hwnd,L"单次大小上限（图片与文件）",choices,3,selected);
         if(choice<0 || choice>=3 || choice==selected)return;
+        // A new limit cancels the transport. Retire its pending UI events too.
+        pauseClipboard();
         clipLimitMB=limits[choice];
         saveOptions();
         clipTick();

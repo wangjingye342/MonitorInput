@@ -140,6 +140,59 @@ static void check(const BYTE *p,size_t n,const BYTE *want) {
     assert(!memcmp(image.pixels.get(),want,sizeof pixels));
 }
 
+static void testCompressedPixels(const BYTE *png,size_t n) {
+    using namespace fake;
+    assert(chunkCRC(reinterpret_cast<const BYTE *>("123456789"),9)==0xcbf43926u);
+    // Split an IDAT chunk in two. A round trip preserving that exact split
+    // proves the compressed pixels weren't recomputed by the PNG encoder.
+    std::vector<BYTE> clean(png,png+33);
+    auto word=[&](UINT value) {
+        for(int shift=24;shift>=0;shift-=8)clean.push_back(BYTE(value>>shift));
+    };
+    auto chunk=[&](const BYTE *bytes,UINT count) {
+        word(count);
+        size_t start=clean.size();
+        clean.insert(clean.end(),{'I','D','A','T'});
+        clean.insert(clean.end(),bytes,bytes+count);
+        word(chunkCRC(clean.data()+start,count+4));
+    };
+    bool split=false;
+    for(size_t pos=33;pos+12<=n;) {
+        UINT len=big32(png+pos);
+        assert(len<=n-pos-12);
+        const BYTE *type=png+pos+4;
+        if(!memcmp(type,"IDAT",4)) {
+            if(!split && len>1) {
+                chunk(type+4,len/2);chunk(type+4+len/2,len-len/2);
+                split=true;
+            } else chunk(type+4,len);
+        } else if(!memcmp(type,"IEND",4))clean.insert(clean.end(),png+pos,png+pos+12);
+        pos+=12+len;
+    }
+    assert(split);
+    std::vector<BYTE> withText={0,0,0,8,'t','E','X','t','k',0,'s','e','c','r','e','t'};
+    UINT crc=chunkCRC(withText.data()+4,12);
+    for(int shift=24;shift>=0;shift-=8)withText.push_back(BYTE(crc>>shift));
+    withText.insert(withText.begin(),clean.begin(),clean.begin()+33);
+    withText.insert(withText.end(),clean.begin()+33,clean.end());
+    withText.insert(withText.end(),8,0xae); // bytes outside IEND
+    put(reg(L"PNG"),withText.data(),withText.size());
+    size_t len;
+    auto sent=readPNG(true,clean.size(),&len);
+    assert(len==clean.size() && !memcmp(sent.get(),clean.data(),len));
+    check(sent.get(),len,pixels);
+    assert(ImageClip_Write(sequence,withText.data(),withText.size()));
+    auto published=content.at(reg(L"PNG"));
+    assert(GlobalSize(published)>=len && !memcmp(GlobalLock(published),clean.data(),len));
+    GlobalUnlock(published);
+    reset();
+    withText[43]^=1; // a corrupt ancillary chunk must also be rejected
+    put(reg(L"PNG"),withText.data(),withText.size());
+    readPNG(false);
+    assert(!ImageClip_Write(sequence,withText.data(),withText.size()));
+    reset();
+}
+
 static constexpr int all=MI_CLIP_IMAGE|MI_CLIP_TEXT|MI_CLIP_FILES;
 static Bytes readAny(int expectedKind,size_t expectedSize,int mask=all,size_t limit=2*1024*1024) {
     int kind=-1;
@@ -396,9 +449,9 @@ int main() {
     readPNG(false,1024,&over);assert(over==1025);
     reset();h.biHeight=2;h.biClrUsed=UINT_MAX;memcpy(dib,&h,sizeof h);
     put(CF_DIB,dib,sizeof dib);readPNG(false);
-    reset();png.get()[16]=0x7f;put(reg(L"PNG"),png.get(),n);
+    reset();testCompressedPixels(png.get(),n);png.get()[16]=0x7f;put(reg(L"PNG"),png.get(),n);
     readPNG(false,1024,&over);assert(over==1025);
-    assert(!ImageClip_Write(sequence,png.get(),n) && empties==2);
+    assert(!ImageClip_Write(sequence,png.get(),n) && empties==3);
     reset();testText();testFiles();
     reset();ImageClip_Close();assert(!listening && !opened && !checkReplacement);
     puts("Synthetic PNG, DIB, text and files, privacy, commit races, cache cleanup and limits passed.");

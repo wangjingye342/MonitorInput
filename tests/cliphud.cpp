@@ -36,6 +36,18 @@ int main(){
     assert(!messages.accept(received));
     received.token=8;
     assert(messages.accept(received));
+    // A burst of progress must not restart the appearance animation.
+    for(int percentage=1;percentage<=100;percentage++) {
+        received.percent=percentage;
+        received.started=received.updated=150+percentage;
+        assert(messages.accept(received));
+        assert(messages.latest.started==150 && messages.latest.due()==200);
+        assert(messages.latest.percent==percentage && width(messages.latest)==180);
+    }
+    current=messages.latest;
+    appeared=230;
+    proc(nullptr,WM_DISPLAYCHANGE,0,0);
+    assert(!current.token && !appeared);
     ClipHud_Shutdown();
     assert(!observer);
 

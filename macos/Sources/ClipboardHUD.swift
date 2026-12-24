@@ -67,7 +67,10 @@ final class ClipboardPill: NSView {
         ]
         let title = item.message as NSString
         let label = title.size(withAttributes: attrs)
-        let group = ceil(label.width) + 25
+        // Reserve the same digit field for 0%, 10% and 100% so neither
+        // the icon nor the left side of the label jumps during a transfer.
+        let reserved = ("正在发送图片 100%" as NSString).size(withAttributes: attrs).width
+        let group = ceil(item.percent < 0 ? label.width : reserved) + 25
         let width = min(bounds.width, max(150, group + 34))
         let frame = NSRect(x: bounds.midX - width / 2, y: 0, width: width, height: bounds.height)
         let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.95
@@ -161,7 +164,7 @@ final class ClipboardHUD {
         // No overlay for a fast text copy. Ignore brief image preparation
         // events too, e.g. when an echo is discarded by the worker.
         let text = kind == Int32(MI_CLIP_TEXT)
-        let wait = firstEvent + (text ? 0.35 : 0.055) - now
+        let wait = firstEvent + (text ? 0.35 : 0.05) - now
         if wait > 0 {
             if text && notice.icon == .success { return }
             if notice.icon == .progress {
