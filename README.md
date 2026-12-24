@@ -82,7 +82,7 @@ v2.5.1 起，屏幕下方中央会短暂显示同步进度。进度提示不抢�
 - **接收端**　“正在接收”显示收到的字节比例。随后程序会验证数据并写入剪贴板，看到绿色勾和“图片可粘贴”就可以粘贴。快速传输可能只来得及显示结果。
 - **速度**　普通静态 PNG 通过完整解码检查后直接复用压缩像素，去除附带的文字和来源信息。特殊色彩配置、方向或透明度等需要转换时，仍按原方式处理。网络和接收端应用的速度也会影响等待时间。
 
-[Windows 提示样式](docs/v251-clipboard-windows.png) · [Mac 提示样式](docs/v251-clipboard-mac.png)
+[Windows 进度提示](docs/v251-clipboard-windows.png) · [Mac 进度提示](docs/v251-clipboard-mac.png) · [Windows 文件确认](docs/v260-confirm-windows.png) · [Mac 文件确认](docs/v260-confirm-mac.png)
 
 ### 显示“已接收图片”却粘贴不出
 
