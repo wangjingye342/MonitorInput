@@ -22,7 +22,7 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "2.4.1"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "2.4.2"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -1873,6 +1873,8 @@ static const WCHAR *imageStatus(BOOL ready) {
     case MI_CLIP_READY:       return L"等待复制图片";
     case MI_CLIP_SENT:        return L"已发送图片";
     case MI_CLIP_RECEIVED:    return L"已接收图片";
+    case MI_CLIP_RECOVERED:   return L"已恢复为可粘贴的图片";
+    case MI_CLIP_REPLACED:    return L"接收后剪贴板已被替换";
     case MI_CLIP_LIMIT:       return L"超出大小上限";
     case MI_CLIP_UNREACHABLE: return L"请检查对端是否开启图片同步";
     case MI_CLIP_PORT:        return L"同步端口不可用";
@@ -2137,7 +2139,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.4.1");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.4.2");
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 

@@ -627,9 +627,12 @@ enum ClipboardSync {
         if !Store.linkEnabled { return "请先启用局域网联动" }
         if !enabled { return canEnable ? "已关闭" : "请先连接另一台电脑" }
         guard Link.online else { return "等待对端上线" }
+        if clipboard?.readFailed == true { return "无法读取图片，请重新复制" }
         switch Int(mi_clip_status()) {
         case Int(MI_CLIP_SENT): return "已发送图片"
         case Int(MI_CLIP_RECEIVED): return "已接收图片"
+        case Int(MI_CLIP_RECOVERED): return "已恢复为可粘贴的图片"
+        case Int(MI_CLIP_REPLACED): return "接收后剪贴板已被替换"
         case Int(MI_CLIP_LIMIT): return "超出大小上限"
         case Int(MI_CLIP_UNREACHABLE): return "请检查对端是否开启图片同步"
         case Int(MI_CLIP_PORT): return "同步端口不可用"
@@ -645,6 +648,7 @@ enum ClipboardSync {
         session = nil
         clipboard = nil
         mi_clip_disable()
+        mi_clip_watch_replacement(nil)
     }
 
     static func tick() {
@@ -659,6 +663,11 @@ enum ClipboardSync {
             stop()
             session = active
             clipboard = ImageClipboard(.general)
+            mi_clip_watch_replacement { previous, current in
+                DispatchQueue.main.sync {
+                    ClipboardSync.activeBoard?.mayRepair(previous: previous, current: current) == true ? 1 : 0
+                }
+            }
             // Only poll when authorized and online. Avoid reloading link
             // settings or rebuilding the panel on each pasteboard check.
             let timer = Timer(timeInterval: 0.20, repeats: true) { _ in
@@ -688,14 +697,27 @@ enum ClipboardSync {
         guard let length else { return nil }
         length.pointee = 0
         return autoreleasepool {
-            guard let bytes = DispatchQueue.main.sync(execute: { activeBoard?.snapshot(expected) }) else {
+            guard let (source, received) = DispatchQueue.main.sync(execute: {
+                activeBoard.map { ($0, $0.receivedFingerprints()) }
+            }) else { return nil }
+            // Re-enabling sync (even for the same peer) creates a fresh board
+            // and baseline. A retry must never cross that boundary.
+            let outgoing = ImageClipboard.readOutgoing(limit: limit, received: received, snapshot: { index in
+                DispatchQueue.main.sync { () -> ImageClipboard.Snapshot in
+                    guard activeBoard === source else { return .cancelled }
+                    return source.snapshot(expected, from: index)
+                }
+            })
+            switch outgoing {
+            case .ignore, .echo: return nil
+            case .unreadable:
+                DispatchQueue.main.sync {
+                    if activeBoard === source { source.markReadFailure(expected) }
+                }
                 return nil
-            }
-            switch ImageClipboard.outgoing(bytes, limit: limit) {
-            case .ignore: return nil
             case .tooLarge: length.pointee = limit + 1; return nil
             case .send(let png):
-                guard DispatchQueue.main.sync(execute: { activeBoard?.sequence == expected }),
+                guard DispatchQueue.main.sync(execute: { activeBoard === source && source.stillEligible(expected) }),
                       let result = malloc(png.count)?.assumingMemoryBound(to: UInt8.self) else { return nil }
                 png.copyBytes(to: result, count: png.count)
                 length.pointee = png.count
@@ -709,8 +731,11 @@ enum ClipboardSync {
         return autoreleasepool {
             guard let image = ImageClipboard.incoming(Data(bytes: data, count: length)) else { return 0 }
             return DispatchQueue.main.sync {
-                guard let board = activeBoard, length <= limitMB * 1024 * 1024 else { return 0 }
-                return board.commit(image, expected: expected, authorized: { mi_clip_can_write() != 0 }) ? 1 : 0
+                guard let board = activeBoard, length <= limitMB * 1024 * 1024,
+                      board.commit(image, expected: expected, authorized: { mi_clip_can_write() != 0 })
+                else { return 0 }
+                mi_clip_committed(board.sequence)
+                return 1
             }
         }
     }

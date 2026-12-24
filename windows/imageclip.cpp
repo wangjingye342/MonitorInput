@@ -5,6 +5,9 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include "imageclip.h"
+#ifndef MI_CLIP_CONFLICT_MOCK
+#include "clipconflict.h"
+#endif
 #include "../shared/clipboard.h"
 #include <wincodec.h>
 #include <array>
@@ -42,14 +45,14 @@ struct Clipboard {
     bool opened=false;
     ~Clipboard() { if(opened)CloseClipboard(); }
     bool open(uint64_t expected) {
-        for(int i=0;i<8;i++) {
+        for(int i=0;i<16;i++) {
             HWND hwnd=owner.load();
             if(!hwnd || !expected || expected!=ImageClip_Sequence())return false;
             if(OpenClipboard(hwnd)) {
                 opened=true;
                 return owner.load()==hwnd && expected==ImageClip_Sequence();
             }
-            Sleep(12);
+            if (i<15) Sleep(i<5 ? 12 : 48);
         }
         return false;
     }
@@ -299,10 +302,14 @@ BOOL ImageClip_Init(HWND hwnd) {
     }
     if(!AddClipboardFormatListener(hwnd))return FALSE;
     owner.store(hwnd);
+    mi_clip_watch_replacement([](uint64_t previous,uint64_t current)->int {
+        return ImageClip_WeTypeReplacement(previous,current) ? 1 : 0;
+    });
     return TRUE;
 }
 
 void ImageClip_Close(void) {
+    mi_clip_watch_replacement(nullptr);
     HWND hwnd=owner.exchange(nullptr);
     if(hwnd)RemoveClipboardFormatListener(hwnd);
 }
@@ -362,8 +369,28 @@ int ImageClip_Write(uint64_t expected,const unsigned char *png,size_t length) {
     Clipboard clipboard;
     if(!clipboard.open(expected) || !mi_clip_can_write() || !owner.load() ||
        expected!=ImageClip_Sequence() || !EmptyClipboard())return 0;
-    if(!mark.publish(formats[marker]) || !noCloud.publish(formats[cloud]))return 0;
+    // Some paste targets inspect the first format only. Prefer the native
+    // bitmap for screenshots, and lossless PNG when the source has alpha.
+    bool bitmap=false, transparent=v5.mem!=nullptr;
+    if (!transparent) bitmap=dib.publish(CF_DIB);
     bool ok=encoded.publish(formats[pngFormat]);
-    if(v5.mem)v5.publish(CF_DIBV5);
-    return dib.publish(CF_DIB) && ok;
+    if (transparent) {
+        v5.publish(CF_DIBV5);
+        bitmap=dib.publish(CF_DIB);
+    }
+    if (!noCloud.publish(formats[cloud]) || !mark.publish(formats[marker])) {
+        EmptyClipboard();
+        return 0;
+    }
+    if (!bitmap || !ok) return 0;
+    uint64_t published=ImageClip_Sequence();
+    if (!CloseClipboard()) return 0;
+    clipboard.opened=false;
+    // Closing may synthesize additional native formats. Count them as part
+    // of our write only while the same owner and marker are still present.
+    uint64_t closed=ImageClip_Sequence();
+    if (closed!=published && GetClipboardOwner()==owner.load() &&
+        IsClipboardFormatAvailable(formats[marker]) && closed==ImageClip_Sequence()) published=closed;
+    mi_clip_committed(published);
+    return 1;
 }

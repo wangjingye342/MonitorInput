@@ -4,6 +4,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <wincodec.h>
+#include "../shared/clipboard.h"
+#define MI_CLIP_CONFLICT_MOCK
+static bool ImageClip_WeTypeReplacement(uint64_t,uint64_t){ return false; }
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -20,6 +23,9 @@ static std::map<UINT,HGLOBAL> content;
 static bool listening,opened,raceRead,raceOpen,denyAtCommit;
 static int gets,empties,permissions;
 static DWORD sequence=10;
+static UINT firstPublished;
+static int busy;
+static MIClipReplacement checkReplacement;
 static const HWND hwnd=reinterpret_cast<HWND>(42);
 static UINT reg(const WCHAR *s) {
     auto found=registered.find(s);
@@ -31,6 +37,7 @@ static BOOL listen(HWND w) { assert(!listening && w==hwnd);return listening=true
 static BOOL unlisten(HWND w) { assert(listening && w==hwnd);listening=false;return TRUE; }
 static BOOL open(HWND w) {
     assert(listening && w==hwnd && !opened);
+    if(busy){busy--;return FALSE;}
     if(raceOpen)sequence++;
     opened=true;
     return TRUE;
@@ -49,6 +56,7 @@ static HANDLE get(UINT f) {
 }
 static HANDLE set(UINT f,HANDLE h) {
     assert(opened && h && !content.count(f));
+    if(content.empty())firstPublished=f;
     sequence++;
     return content[f]=h;
 }
@@ -64,6 +72,8 @@ static void put(UINT f,const void *bytes,size_t n) {
     GlobalUnlock(mem);content[f]=mem;sequence++;
 }
 }
+extern "C" void mi_clip_watch_replacement(MIClipReplacement check) { fake::checkReplacement=check; }
+extern "C" void mi_clip_committed(uint64_t seq) { assert(!fake::opened && seq==fake::sequence); }
 extern "C" int mi_clip_can_write(void) {
     fake::permissions++;
     return !(fake::opened && fake::denyAtCommit);
@@ -71,6 +81,7 @@ extern "C" int mi_clip_can_write(void) {
 #define AddClipboardFormatListener fake::listen
 #define RemoveClipboardFormatListener fake::unlisten
 #define RegisterClipboardFormatW fake::reg
+#define GetClipboardOwner() fake::hwnd
 #define OpenClipboard fake::open
 #define CloseClipboard fake::close
 #define EmptyClipboard fake::empty
@@ -122,7 +133,9 @@ int main() {
     denyAtCommit=true;assert(!ImageClip_Write(sequence,png.get(),n));denyAtCommit=false;
     raceOpen=true;assert(!ImageClip_Write(sequence,png.get(),n));raceOpen=false;
     assert(!empties && !opened);
+    busy=9;
     assert(ImageClip_Write(sequence,png.get(),n));
+    assert(!busy && firstPublished==reg(L"PNG") && checkReplacement);
     assert(empties==1 && !opened && content.count(reg(L"PNG")) && content.count(CF_DIB) &&
            content.count(CF_DIBV5) && content.count(formats[marker]) && content.count(formats[cloud]));
     int before=fake::gets;readPNG(false);assert(fake::gets==before);
@@ -165,6 +178,7 @@ int main() {
     size_t paddedSize;
     Bytes padded=readPNG(true,1024,&paddedSize);
     check(padded.get(),paddedSize,opaque);
+    assert(ImageClip_Write(sequence,padded.get(),paddedSize) && firstPublished==CF_DIB);
     reset();
     h.biHeight=INT_MIN;memcpy(dib,&h,sizeof h);put(CF_DIB,dib,sizeof dib);
     readPNG(false,1024,&over);assert(over==1025);
@@ -172,7 +186,7 @@ int main() {
     put(CF_DIB,dib,sizeof dib);readPNG(false);
     reset();png.get()[16]=0x7f;put(reg(L"PNG"),png.get(),n);
     readPNG(false,1024,&over);assert(over==1025);
-    assert(!ImageClip_Write(sequence,png.get(),n) && empties==1);
-    reset();ImageClip_Close();assert(!listening && !opened);
+    assert(!ImageClip_Write(sequence,png.get(),n) && empties==2);
+    reset();ImageClip_Close();assert(!listening && !opened && !checkReplacement);
     puts("Synthetic PNG/DIB alpha, clipboard privacy, commit races and limits passed.");
 }

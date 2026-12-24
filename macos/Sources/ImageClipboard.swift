@@ -1,5 +1,6 @@
 import Cocoa
 import ImageIO
+import CryptoKit
 
 // Consent belongs to one relationship. Forgetting the peer or rotating the
 // link credential requires explicit opt-in again, even on the same IP.
@@ -57,6 +58,11 @@ final class ImageClipboard {
     ]
     private let board: NSPasteboard
     private var lastChange: Int
+    private var recent: [(fingerprint: Fingerprint, until: TimeInterval)] = []
+    private var pendingRepair: UInt64?
+    private var announced: UInt64?
+    private var awaitingTypesUntil: TimeInterval?
+    private(set) var readFailed = false
 
     init(_ board: NSPasteboard) {
         self.board = board
@@ -66,44 +72,205 @@ final class ImageClipboard {
 
     var sequence: UInt64 { UInt64(bitPattern: Int64(board.changeCount)) }
 
-    private func imageType() -> Kind? {
-        guard let types = board.types, Self.excluded.isDisjoint(with: types) else { return nil }
-        return Self.imageTypes.first { types.contains($0) }
+    private static func eligible(_ types: [Kind]) -> Bool {
+        excluded.isDisjoint(with: types) && imageTypes.contains { types.contains($0) }
     }
 
     func poll() -> UInt64? {
         let change = board.changeCount
-        guard change != lastChange else { return nil }
-        lastChange = change
-        guard imageType() != nil else { return nil }
-        return UInt64(bitPattern: Int64(change))
+        if change != lastChange {
+            lastChange = change
+            announced = nil
+            readFailed = false
+            // A screenshot tool can clear the pasteboard before declaring
+            // representations, without a second ownership change.
+            awaitingTypesUntil = ProcessInfo.processInfo.systemUptime + 0.65
+        }
+        guard let deadline = awaitingTypesUntil else { return nil }
+        if ProcessInfo.processInfo.systemUptime > deadline {
+            awaitingTypesUntil = nil
+            return nil
+        }
+        guard let types = board.types, !types.isEmpty else { return nil }
+        awaitingTypesUntil = nil
+        guard Self.eligible(types), board.changeCount == change else { return nil }
+        announced = UInt64(bitPattern: Int64(change))
+        return announced
     }
 
-    func snapshot(_ expected: UInt64) -> Data? {
-        guard sequence == expected, let type = imageType(),
+    enum Snapshot {
+        case cancelled, pending
+        case image(Data, next: Int)
+    }
+
+    // One representation at a time. Never read a second item, a filename,
+    // text, or anything marked as private, transient or already synchronized.
+    func snapshot(_ expected: UInt64, from start: Int = 0) -> Snapshot {
+        guard announced == expected, sequence == expected else { return .cancelled }
+        guard let types = board.types, !types.isEmpty else { return .pending }
+        guard Self.eligible(types) else { return .cancelled }
+        guard let items = board.pasteboardItems, !items.isEmpty else { return .pending }
+        guard items.count == 1, Self.excluded.isDisjoint(with: items[0].types) else { return .cancelled }
+        let item = items[0]
+        for index in Self.imageTypes.indices.dropFirst(start) {
+            let type = Self.imageTypes[index]
+            guard item.types.contains(type) else { continue }
+            guard sequence == expected else { return .cancelled }
+            guard let data = item.data(forType: type), !data.isEmpty else { continue }
+            guard sequence == expected else { return .cancelled }
+            return .image(data, next: index + 1)
+        }
+        return .pending
+    }
+
+    func stillEligible(_ expected: UInt64) -> Bool {
+        guard announced == expected, sequence == expected, let types = board.types, Self.eligible(types),
               let items = board.pasteboardItems, items.count == 1,
-              Self.excluded.isDisjoint(with: items[0].types),
-              let data = items[0].data(forType: type), sequence == expected else { return nil }
-        return data
+              Self.eligible(items[0].types) else { return false }
+        return sequence == expected
+    }
+
+    func markReadFailure(_ expected: UInt64) {
+        if announced == expected, sequence == expected { readFailed = true }
+    }
+
+    // Only a single, local, temporary image reference in a WeType-owned
+    // directory is eligible. No URL resolution, file access or path logging.
+    static func isWeTypeImageURL(_ raw: String) -> Bool {
+        guard raw.utf8.count <= 4096, raw.hasPrefix("file:///"),
+              !raw.lowercased().contains("%2f"),
+              let url = URLComponents(string: raw), url.query == nil, url.fragment == nil,
+              !url.path.contains("\\"), url.path.rangeOfCharacter(from: .controlCharacters) == nil
+        else { return false }
+        var parts = url.path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+              let file = parts.popLast(), !file.hasPrefix("."), let dot = file.lastIndex(of: "."),
+              ["png","jpeg","jpg","tiff","tif","bmp","heic","heif","webp","gif","avif"]
+                .contains(file[file.index(after: dot)...].lowercased()) else { return false }
+        let owners: Set<Substring> = ["com.tencent.inputmethod.wetype", "WeType"]
+        if parts.first == "private" { parts.removeFirst() }
+        if parts.first == "tmp" {
+            return parts.count >= 2 && owners.contains(parts[1])
+        }
+        if parts.starts(with: ["var","folders"]) {
+            return parts.count >= 6 && parts[4] == "T" && owners.contains(parts[5])
+        }
+        guard parts.count >= 5, parts[0] == "Users", parts[2] == "Library" else { return false }
+        if parts[3] == "Caches" { return owners.contains(parts[4]) }
+        if parts[3] == "Application Support", owners.contains(parts[4]) {
+            return parts.count >= 6 && ["tmp", "Temp", "Caches"].contains(String(parts[5]))
+        }
+        guard parts[3] == "Containers", parts[4] == "com.tencent.inputmethod.wetype" else { return false }
+        let subpath = parts.dropFirst(5)
+        return subpath.starts(with: ["Data","tmp"]) || subpath.starts(with: ["Data","Library","Caches"])
+    }
+
+    private func weTypeFile(at current: UInt64) -> Bool {
+        guard sequence == current, let types = board.types, types.contains(.fileURL),
+              let items = board.pasteboardItems, items.count == 1, items[0].types == [.fileURL],
+              let bytes = items[0].data(forType: .fileURL), bytes.count <= 4096,
+              let raw = String(data: bytes, encoding: .utf8), Self.isWeTypeImageURL(raw)
+        else { return false }
+        return sequence == current
+    }
+
+    func mayRepair(previous: UInt64, current: UInt64) -> Bool {
+        guard previous > 0, current > previous, current - previous <= 3,
+              weTypeFile(at: current) else { return false }
+        pendingRepair = current
+        return true
+    }
+
+    // Fingerprint the full oriented image, not its compressed file or a
+    // thumbnail. Render at most 2 MiB of normalized RGBA pixels at once.
+    struct Fingerprint: Equatable {
+        let width: Int
+        let height: Int
+        let digest: SHA256.Digest
+    }
+
+    private static func fingerprint(_ image: CGImage) -> Fingerprint? {
+        let row = image.width * 4
+        let rows = min(image.height, (2 * 1024 * 1024) / row)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: image.width, height: rows, bitsPerComponent: 8,
+                                      bytesPerRow: row, space: space,
+                                      bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue |
+                                                  CGImageAlphaInfo.premultipliedLast.rawValue),
+              let buffer = context.data else { return nil }
+        context.setBlendMode(.copy)
+        context.interpolationQuality = .none
+        var hash = SHA256()
+        for y in stride(from: 0, to: image.height, by: rows) {
+            let height = min(rows, image.height - y)
+            let source = CGRect(x: 0, y: y, width: image.width, height: height)
+            guard let strip = image.cropping(to: source) else { return nil }
+            if height < rows { context.clear(CGRect(x: 0, y: 0, width: image.width, height: rows)) }
+            context.draw(strip, in: CGRect(x: 0, y: 0, width: image.width, height: height))
+            hash.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: row * rows))
+        }
+        return Fingerprint(width: image.width, height: image.height, digest: hash.finalize())
+    }
+
+    // Session-local, main queue only. Workers receive an immutable snapshot.
+    func receivedFingerprints(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [Fingerprint] {
+        recent.removeAll { $0.until <= now }
+        return recent.map { $0.fingerprint }
     }
 
     struct Incoming {
         let png: Data
         let tiff: Data
+        let fingerprint: Fingerprint?
     }
 
     func commit(_ image: Incoming, expected: UInt64, authorized: () -> Bool) -> Bool {
+        let repairing = pendingRepair == expected
+        pendingRepair = nil
         let item = NSPasteboardItem()
         guard item.setData(image.png, forType: .png), item.setData(image.tiff, forType: .tiff),
               item.setData(Data([1]), forType: Self.marker),
+              !repairing || weTypeFile(at: expected),
               authorized(), sequence == expected else { return false }
         board.prepareForNewContents(with: .currentHostOnly)
         // The marker also suppresses echoes if a clipboard utility republishes this item.
-        return board.writeObjects([item])
+        guard board.writeObjects([item]) else { return false }
+        if let id = image.fingerprint {
+            if recent.count >= 8 { recent.removeFirst() }
+            recent.append((id, ProcessInfo.processInfo.systemUptime + 3))
+        }
+        return true
     }
 
     enum Outgoing {
-        case send(Data), ignore, tooLarge
+        case send(Data), ignore, tooLarge, unreadable, echo
+    }
+
+    // Called by the transport worker. Retry here, since the transport
+    // coalesces duplicate notifications for a given pasteboard change.
+    static func readOutgoing(limit: Int, received: [Fingerprint] = [],
+                             pause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+                             snapshot: (Int) -> Snapshot) -> Outgoing {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.55
+        attempts: for delay in [0.0, 0.04, 0.10, 0.20] {
+            if delay > 0 {
+                guard ProcessInfo.processInfo.systemUptime + delay <= deadline else { break }
+                pause(delay)
+            }
+            var index = 0
+            while index < imageTypes.count {
+                switch snapshot(index) {
+                case .cancelled: return .ignore
+                case .pending: continue attempts
+                case .image(let data, let next):
+                    let result = autoreleasepool { outgoing(data, limit: limit, received: received) }
+                    // A bad PNG needn't discard a good TIFF on the same item.
+                    guard case .ignore = result else { return result }
+                    index = next
+                }
+            }
+        }
+        return .unreadable
     }
 
     private static let rawLimit = 140 * 1024 * 1024
@@ -147,9 +314,11 @@ final class ImageClipboard {
         return result as Data
     }
 
-    static func outgoing(_ bytes: Data, limit: Int) -> Outgoing {
+    static func outgoing(_ bytes: Data, limit: Int, received: [Fingerprint] = []) -> Outgoing {
         guard bytes.count <= rawLimit else { return .tooLarge }
-        guard let image = decode(bytes, pngOnly: false), let png = encode(image, as: .png) else { return .ignore }
+        guard let image = decode(bytes, pngOnly: false) else { return .ignore }
+        if !received.isEmpty, let id = fingerprint(image), received.contains(id) { return .echo }
+        guard let png = encode(image, as: .png) else { return .ignore }
         return png.count <= min(limit, wireLimit) ? .send(png) : .tooLarge
     }
 
@@ -157,6 +326,6 @@ final class ImageClipboard {
         guard png.count <= wireLimit, let image = decode(png, pngOnly: true),
               let canonical = encode(image, as: .png), canonical.count <= wireLimit,
               let tiff = encode(image, as: .tiff), tiff.count <= rawLimit else { return nil }
-        return Incoming(png: canonical, tiff: tiff)
+        return Incoming(png: canonical, tiff: tiff, fingerprint: fingerprint(image))
     }
 }

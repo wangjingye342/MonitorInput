@@ -11,7 +11,7 @@ import zlib
 
 HOST = "127.0.0.1"
 KEY = b"A0123456789BCDEF0123"
-OFF, READY, SENT, RECEIVED, LIMIT, UNREACHABLE, PORT, SKIPPED = range(8)
+OFF, READY, SENT, RECEIVED, LIMIT, UNREACHABLE, PORT, SKIPPED, RECOVERED, REPLACED = range(10)
 
 
 def fixture(color, large=False):
@@ -32,6 +32,16 @@ def peer(lib, port, pipe):
     api.mi_clip_changed.argtypes = [C.c_uint64]
     api.mi_clip_configure.restype = api.mi_clip_disable.restype = None
     seq, image, writes, reads = 1, fixture(0), 0, 0
+    competing = 0
+    api.mi_clip_committed.argtypes = [C.c_uint64]
+    api.mi_clip_committed.restype = None
+
+    @C.CFUNCTYPE(C.c_int, C.c_uint64, C.c_uint64)
+    def replacement(previous, current):
+        return int(previous + 1 == current == competing == seq)
+
+    api.mi_clip_watch_replacement.argtypes = [type(replacement)]
+    api.mi_clip_watch_replacement.restype = None
     writing = threading.Event()
     resume = threading.Event()
     resume.set()
@@ -60,6 +70,7 @@ def peer(lib, port, pipe):
         seq += 1
         writes += 1
         image = C.string_at(data, size)
+        api.mi_clip_committed(seq)
         return 1
 
     api.mi_clip_configure.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.c_int,
@@ -67,7 +78,14 @@ def peer(lib, port, pipe):
     while True:
         cmd, *args = pipe.recv()
         value = None
-        if cmd == "enable":
+        if cmd == "watch":
+            api.mi_clip_watch_replacement(replacement)
+        elif cmd == "external":
+            seq += 1
+            competing = seq
+            image = None
+            api.mi_clip_changed(seq)
+        elif cmd == "enable":
             dest, mb, key = args
             api.mi_clip_configure(key, HOST.encode(), dest, mb, sequence, read, write)
         elif cmd == "disable":
@@ -250,6 +268,50 @@ def test():
     assert b("state")[1] == 2 and b("matches", 9, True)
 
 
+def test_competing_writer():
+    a("disable")
+    b("disable")
+    b("watch")
+    a.enable(b)
+    b.enable(a)
+    count = b("state")[1]
+    a("copy", 21)
+    wait(lambda: a("state")[0] == SENT and b("matches", 21))
+    time.sleep(.39)
+    b("external")
+    wait(lambda: b("state")[0] == RECOVERED)
+    assert b("matches", 21) and b("state")[1] == count + 2
+    # Exactly one correction. Another external copy must not create a loop.
+    b("external")
+    time.sleep(.2)
+    assert b("matches") and b("state")[1] == count + 2
+    # A genuine local copy ends the watch even if another sync tool follows.
+    a("copy", 22)
+    wait(lambda: b("matches", 22))
+    b("copy")
+    wait(lambda: b("state")[0] == REPLACED)
+    b("external")
+    time.sleep(.15)
+    assert b("matches") and b("state")[1] == count + 3
+    # The competing representation can arrive during decoding too.
+    b("hold")
+    a("copy", 23)
+    wait(lambda: b("state")[3])
+    b("external")
+    b("release")
+    wait(lambda: b("state")[0] == RECOVERED)
+    assert b("matches", 23)
+    # A new image can immediately preempt a watch, and disabling clears it.
+    a("copy", 24)
+    wait(lambda: b("matches", 24))
+    a("copy", 25)
+    wait(lambda: b("matches", 25))
+    b("disable")
+    b("external")
+    time.sleep(.2)
+    assert b("matches") and b("state")[0] == OFF
+
+
 if __name__ == "__main__":
     mp.set_start_method("spawn")
     check_identity()
@@ -258,6 +320,7 @@ if __name__ == "__main__":
     try:
         test()
         verify_transport()
+        test_competing_writer()
     finally:
         a.stop()
         b.stop()

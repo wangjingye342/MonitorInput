@@ -93,13 +93,20 @@ typedef struct {
     MIClipSequence sequence;
     MIClipRead readPNG;
     MIClipWrite writePNG;
+    MIClipReplacement replacement;
 } Config;
 
 // Neither I/O nor a call to a native clipboard adapter may hold the mutex.
 // macOS adapters can synchronously request work on the main queue.
 static Config active;
+static MIClipReplacement replacement_check;
+void mi_clip_watch_replacement(MIClipReplacement check) {
+    acquire();
+    replacement_check=check;
+    release();
+}
 static int status, has_work, seen, bind_failed;
-static uint64_t latest, write_epoch;
+static uint64_t latest, write_epoch, committed_sequence;
 static uint8_t incoming[16];
 static uint64_t echo_until;
 
@@ -140,6 +147,11 @@ int mi_clip_can_write(void) {
     int ok=active.sequence && write_epoch==active.epoch;
     release();
     return ok;
+}
+void mi_clip_committed(uint64_t sequence) {
+    acquire();
+    if (active.sequence && active.epoch==write_epoch) committed_sequence=sequence;
+    release();
 }
 void mi_clip_changed(uint64_t sequence) {
     acquire();
@@ -233,9 +245,61 @@ static int upload(Socket sock,const Config *c,uint64_t seq,uint8_t *png,size_t n
         !verify_prefix(c,wire,RESULT)) return MI_CLIP_UNREACHABLE;
     return wire[RESULT-1]==APPLIED ? MI_CLIP_SENT : MI_CLIP_SKIPPED;
 }
-static void receive_image(Socket sock,const Config *c) {
+// Only the receiver thread can publish authenticated images. The native
+// adapter rechecks the sequence while it holds the clipboard open.
+static int publish(const Config *c,uint64_t expected,const uint8_t *png,size_t n) {
+    if (!valid(c) || c->sequence()!=expected) return 0;
+    acquire();
+    committed_sequence=0;
+    write_epoch=c->epoch;
+    release();
+    int ok=mi_clip_can_write() && c->writePNG(expected,png,n);
+    acquire();
+    write_epoch=0;
+    release();
+    return ok;
+}
+
+static void suppress_echo(const Config *c,const uint8_t digest[16]) {
+    acquire();
+    if (active.epoch==c->epoch) {
+        memcpy(incoming,digest,16);
+        echo_until=millis()+1500;
+    }
+    release();
+}
+
+// Some input methods replace a received bitmap with a file reference. Keep
+// the authenticated buffer just through the handoff. No history or disk
+// cache. A pending new connection, a different clipboard item, disconnect
+// or a settings change immediately ends the watch. Never fight in a loop.
+static int repair(const Config *c,uint64_t previous,uint64_t current,
+                  const uint8_t *png,size_t n) {
+    return c->replacement && previous!=current && valid(c) &&
+           c->replacement(previous,current) && publish(c,current,png,n);
+}
+static void watch_paste(Socket server,const Config *c,uint64_t previous,
+                        const uint8_t *png,size_t n,const uint8_t digest[16]) {
+    uint64_t deadline=millis()+3000;
+    while (valid(c) && millis()<deadline) {
+        if (ready(server,0,millis()+70,c) || !valid(c)) return;
+        uint64_t current=c->sequence();
+        if (current==previous) continue;
+        if (repair(c,previous,current,png,n)) {
+            suppress_echo(c,digest);
+            report(c,MI_CLIP_RECOVERED);
+        } else {
+            acquire();
+            if (active.epoch==c->epoch && status==MI_CLIP_RECEIVED) status=MI_CLIP_REPLACED;
+            release();
+        }
+        return;
+    }
+}
+
+static void receive_image(Socket server,Socket sock,const Config *c) {
     uint8_t wire[TOTAL],tag[16];
-    uint64_t expected=c->sequence(),end=millis()+4000;
+    uint64_t expected=c->sequence(),started=millis(),end=started+4000;
     if (!transfer(sock,0,wire,REQUEST,end,c) ||
         memcmp(wire,"MIC1",4) || !verify_prefix(c,wire,HELLO) ||
         !random_nonce(wire+REQUEST)) return;
@@ -250,26 +314,30 @@ static void receive_image(Socket sock,const Config *c) {
     end=millis()+25000;
     if (transfer(sock,0,tag,16,end,c) && transfer(sock,0,png,n,end,c) &&
         !crypto_aead_unlock(png,tag,c->data,wire+REQUEST,wire,RESPONSE,png,n)) {
-        int ok=0;
-        if (image_header(png,n) && valid(c) && c->sequence()==expected) {
-            uint8_t digest[16];
+        int ok=0,repaired=0;
+        uint64_t written=0;
+        uint8_t digest[16];
+        if (image_header(png,n) && valid(c)) {
             crypto_blake2b(digest,16,png,n);
-            acquire();
-            write_epoch=c->epoch;
-            release();
-            if (mi_clip_can_write()) ok=c->writePNG(expected,png,n);
-            acquire();
-            write_epoch=0;
-            if (ok && active.epoch==c->epoch) {
-                memcpy(incoming,digest,16);
-                echo_until=millis()+1500;
+            ok=publish(c,expected,png,n);
+            if (!ok && c->replacement && millis()-started<3000)
+                ok=repaired=repair(c,expected,c->sequence(),png,n);
+            if (ok) {
+                if (c->replacement) {
+                    acquire();
+                    written=committed_sequence;
+                    release();
+                    if (!written) written=c->sequence();
+                }
+                suppress_echo(c,digest);
             }
-            release();
         }
-        report(c,ok ? MI_CLIP_RECEIVED : MI_CLIP_SKIPPED);
+        report(c,repaired ? MI_CLIP_RECOVERED : ok ? MI_CLIP_RECEIVED : MI_CLIP_SKIPPED);
         wire[RESULT-1]=ok ? APPLIED : SKIPPED;
         sign_prefix(c,wire,RESULT);
         transfer(sock,1,wire+RESPONSE,TOTAL-RESPONSE,millis()+2000,c);
+        if (ok && !repaired && c->replacement)
+            watch_paste(server,c,written,png,n,digest);
     }
     crypto_wipe(png,n);
     free(png);
@@ -360,7 +428,7 @@ static WORKER listener(void *unused) {
                 Socket sock=accept(server,(struct sockaddr *)&from,&len);
                 if (sock==BAD_SOCKET) continue;
                 if (from.sin_addr.s_addr==c.peer.sin_addr.s_addr && valid(&c) && prepare(sock))
-                    receive_image(sock,&c);
+                    receive_image(server,sock,&c);
                 close_socket(sock);
             }
             close_socket(server);
@@ -414,7 +482,7 @@ void mi_clip_configure(const char *code,const char *ip,int port,int limitMB,
     acquire();
     if (active.sequence!=sequence || active.readPNG!=readPNG || active.writePNG!=writePNG ||
         active.peer.sin_port!=peer.sin_port || active.peer.sin_addr.s_addr!=peer.sin_addr.s_addr ||
-        active.limit!=limit || crypto_verify32(active.auth,keys)!=0) {
+        active.limit!=limit || active.replacement!=replacement_check || crypto_verify32(active.auth,keys)!=0) {
         reset();
         if (workers()) {
             active.peer=peer;
@@ -422,6 +490,7 @@ void mi_clip_configure(const char *code,const char *ip,int port,int limitMB,
             active.sequence=sequence;
             active.readPNG=readPNG;
             active.writePNG=writePNG;
+            active.replacement=replacement_check;
             memcpy(active.auth,keys,32);
             memcpy(active.data,keys+32,32);
             status=MI_CLIP_READY;

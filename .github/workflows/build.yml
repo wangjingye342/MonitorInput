@@ -152,6 +152,10 @@ jobs:
         run: |
           g++ -O2 -static tests/imageclip.cpp -o imageclip-test.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32
           ./imageclip-test.exe
+          g++ -O2 -static tests/clipconflict.cpp -o clipconflict-test.exe
+          ./clipconflict-test.exe
+          g++ -O2 -static -DMI_EPHEMERAL_CI tests/native-imageclip.cpp -o native-imageclip.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32
+          ./native-imageclip.exe
           gcc -O2 -shared tests/clipboard.c shared/wire.c shared/monocypher/monocypher.c -lbcrypt -lws2_32 -o clipboard.dll
       - name: Test Windows update channels
         run: |
