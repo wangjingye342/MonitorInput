@@ -603,6 +603,7 @@ enum ClipboardSync {
     private static let preferences = ClipboardPreferences()
     private static var session: Session?
     private static var clipboard: ImageClipboard?
+    private static var watch: Timer?
 
     private static var binding: String {
         var value = [CChar](repeating: 0, count: 33)
@@ -639,6 +640,8 @@ enum ClipboardSync {
 
     static func stop() {
         guard session != nil else { return }
+        watch?.invalidate()
+        watch = nil
         session = nil
         clipboard = nil
         mi_clip_disable()
@@ -656,12 +659,21 @@ enum ClipboardSync {
             stop()
             session = active
             clipboard = ImageClipboard(.general)
+            // Only poll when authorized and online. Avoid reloading link
+            // settings or rebuilding the panel on each pasteboard check.
+            let timer = Timer(timeInterval: 0.20, repeats: true) { _ in
+                guard Link.online, session?.generation == Link.generation,
+                      session?.ip == Link.peerIp else { stop(); return }
+                if let next = clipboard?.poll() { mi_clip_changed(next) }
+            }
+            timer.tolerance = 0.04
+            RunLoop.main.add(timer, forMode: .common)
+            watch = timer
         }
         mi_clip_configure(Store.code, active.ip, Int32(active.port), Int32(active.limit),
             { DispatchQueue.main.sync { ClipboardSync.activeBoard?.sequence ?? 0 } },
             { expected, limit, length in ClipboardSync.read(expected, limit, length) },
             { expected, data, length in ClipboardSync.write(expected, data, length) })
-        if let next = clipboard?.poll() { mi_clip_changed(next) }
     }
 
     private static var activeBoard: ImageClipboard? {

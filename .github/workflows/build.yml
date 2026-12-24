@@ -14,7 +14,7 @@ jobs:
   macos:
     name: macOS (Apple Silicon)
     # 与发布版一致，原生验证 arm64 的显示接口和 AppKit 界面。
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -29,6 +29,8 @@ jobs:
         run: |
           swiftc macos/Sources/ImageClipboard.swift tests/mac-clipboard.swift -framework Cocoa -framework ImageIO -o clipboard-test
           ./clipboard-test
+          clang -O2 -dynamiclib tests/clipboard.c shared/wire.c shared/monocypher/monocypher.c -o clipboard.dylib
+          python3 tests/clipboard.py ./clipboard.dylib
 
       - name: Test display preferences
         run: |
@@ -141,11 +143,14 @@ jobs:
         run: |
           g++ -O2 -static tests/imageclip.cpp -o imageclip-test.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32
           ./imageclip-test.exe
+          gcc -O2 -shared tests/clipboard.c shared/wire.c shared/monocypher/monocypher.c -lbcrypt -lws2_32 -o clipboard.dll
       - name: Check Windows HMAC compatibility
         shell: pwsh
         run: |
           $env:Path = "$env:GCC_DIR;" + $env:Path
           python tests/check_wire.py ./wire-test.exe
+          if ($LASTEXITCODE) { exit 1 }
+          python tests/clipboard.py ./clipboard.dll
           if ($LASTEXITCODE) { exit 1 }
           python tests/routing.py
 

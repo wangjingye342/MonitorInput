@@ -1,0 +1,218 @@
+"""Exercise two independent copies of the real transport with private fake clipboards."""
+import ctypes as C
+import multiprocessing as mp
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import zlib
+
+HOST = "127.0.0.1"
+KEY = b"A0123456789BCDEF0123"
+OFF, READY, SENT, RECEIVED, LIMIT, UNREACHABLE, PORT, SKIPPED = range(8)
+
+
+def fixture(color, large=False):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    width, height = (2048, 1400) if large else (7, 4)
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    row = b"\x00" + bytes((color, 22, 33, 164)) * width
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(row * height, 0)) + chunk(b"IEND", b""))
+
+
+def peer(lib, port, pipe):
+    api = C.CDLL(os.path.abspath(lib))
+    api.test_listen(port)
+    api.test_copy.argtypes = [C.c_char_p, C.c_size_t]
+    api.test_copy.restype = C.c_void_p
+    api.mi_clip_changed.argtypes = [C.c_uint64]
+    api.mi_clip_configure.restype = api.mi_clip_disable.restype = None
+    seq, image, writes, reads = 1, fixture(0), 0, 0
+    writing = threading.Event()
+    resume = threading.Event()
+    resume.set()
+
+    @C.CFUNCTYPE(C.c_uint64)
+    def sequence():
+        return seq
+
+    @C.CFUNCTYPE(C.c_void_p, C.c_uint64, C.c_size_t, C.POINTER(C.c_size_t))
+    def read(expected, limit, length):
+        nonlocal reads
+        reads += 1
+        if expected != seq or not image:
+            return None
+        data = image
+        length[0] = len(data)
+        return api.test_copy(data, len(data)) if len(data) <= limit else None
+
+    @C.CFUNCTYPE(C.c_int, C.c_uint64, C.c_void_p, C.c_size_t)
+    def write(expected, data, size):
+        nonlocal seq, writes, image
+        writing.set()
+        resume.wait(4)
+        if expected != seq or not api.mi_clip_can_write():
+            return 0
+        seq += 1
+        writes += 1
+        image = C.string_at(data, size)
+        return 1
+
+    api.mi_clip_configure.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.c_int,
+                                      type(sequence), type(read), type(write)]
+    while True:
+        cmd, *args = pipe.recv()
+        value = None
+        if cmd == "enable":
+            dest, mb, key = args
+            api.mi_clip_configure(key, HOST.encode(), dest, mb, sequence, read, write)
+        elif cmd == "disable":
+            api.mi_clip_disable()
+        elif cmd == "copy":
+            seq += 1
+            image = fixture(*args) if args else None  # non-image, e.g. text
+            api.mi_clip_changed(seq)
+        elif cmd == "event":
+            api.mi_clip_changed(seq)
+        elif cmd == "hold":
+            writing.clear()
+            resume.clear()
+        elif cmd == "release":
+            resume.set()
+        elif cmd == "state":
+            value = (api.mi_clip_status(), writes, reads, writing.is_set(), zlib.crc32(image or b""))
+        elif cmd == "stop":
+            api.mi_clip_disable()
+            os._exit(0)
+        pipe.send(value)
+
+
+def reserve():
+    s = socket.socket()
+    s.bind((HOST, 0))
+    return s
+
+
+def wait(check):
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(.03)
+    raise AssertionError("timed out waiting for " + repr([a("state"), b("state")]))
+
+
+class Device:
+    def __init__(self, port):
+        self.port = port
+        self.pipe, other = mp.Pipe()
+        self.child = mp.Process(target=peer, args=(sys.argv[1], port, other), daemon=True)
+        self.child.start()
+
+    def __call__(self, *args):
+        self.pipe.send(args)
+        assert self.pipe.poll(8), args
+        return self.pipe.recv()
+
+    def enable(self, other, mb=30, key=KEY):
+        self("enable", other.port, mb, key)
+        def listening():
+            try:
+                with socket.create_connection((HOST, self.port), timeout=.2):
+                    return True
+            except OSError:
+                return False
+        wait(listening)
+        assert self("state")[0] != PORT
+
+    def stop(self):
+        self.pipe.send(("stop",))
+        self.child.join(3)
+        assert self.child.exitcode == 0
+
+
+def check_identity():
+    api = C.CDLL(os.path.abspath(sys.argv[1]))
+    def binding(pin, key=KEY):
+        result = C.create_string_buffer(33)
+        api.mi_clip_binding(result, pin, key)
+        return result.value
+    pin = b"B" * 64
+    assert len(binding(pin)) == len(binding(b"legacy")) == 32
+    assert binding(pin) == binding(pin) != binding(b"C" * 64)
+    assert binding(pin) != binding(pin, b"F" * 20)
+    assert not binding(b"") and not binding(b"bad") and not binding(pin, b"wrong")
+
+
+def test():
+    a.enable(b)
+    b.enable(a)
+    a("copy")
+    wait(lambda: a("state")[2] == 1)
+    assert a("state")[:2] == b("state")[:2] == (READY, 0)
+    a("copy", 1)
+    wait(lambda: a("state")[0] == SENT)
+    assert b("state")[:2] == (RECEIVED, 1) and b("state")[4] == zlib.crc32(fixture(1))
+    # Duplicate event and an immediate republication without a native marker.
+    a("event")
+    b("event")
+    wait(lambda: b("state")[2] == 1)
+    time.sleep(.15)
+    assert a("state")[1:3] == (0, 2) and b("state")[1] == 1
+    b("copy", 2)
+    wait(lambda: b("state")[0] == SENT)
+    assert a("state")[:2] == (RECEIVED, 1) and a("state")[4] == zlib.crc32(fixture(2))
+
+    # A local change made while an incoming item is being decoded must win.
+    b("hold")
+    a("copy", 3)
+    wait(lambda: b("state")[3])
+    b("copy")
+    b("release")
+    wait(lambda: a("state")[0] == SKIPPED)
+    assert b("state")[1] == 1 and b("state")[4] == 0
+    b("hold")
+    a("copy", 4)
+    wait(lambda: b("state")[3])
+    b("disable")
+    b("release")
+    wait(lambda: a("state")[0] == UNREACHABLE)
+    assert b("state")[:2] == (OFF, 1)
+    a("disable")
+    a("copy", 5)
+    b.enable(a, 10)
+    a.enable(b)
+    time.sleep(.3)
+    assert b("state")[:2] == (READY, 1)
+    a("copy", 6, True)
+    wait(lambda: a("state")[0] == LIMIT)
+    assert b("state")[:2] == (LIMIT, 1)
+    b("disable")
+    b.enable(a, 10)
+    b("copy", 7, True)
+    wait(lambda: b("state")[2] >= 4 and b("state")[0] == LIMIT)
+    b.enable(a, 30, b"C" * 20)
+    a("copy", 8)
+    wait(lambda: a("state")[0] == UNREACHABLE)
+    assert b("state")[1] == 1
+    b.enable(a)
+    a("copy", 9, True)
+    wait(lambda: a("state")[0] == SENT)
+    assert b("state")[1] == 2 and b("state")[4] == zlib.crc32(fixture(9, True))
+
+
+if __name__ == "__main__":
+    mp.set_start_method("spawn")
+    check_identity()
+    with reserve() as x, reserve() as y:
+        a, b = Device(x.getsockname()[1]), Device(y.getsockname()[1])
+    try:
+        test()
+    finally:
+        a.stop()
+        b.stop()
+    print("Bidirectional image transport, identity, limits, echo, reconnect and stale write tests passed.")

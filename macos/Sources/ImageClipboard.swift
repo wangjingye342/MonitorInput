@@ -94,8 +94,8 @@ final class ImageClipboard {
 
     func commit(_ image: Incoming, expected: UInt64, authorized: () -> Bool) -> Bool {
         let item = NSPasteboardItem()
-        guard item.setData(Data([1]), forType: Self.marker),
-              item.setData(image.png, forType: .png), item.setData(image.tiff, forType: .tiff),
+        guard item.setData(image.png, forType: .png), item.setData(image.tiff, forType: .tiff),
+              item.setData(Data([1]), forType: Self.marker),
               authorized(), sequence == expected else { return false }
         board.prepareForNewContents(with: .currentHostOnly)
         // The marker also suppresses echoes if a clipboard utility republishes this item.

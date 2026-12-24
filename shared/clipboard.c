@@ -318,10 +318,10 @@ static Socket start_listener(const Config *c) {
     if (sock==BAD_SOCKET) return BAD_SOCKET;
     struct sockaddr_in local=c->peer;
     local.sin_addr.s_addr=htonl(INADDR_ANY);
-#ifdef MI_CLIP_TEST
+#ifdef MI_CLIP_TEST_PORT
     // Allow two isolated test instances with different loopback ports.
     local.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-    local.sin_port=htons((uint16_t)atoi(getenv("MI_CLIP_TEST_PORT")));
+    local.sin_port=htons(MI_CLIP_TEST_PORT);
 #endif
     int one=1;
 #ifdef _WIN32
