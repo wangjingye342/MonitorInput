@@ -153,6 +153,8 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           python tests/clipboard.py ./clipboard.dll
           if ($LASTEXITCODE) { exit 1 }
+          python tests/image-settings.py
+          if ($LASTEXITCODE) { exit 1 }
           python tests/routing.py
 
       - name: Build

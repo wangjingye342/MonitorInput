@@ -177,7 +177,7 @@ cd macos
 
 - `shared/wire.c` 是两个平台共用的消息封装代码。Windows 使用 BCrypt，macOS 使用 CommonCrypto。每个包包含时间、随机数、显示器型号和消息正文。控制命令使用单播，必须明确指向已配置的屏幕。
 - `shared/pair.c` 在离线时每两秒广播显示器型号、公钥和本轮随机挑战，用单播回应。采用 [Monocypher 4.0.3](https://monocypher.org/download/) 的 X25519 和 BLAKE2b 生成连接凭据，验证响应并记住对端公钥。发现消息本身无法触发显示器控制。
-- `shared/clipboard.c` 使用独立的 TCP 连接和从联动凭据派生的认证及加密密钥，先验证对端，再用 Monocypher 的 XChaCha20-Poly1305 传送 PNG。`tests/clipboard.py` 在两个隔离进程间验证双向传图、凭据不匹配、大小限制、撤销授权和剪贴板冲突。`tests/imageclip.cpp` 使用模拟 Windows 剪贴板，`tests/mac-clipboard.swift` 使用独立的 Mac 粘贴板。
+- `shared/clipboard.c` 使用独立的 TCP 连接和从联动凭据派生的认证及加密密钥，先验证对端，再用 Monocypher 的 XChaCha20-Poly1305 传送 PNG。`tests/clipboard.py` 在两个隔离进程间验证双向传图、凭据不匹配、大小限制、撤销授权和剪贴板冲突。`tests/imageclip.cpp` 使用模拟 Windows 剪贴板，`tests/image-settings.py` 验证注册表偏好和重连，`tests/mac-clipboard.swift` 使用独立的 Mac 粘贴板。
 - `tests/pair.c` 覆盖延迟启动、单向广播、丢包重试、候选冲突、对端身份和双屏隔离。
 - `tests/wire.c` 和 `tests/check_wire.py` 在两端验证消息认证、篡改、错误凭据及重复包。Windows 另有 `python tests/routing.py`，以模拟设备验证真实工作线程的目标路由和复制判定。`tests/display.c` 模拟显示驱动，检查旧快照清理、重启恢复、热插拔及拒绝复制时的行为。测试不会操作真实显示器。
 - CI 不能覆盖显示器固件行为。实机验收需分别检查双向代切、重启和延迟联网、睡眠唤醒、撤销配对以及独用屏的分辨率和位置。
