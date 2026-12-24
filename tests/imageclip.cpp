@@ -70,7 +70,13 @@ static BOOL open(HWND w) {
     opened=true;
     return TRUE;
 }
-static BOOL close() { assert(opened);opened=false;return TRUE; }
+static bool renderOnClose;
+static BOOL close() {
+    assert(opened);
+    opened=false;
+    if(renderOnClose) { renderOnClose=false;sequence++; }
+    return TRUE;
+}
 static void reset() {
     for(auto it:content)assert(!GlobalFree(it.second));
     content.clear();sequence++;
@@ -108,7 +114,7 @@ extern "C" void mi_clip_preparing(uint64_t seq,int kind) {
     assert(kind==MI_CLIP_IMAGE || kind==MI_CLIP_TEXT || kind==MI_CLIP_FILES);
 }
 extern "C" void mi_clip_rendered(uint64_t expected,uint64_t current) {
-    assert(fake::opened && current!=expected && current==fake::sequence);
+    assert(current!=expected && current==fake::sequence);
     fake::renders++;
 }
 extern "C" int mi_clip_offer_files(uint64_t seq,const BYTE *data,size_t n,void *context,MIClipFileRead read) {
@@ -350,6 +356,7 @@ static void testFiles() {
         put(reg(f),&one,4);
     raceRead=true;readAny(0,0);raceRead=false;
     assert(renders==4);
+    renderOnClose=true;readAny(0,0);assert(renders==5);
     auto txt=readAny(MI_CLIP_FILES,43);
     assert(!memcmp(txt.get(),payload,27) && !memcmp(txt.get()+33,"two.txtabc",10));
     offer=[&](const BYTE *,size_t,void *ctx,MIClipFileRead read) {
@@ -377,7 +384,7 @@ static void testFiles() {
     reset();putDrop({sandbox+L"\\WeType\\item.png"});readAny(0,0);
     reset();putDrop({sandbox+L"\\LogiOptionsPlus\\item.png"});readAny(0,0);
     reset();putDrop({a,a});readAny(0,SIZE_MAX);
-    reset();putDrop(std::vector<wstring>(33,b));readAny(0,SIZE_MAX);
+    reset();putDrop(std::vector<wstring>(33,b));readAny(0,SIZE_MAX-1);
     reset();putDrop({sandbox});readAny(0,SIZE_MAX);
     reset();putDrop({a+L":secret"});readAny(0,SIZE_MAX);
     reset();putDrop({sandbox+L"\\..\\x.txt"});readAny(0,SIZE_MAX);
@@ -411,6 +418,18 @@ static void testFiles() {
     assert(publish()==-1 && !begin());noBatches();
     diskFree=cacheBudget*2;
     assert(!beginFiles(sequence,manifest.data(),manifest.size()-1));
+    {
+        // Simulate abrupt process exit: close raw handles without invoking
+        // Batch's rollback. Partial bytes must disappear with the last handle.
+        auto *partial=static_cast<IncomingFiles *>(begin());
+        assert(partial && writeFiles(partial,0,0,payload+20,3));
+        const auto folder=root+L"\\"+guidName(partial->batch.index.id);
+        partial->batch.committed=true;
+        delete partial;
+        assert(exists(folder) && !exists(folder+L"\\\u62a5\u544a.txt") && !exists(folder+L"\\empty.bin"));
+        cleanExpired(root,timestamp()+day+1000);
+        noBatches();
+    }
     void *transfer=begin();
     assert(transfer && !writeFiles(transfer,0,1,payload+20,3));
     assert(writeFiles(transfer,0,0,payload+20,3) && !endFiles(transfer,0));

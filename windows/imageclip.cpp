@@ -487,29 +487,40 @@ unsigned char *ImageClip_ReadAny(uint64_t expected,size_t limit,int enabled,int 
     *length=0;*kind=0;
     if(!enabled || !limit || limit>maxPNG)return nullptr;
     UINT format;
-    size_t n;
+    size_t n=0;
     Bytes raw;
+    HWND original=nullptr;
+    // OLE may increment the sequence while rendering Preferred DropEffect
+    // or CF_HDROP without delivering another notification. Resample from
+    // scratch, never reuse a payload obtained under a different sequence.
+    static thread_local uint64_t retrySequence=0;
+    static thread_local int attempts=0;
+    if(expected!=retrySequence)attempts=0;
+    retrySequence=0;
+    auto changed=[&](bool afterClose=false) {
+        uint64_t current=ImageClip_Sequence();
+        if(current==expected)return false;
+        if(*kind!=MI_CLIP_FILES || !current || original!=GetClipboardOwner() ||
+           !clipitems::fileOwner(original,true))return true;
+        if(afterClose) {
+            // Once the lock has been released, the same Explorer window may
+            // own a different copy. Retry only for an identical file list.
+            Clipboard check;
+            int candidate=0;
+            if(!check.open(current) || original!=GetClipboardOwner() ||
+               itemFormat(enabled,candidate)!=CF_HDROP)return true;
+            Locked list(CF_HDROP);
+            if(!list.data || GlobalSize(list.handle)!=n || memcmp(list.data,raw.get(),n))return true;
+        }
+        if(current!=ImageClip_Sequence())return true;
+        retrySequence=current;
+        if(attempts<3) { ++attempts;mi_clip_rendered(expected,current); }
+        return true;
+    };
     {
         Clipboard clipboard;
         if(!clipboard.open(expected))return nullptr;
-        HWND original=GetClipboardOwner();
-        // OLE may increment the sequence while rendering Preferred DropEffect
-        // or CF_HDROP without delivering another notification. Resample from
-        // scratch, never reuse a payload obtained under a different sequence.
-        static thread_local uint64_t retrySequence=0;
-        static thread_local int attempts=0;
-        if(expected!=retrySequence)attempts=0;
-        retrySequence=0;
-        auto changed=[&] {
-            uint64_t current=ImageClip_Sequence();
-            if(current==expected)return false;
-            if(*kind==MI_CLIP_FILES && current && original==GetClipboardOwner() &&
-               clipitems::fileOwner(original,true)) {
-                retrySequence=current;
-                if(attempts<3) { ++attempts;mi_clip_rendered(expected,current); }
-            }
-            return true;
-        };
+        original=GetClipboardOwner();
         if(!(format=itemFormat(enabled,*kind)) || changed())return nullptr;
         // A delayed-render clipboard owner may spend most of the time in
         // GetClipboardData. Notify via PostMessage before making that call.
@@ -527,7 +538,7 @@ unsigned char *ImageClip_ReadAny(uint64_t expected,size_t limit,int enabled,int 
         if(!raw)return nullptr;
         memcpy(raw.get(),data.data,n);
     }
-    if(!owner.load() || expected!=ImageClip_Sequence())return nullptr;
+    if(!owner.load() || changed(true))return nullptr;
     Bytes out;
     if(*kind==MI_CLIP_TEXT)out.reset(clipitems::readText(raw.get(),n,limit,*length));
     else if(*kind==MI_CLIP_FILES)out.reset(clipitems::readFiles(raw.get(),n,expected,*length));

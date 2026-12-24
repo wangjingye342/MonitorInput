@@ -173,10 +173,10 @@ struct Handle {
             FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_NO_RECALL,nullptr);
         return bool(*this);
     }
-    bool inspect(BY_HANDLE_FILE_INFORMATION &info,bool directory=false,bool source=false,bool deletePending=false) const {
+    bool inspect(BY_HANDLE_FILE_INFORMATION &info,bool directory=false,bool source=false) const {
         if(GetFileType(h)!=FILE_TYPE_DISK || !GetFileInformationByHandle(h,&info) ||
            !!(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=directory ||
-           (!directory && info.nNumberOfLinks!=1 && !(deletePending && !info.nNumberOfLinks)))return false;
+           (!directory && info.nNumberOfLinks!=1))return false;
         FILE_ATTRIBUTE_TAG_INFO tag={};
         if((info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) &&
            (!source || !GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof tag)))return false;
@@ -215,7 +215,7 @@ struct Parents {
     }
 };
 
-inline bool dropPaths(const BYTE *data,size_t n,std::vector<wstring> &paths) {
+inline bool dropPaths(const BYTE *data,size_t n,std::vector<wstring> &paths,bool *tooMany=nullptr) {
     if(n<sizeof(DROPFILES) || n>maxDrop)return false;
     DROPFILES header;
     memcpy(&header,data,sizeof header);
@@ -226,7 +226,7 @@ inline bool dropPaths(const BYTE *data,size_t n,std::vector<wstring> &paths) {
         while(pos<n && (data[pos] || (step==2 && data[pos+1])))pos+=step;
         if(pos>=n)return false;
         if(start==pos)return !paths.empty();
-        if(paths.size()>=maxFiles)return false;
+        if(paths.size()>=maxFiles) { if(tooMany)*tooMany=true;return false; }
         wstring path=header.fWide?wstring(reinterpret_cast<const WCHAR *>(data+start),(pos-start)/step):
             wide(data+start,pos-start,CP_ACP);
         if(path.empty())return false;
@@ -300,6 +300,7 @@ struct Source {
         return f.inspect(info,false,true);
     }
     static int read(void *ctx,unsigned i,uint64_t offset,BYTE *dest,size_t length) try {
+        if(!ctx || i>=maxFiles || (length && !dest))return 0;
         auto &source=static_cast<Source *>(ctx)[i];
         auto &s=source.snapshot;
         if(offset!=source.position || offset>s.nFileSizeLow || length>s.nFileSizeLow-offset)return 0;
@@ -323,7 +324,11 @@ inline BYTE *readFiles(const BYTE *p,size_t n,uint64_t expected,size_t &length) 
     Source sources[maxFiles];
     BYTE manifest[4+(6+maxName)*maxFiles],*cursor=manifest;
     length=SIZE_MAX;
-    if(!dropPaths(p,n,paths))return nullptr;
+    bool tooMany=false;
+    if(!dropPaths(p,n,paths,&tooMany)) {
+        if(tooMany)length=SIZE_MAX-1;
+        return nullptr;
+    }
     putNumber(cursor,uint32_t(paths.size()),4);
     uint64_t total=0;
     for(size_t i=0;i<paths.size();i++) {
@@ -544,7 +549,7 @@ struct Batch {
         return 1;
     }
     bool append(unsigned i,uint64_t offset,const BYTE *data,size_t n) {
-        if(i>=index.count || offset!=written[i] || n>index.files[i].size-offset ||
+        if(i>=index.count || (n && !data) || offset!=written[i] || n>index.files[i].size-offset ||
            !files[i].write(data,DWORD(n)))return false;
         written[i]+=DWORD(n);
         return true;
@@ -557,8 +562,10 @@ struct Batch {
             FILETIME modified;
             GetSystemTimeAsFileTime(&modified);
             BY_HANDLE_FILE_INFORMATION info;
+            // A delete-pending NTFS handle reports zero links. Recheck all
+            // invariants with inspect() once the disposition has been cleared.
             if(written[i]!=r.size || !SetFileTime(file.h,nullptr,nullptr,&modified) ||
-               !file.inspect(info,false,false,true) || info.nFileSizeHigh || info.nFileSizeLow!=r.size)return false;
+               !GetFileInformationByHandle(file.h,&info) || info.nFileSizeHigh || info.nFileSizeLow!=r.size)return false;
             r.modified=info.ftLastWriteTime;
         }
         index.created=timestamp();

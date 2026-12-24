@@ -605,6 +605,15 @@ def test_file_offers():
     done(a, token4, CANCELLED)
     assert a("files")[1] == b("files")[2] == 0
 
+    # An incoming clipboard replaces the outgoing offer. Its result must
+    # stay visible even when the older prompt is cancelled asynchronously.
+    token, *_ = request(a, large)
+    b("raw", TEXT, b"newer")
+    wait(lambda: b("state")[0] == SENT_TEXT and a("same", TEXT, b"newer"))
+    a("confirm", token, True)
+    time.sleep(.15)
+    assert a("state")[0] == RECEIVED_TEXT and a("files")[1] == 0
+
     # The receiver checks its available space before the first read of file data.
     b("refuse", True)
     token, *_ = request(a, large)

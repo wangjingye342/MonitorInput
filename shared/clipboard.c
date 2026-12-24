@@ -138,11 +138,6 @@ static int valid(const Config *c) {
     release();
     return ok;
 }
-static void report(const Config *c,int result) {
-    acquire();
-    if (active.epoch==c->epoch) status=result;
-    release();
-}
 int mi_clip_status(void) {
     acquire();
     int result=bind_failed ? MI_CLIP_PORT : status;
@@ -196,7 +191,12 @@ static void activity(Activity *a,int phase,int percent,int result) {
         (a->kind==MI_CLIP_IMAGE || a->kind==MI_CLIP_FILES || a->kind==MI_CLIP_TEXT) &&
         (active.enabled&a->kind)) {
         if (!a->token && phase!=MI_CLIP_HIDE) a->token=++last_activity;
-        if (a->token && a->token==last_activity) fn=observer;
+        if (a->token && a->token==last_activity) {
+            // Keep Settings and the overlay on the same transfer. An older
+            // prompt can be cancelled by a new incoming copy as it commits.
+            if (phase==MI_CLIP_DONE) status=result;
+            fn=observer;
+        }
     }
     release();
     if (fn) fn(a->token,phase,a->kind,percent,result);
@@ -248,6 +248,10 @@ static int ready(Socket sock,int writing,uint64_t deadline,const Config *c) {
 static int transfer_bytes(Socket sock,int sending,uint8_t *p,size_t length,uint64_t deadline,
                           const Config *c,Activity *a) {
     size_t total=length;
+    // Large MIF1 batches can take more than 25 seconds on a slow LAN.
+    // Give each completed MiB another 25 seconds, with a fixed upper bound.
+    uint64_t maximum=millis()+300000;
+    size_t checkpoint=0;
     uint64_t next=millis()+40;
     int previous=0;
     while (length && ready(sock,sending,deadline,c)) {
@@ -257,6 +261,11 @@ static int transfer_bytes(Socket sock,int sending,uint8_t *p,size_t length,uint6
         if (n<=0) return 0;
         p+=n;
         length-=n;
+        if (a && a->kind==MI_CLIP_FILES && total-length-checkpoint>=1024*1024) {
+            checkpoint=total-length;
+            deadline=millis()+25000;
+            if (deadline>maximum) deadline=maximum;
+        }
         if (a && length && millis()>=next) {
             int percent=(int)((total-length)*100ULL/total);
             if (percent>previous) {
@@ -456,11 +465,10 @@ static void watch_paste(Socket server,const Config *c,uint64_t previous,
         if (current==previous) continue;
         if (repair(c,previous,current,payload,n)) {
             suppress_echo(c,MI_CLIP_IMAGE,digest);
-            report(c,MI_CLIP_RECOVERED);
             activity(a,MI_CLIP_DONE,-1,MI_CLIP_RECOVERED);
         } else {
             acquire();
-            if (active.epoch==c->epoch && status==MI_CLIP_RECEIVED) status=MI_CLIP_REPLACED;
+            if (active.epoch==c->epoch && a->token==last_activity && status==MI_CLIP_RECEIVED) status=MI_CLIP_REPLACED;
             release();
             // Another local copy is normal. Retire "ready to paste" without
             // raising an error toast for an intentional change.
@@ -593,9 +601,19 @@ static int stream_body(Stream *s,const FileList *list,void *ctx,MIClipFileRead r
             size_t n=(size_t)(list->sizes[i]-offset);
             if (n>FILE_CHUNK) n=FILE_CHUNK;
             if (!still_current(s)) { result=MI_CLIP_SKIPPED; break; }
-            if (sending && read_file(ctx,i,offset,buf,n)!=1) { result=MI_CLIP_FILE_UNAVAILABLE; break; }
-            if (!record_io(s,sending,buf,n)) { result=MI_CLIP_UNREACHABLE; break; }
-            if (!sending && write_file(ctx,i,offset,buf,n)!=1) { result=MI_CLIP_NO_SPACE; break; }
+            // A local copy during a slow read or socket wait wins. Do not
+            // attribute cancellation to a missing file or a full cache.
+            int ok=sending ? read_file(ctx,i,offset,buf,n) : record_io(s,0,buf,n);
+            if (!still_current(s)) { result=MI_CLIP_SKIPPED; break; }
+            if (ok!=1) {
+                result=sending ? MI_CLIP_FILE_UNAVAILABLE : MI_CLIP_UNREACHABLE;
+                break;
+            }
+            ok=sending ? record_io(s,1,buf,n) : write_file(ctx,i,offset,buf,n);
+            if (ok!=1) {
+                result=!still_current(s) ? MI_CLIP_SKIPPED : sending ? MI_CLIP_UNREACHABLE : MI_CLIP_NO_SPACE;
+                break;
+            }
             offset+=n;
             done+=n;
             int percent=(int)(done*100/list->total);
@@ -656,7 +674,7 @@ int mi_clip_offer_files(uint64_t expected,const uint8_t *manifest,size_t n,void 
     return 1;
 }
 
-static int receive_stream(Stream *s,size_t n,FileSink sink) {
+static void receive_stream(Stream *s,size_t n,FileSink sink) {
     const Config *c=s->config;
     uint8_t names[MANIFEST_MAX];
     FileList list;
@@ -672,11 +690,13 @@ static int receive_stream(Stream *s,size_t n,FileSink sink) {
         if (mi_clip_can_write()) ctx=sink.begin(s->seq,names,n);
     }
     crypto_wipe(names,n);
-    int result=ok ? MI_CLIP_NO_SPACE : MI_CLIP_SKIPPED;
+    int result=MI_CLIP_SKIPPED;
+    if (ok && still_current(s)) {
+        if (!ctx) result=MI_CLIP_NO_SPACE;
+        else if (!send_reply(s->sock,c,s->wire,STAGED)) result=MI_CLIP_UNREACHABLE;
+        else result=stream_body(s,&list,ctx,NULL,sink.write);
+    }
     if (ctx) {
-        result=MI_CLIP_UNREACHABLE;
-        if (send_reply(s->sock,c,s->wire,STAGED))
-            result=stream_body(s,&list,ctx,NULL,sink.write);
         if (!result && !still_current(s)) result=MI_CLIP_SKIPPED;
         if (!result) activity(s->activity,MI_CLIP_APPLYING,-1,0);
         int committed=sink.end(ctx,!result);
@@ -685,11 +705,9 @@ static int receive_stream(Stream *s,size_t n,FileSink sink) {
     acquire();
     write_epoch=0;
     release();
-    report(c,result);
     activity(s->activity,MI_CLIP_DONE,-1,result);
     send_reply(s->sock,c,s->wire,result==MI_CLIP_RECEIVED_FILES ? APPLIED :
                                   result==MI_CLIP_NO_SPACE ? NO_SPACE : SKIPPED);
-    return result;
 }
 
 static void receive_item(Socket server,Socket sock,const Config *c) {
@@ -715,7 +733,6 @@ static void receive_item(Socket server,Socket sock,const Config *c) {
     if (!transfer(sock,1,wire+REQUEST,RESPONSE-REQUEST,end,c) || !accepted) return;
     Activity a={c->epoch,0,kind};
     if (n>limit) {
-        report(c,MI_CLIP_LIMIT);
         activity(&a,MI_CLIP_DONE,-1,MI_CLIP_LIMIT);
         return;
     }
@@ -755,7 +772,6 @@ static void receive_item(Socket server,Socket sock,const Config *c) {
         }
         int result=repaired ? MI_CLIP_RECOVERED : ok ? result_for(kind,0) :
                    no_space ? MI_CLIP_NO_SPACE : MI_CLIP_SKIPPED;
-        report(c,result);
         activity(&a,MI_CLIP_DONE,-1,result);
         send_reply(sock,c,wire,ok ? APPLIED : no_space ? NO_SPACE : SKIPPED);
         if (ok && !repaired && watching)
@@ -825,7 +841,6 @@ static WORKER sender(void *unused) {
             }
         }
         if (result) {
-            report(&c,result);
             activity(&a,MI_CLIP_DONE,-1,result);
         } else if (a.token) activity(&a,MI_CLIP_HIDE,-1,0);
         if (payload) {
