@@ -13,9 +13,9 @@ permissions:
 jobs:
   macos:
     name: macOS (Apple Silicon)
-    # 正式构建在 Apple Silicon 上运行原生剪贴板测试。手动触发时在 Intel 主机交叉验证。
-    # 两者均用 build.sh 显式指定 arm64，并从打包后的 DMG 校验架构。
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'macos-15-intel' || 'macos-26' }}
+    # 候选版本在 macOS 15 测试，主分支和正式发布在 macOS 26 测试，均为 Apple Silicon。
+    # 手动触发时在 Intel 主机交叉验证。所有构建显式指定 arm64 并检查 DMG 内的架构。
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'macos-15-intel' || startsWith(github.ref, 'refs/heads/release-') && 'macos-15' || 'macos-26' }}
     steps:
       - uses: actions/checkout@v4
 
