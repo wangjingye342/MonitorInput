@@ -15,7 +15,7 @@ struct ClipboardNotice {
         case Int(MI_CLIP_FILE_MISSING): return "文件已移动或删除"
         case Int(MI_CLIP_FILE_CHANGED): return "文件已更改，请重新拷贝"
         case Int(MI_CLIP_FILE_KIND): return "仅支持本地普通文件"
-        case Int(MI_CLIP_FILE_REFERENCE): return "未取得本地文件，请另存后拷贝"
+        case Int(MI_CLIP_FILE_REFERENCE): return "未取得文件，请先另存"
         case Int(MI_CLIP_FILE_UNAVAILABLE): return "文件读取失败，请重试"
         default: return nil
         }

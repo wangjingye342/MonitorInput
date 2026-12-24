@@ -381,6 +381,18 @@ struct ClipboardTests {
         let plain = chat.poll()!
         precondition(chat.announcedKind == .text && chat.fileSnapshot(plain) == nil)
 
+        // Publish a legacy board-level list. AppKit may also synthesize
+        // modern file URLs. Either route must retain the whole selection.
+        let secondReport = temp.appendingPathComponent("第二份.pdf")
+        try contents.write(to: secondReport)
+        let names = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+        board.declareTypes([names], owner: nil)
+        let selected = [report.path, secondReport.path]
+        precondition(board.setPropertyList(selected, forType: names))
+        guard let legacyCopy = chat.poll(), let documents = chat.fileSnapshot(legacyCopy),
+              documents.map({ ClipboardContent.localPath($0.path) }) == selected.map(ClipboardContent.localPath)
+        else { fatalError("Legacy file list lost a document") }
+
         let photo = temp.appendingPathComponent("图片.png")
         try png.write(to: photo)
         for value in [photo.absoluteString, photo.absoluteString.replacingOccurrences(of: "file:///", with: "file://localhost/")] {

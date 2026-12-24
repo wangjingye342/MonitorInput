@@ -10,13 +10,13 @@ do {
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     let history = Permissions.History(defaults: defaults)
-    precondition(history.manual == [.network, .clipboard, .files])
-    precondition(history.take(.files) == [.clipboard, .files])
+    precondition(history.manual == [.network, .clipboard, .files, .disk])
+    precondition(history.take(.files) == [.clipboard, .files, .disk])
     precondition(history.take(.clipboard).isEmpty)
     precondition(history.take(.network) == [.network])
     let restored = Permissions.History(defaults: UserDefaults(suiteName: suite)!)
     precondition(restored.take(.network).isEmpty && restored.take(.files).isEmpty)
-    precondition(!restored.manual.contains(.disk))
+    precondition(restored.manual.contains(.disk))
     precondition(restored.take(.files, denied: true) == [.files, .disk])
     precondition(restored.take(.files, denied: true).isEmpty && restored.manual.contains(.disk))
     for pane in [Permissions.Pane.network, .clipboard] {
@@ -25,7 +25,7 @@ do {
     }
     defaults.removePersistentDomain(forName: suite)
     precondition(history.take(.clipboard) == [.clipboard])
-    precondition(history.take(.files) == [.files])
+    precondition(history.take(.files) == [.files, .disk])
     let routes: [Permissions.Pane: String] = [
         .network: "Privacy_LocalNetwork", .clipboard: "Privacy_Pasteboard",
         .files: "Privacy_FilesAndFolders", .disk: "Privacy_AllFiles"
@@ -161,6 +161,20 @@ precondition(["剪贴板同步", "同步图片", "同步文本", "同步文件",
 content.cacheDisplay(in:content.bounds,to:bitmap)
 try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-pairing.png"))
 window.close()
+
+// The manual view uses the same layout as a merged first-use prompt.
+Permissions.showGuide()
+let guide = app.windows.first { $0.title == "MonitorInput · 权限说明" }!
+let privacy = guide.contentView!
+privacy.layoutSubtreeIfNeeded()
+guide.displayIfNeeded()
+let headings = visibleLabels(privacy)
+precondition(Permissions.Pane.allCases.allSatisfy { headings.contains($0.title) })
+precondition(privacy.bounds.width >= 398 && privacy.bounds.height > 180)
+let guidePreview = privacy.bitmapImageRepForCachingDisplay(in: privacy.bounds)!
+privacy.cacheDisplay(in: privacy.bounds, to: guidePreview)
+try guidePreview.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath:"mac-permissions.png"))
+guide.close()
 
 // Synthetic status events only. Exercise the same non-activating panel used
 // by the menu bar app without starting clipboard or network monitoring.

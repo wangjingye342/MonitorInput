@@ -23,7 +23,7 @@ enum Permissions {
             case .network: return "允许 MonitorInput 发现并连接同一局域网的电脑，才能远程切换输入源或同步剪贴板。"
             case .clipboard: return "同步时需要读取新复制的内容。若系统询问，请选「允许」。只会发送你已开启的类型。"
             case .files: return "发送文件时，请允许读取文件所在的文件夹。只需开启用到的目录，授权后重新拷贝文件。"
-            case .disk: return "若微信等应用的受保护文件仍无法读取，建议先另存到可访问的文件夹。只有确需直接读取时才考虑此权限，它允许访问其他应用的私密数据。"
+            case .disk: return "普通文件无需开启。微信目录受限时，可先另存文件再拷贝。若需直接读取，可在这里手动授权。这也允许访问其他应用的私密数据。"
             }
         }
 
@@ -62,18 +62,12 @@ enum Permissions {
             defaults.set(true, forKey: key)
             if pane == .files {
                 if denied { return [.files, .disk] }
-                return take(.clipboard).union([.files])
+                return take(.clipboard).union([.files, .disk])
             }
             return [pane]
         }
 
-        var manual: Set<Pane> {
-            var panes: Set<Pane> = [.network, .clipboard, .files]
-            if defaults.bool(forKey: "PermissionGuide." + Pane.files.rawValue + ".denied") {
-                panes.insert(.disk)
-            }
-            return panes
-        }
+        var manual: Set<Pane> { Set(Pane.allCases) }
     }
 
     private static let history = History(defaults: .standard)

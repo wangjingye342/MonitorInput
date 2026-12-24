@@ -215,11 +215,20 @@ final class ImageClipboard {
             // The old AppKit list can contain multiple paths in one item.
             guard !types.contains(.fileURL), types.contains(Self.filenames),
                   (1...32).contains(paths.count),
-                  let items = board.pasteboardItems, items.count <= 1,
+                  let items = board.pasteboardItems, items.count <= 1 || items.count == paths.count,
                   items.allSatisfy({ Self.unrestricted($0.types) }),
                   board.propertyList(forType: Self.filenames) as? [String] == paths else { return nil }
             urls = paths.compactMap(Self.filenameURL)
             guard urls.count == paths.count else { return nil }
+            if items.count > 1 || items.contains(where: { $0.types.contains(.fileURL) }) {
+                guard items.count == paths.count else { return nil }
+                for (item, url) in zip(items, urls) {
+                    guard let raw = item.data(forType: .fileURL),
+                          let file = Self.pasteboardFileURL(raw),
+                          ClipboardContent.localPath(file.path) == ClipboardContent.localPath(url.path)
+                    else { return nil }
+                }
+            }
         } else {
             guard let items = currentItems(expected, kind: .files) else { return nil }
             for item in items {
