@@ -21,7 +21,7 @@
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>通过局域网发现已配对的电脑，协同切换共享显示器的输入源。</string>
+    <string>通过局域网发现另一台电脑，协同切换显示器输入源。双方开启图片同步后，也用于传输新复制的图片。</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>

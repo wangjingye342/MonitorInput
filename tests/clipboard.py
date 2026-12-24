@@ -83,8 +83,10 @@ def peer(lib, port, pipe):
             resume.clear()
         elif cmd == "release":
             resume.set()
+        elif cmd == "matches":
+            value = image == (fixture(*args) if args else None)
         elif cmd == "state":
-            value = (api.mi_clip_status(), writes, reads, writing.is_set(), zlib.crc32(image or b""))
+            value = (api.mi_clip_status(), writes, reads, writing.is_set())
         elif cmd == "stop":
             api.mi_clip_disable()
             os._exit(0)
@@ -148,6 +150,49 @@ def check_identity():
     assert not binding(b"") and not binding(b"bad") and not binding(pin, b"wrong")
 
 
+def verify_transport():
+    # An isolated relay introduces a transmission error. The image must
+    # not appear in clear on the wire and a failed transfer cannot be pasted.
+    def read_exact(sock, size):
+        data = bytearray()
+        while len(data) < size:
+            chunk = sock.recv(size - len(data))
+            assert chunk
+            data.extend(chunk)
+        return data
+
+    with reserve() as relay:
+        relay.listen()
+        relay.settimeout(5)
+        a("enable", relay.getsockname()[1], 30, KEY)
+        a("copy", 10)
+        with relay.accept()[0] as client, socket.create_connection((HOST, b.port), timeout=4) as server:
+            client.settimeout(4)
+            hello = read_exact(client, 48)
+            server.sendall(hello)
+            client.sendall(read_exact(server, 41))
+            encrypted = read_exact(client, 16 + len(fixture(10)))
+            assert b"\x89PNG\r\n\x1a\n" not in encrypted
+            encrypted[-1] ^= 1
+            server.sendall(encrypted)
+            assert server.recv(1) == b""
+    wait(lambda: a("state")[0] == UNREACHABLE)
+    assert b("state")[1] == 2 and b("matches", 9, True)
+
+    # No payload at all until the receiver authenticates the challenge.
+    with reserve() as relay:
+        relay.listen()
+        relay.settimeout(5)
+        a("enable", relay.getsockname()[1], 30, KEY)
+        a("copy", 11)
+        with relay.accept()[0] as client:
+            client.settimeout(4)
+            read_exact(client, 48)
+            client.sendall(bytes(41))
+            assert client.recv(1) == b""
+    wait(lambda: a("state")[0] == UNREACHABLE)
+
+
 def test():
     a.enable(b)
     b.enable(a)
@@ -156,7 +201,7 @@ def test():
     assert a("state")[:2] == b("state")[:2] == (READY, 0)
     a("copy", 1)
     wait(lambda: a("state")[0] == SENT)
-    assert b("state")[:2] == (RECEIVED, 1) and b("state")[4] == zlib.crc32(fixture(1))
+    assert b("state")[:2] == (RECEIVED, 1) and b("matches", 1)
     # Duplicate event and an immediate republication without a native marker.
     a("event")
     b("event")
@@ -165,7 +210,7 @@ def test():
     assert a("state")[1:3] == (0, 2) and b("state")[1] == 1
     b("copy", 2)
     wait(lambda: b("state")[0] == SENT)
-    assert a("state")[:2] == (RECEIVED, 1) and a("state")[4] == zlib.crc32(fixture(2))
+    assert a("state")[:2] == (RECEIVED, 1) and a("matches", 2)
 
     # A local change made while an incoming item is being decoded must win.
     b("hold")
@@ -174,7 +219,7 @@ def test():
     b("copy")
     b("release")
     wait(lambda: a("state")[0] == SKIPPED)
-    assert b("state")[1] == 1 and b("state")[4] == 0
+    assert b("state")[1] == 1 and b("matches")
     b("hold")
     a("copy", 4)
     wait(lambda: b("state")[3])
@@ -202,7 +247,7 @@ def test():
     b.enable(a)
     a("copy", 9, True)
     wait(lambda: a("state")[0] == SENT)
-    assert b("state")[1] == 2 and b("state")[4] == zlib.crc32(fixture(9, True))
+    assert b("state")[1] == 2 and b("matches", 9, True)
 
 
 if __name__ == "__main__":
@@ -212,6 +257,7 @@ if __name__ == "__main__":
         a, b = Device(x.getsockname()[1]), Device(y.getsockname()[1])
     try:
         test()
+        verify_transport()
     finally:
         a.stop()
         b.stop()

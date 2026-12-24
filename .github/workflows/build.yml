@@ -13,8 +13,9 @@ permissions:
 jobs:
   macos:
     name: macOS (Apple Silicon)
-    # 与发布版一致，原生验证 arm64 的显示接口和 AppKit 界面。
-    runs-on: macos-26
+    # main 在 Apple Silicon 上验证，发布构建也在 Intel 主机上跑原生测试。
+    # 两者均用 build.sh 显式指定 arm64，并从打包后的 DMG 校验架构。
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'macos-26' || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
 
