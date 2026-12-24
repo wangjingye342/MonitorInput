@@ -287,10 +287,14 @@ struct ClipboardTests {
         publish(mixed("invalid reference", bytes: png))
         verifyImage(chat, bytes: png)
 
-        let legacy = NSPasteboardItem()
-        precondition(legacy.setPropertyList([path], forType: .init("NSFilenamesPboardType")))
-        precondition(legacy.setData(tiff, forType: .tiff))
-        publish(legacy)
+        // AppKit only permits the legacy filenames representation on the
+        // pasteboard itself. Exercise that combination at classification,
+        // then pass the equivalent modern item through the full pipeline.
+        let legacy: [NSPasteboard.PasteboardType] = [.init("NSFilenamesPboardType"), .tiff]
+        precondition(chat.classify(legacy) == .image && switching.classify(legacy) == nil)
+        let tiffItem = reference(url)
+        precondition(tiffItem.setData(tiff, forType: .tiff))
+        publish(tiffItem)
         verifyImage(chat, bytes: tiff)
         precondition(noImages.poll() == nil)
 
@@ -326,8 +330,9 @@ struct ClipboardTests {
             }
         }
 
+        precondition(chat.classify([.fileURL, .init("image/png")]) == .image)
         let mime = reference("invalid reference")
-        precondition(mime.setData(png, forType: .init("image/png")))
+        precondition(mime.setData(png, forType: .init("public.image")))
         publish(mime)
         verifyImage(chat, bytes: png)
 
@@ -362,7 +367,6 @@ struct ClipboardTests {
         guard case .unreadable = ImageClipboard.readOutgoing(limit: limit,
             snapshot: { chat.snapshot(bad, from: $0) })
         else { fatalError("Sent invalid local picture") }
-        print("WeChat inline images, URL-only pictures, Finder preservation, opt-outs, stale copies and WeType filtering passed.")
 
         // With file sync enabled, a competing WeType reference must not
         // queue an unsupported-file notification or disable image repair.
@@ -370,6 +374,7 @@ struct ClipboardTests {
         let replacement = chat.sequence
         precondition(chat.poll() == nil && finder.poll() == nil)
         precondition(chat.mayRepair(previous: replacement - 1, current: replacement))
+        print("WeChat inline images, URL-only pictures, Finder preservation, opt-outs, stale copies and WeType filtering passed.")
     }
 
     static func testContent(_ board: NSPasteboard, png: Data) throws {

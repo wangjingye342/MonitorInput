@@ -117,7 +117,7 @@ final class ImageClipboard {
 
     // Classify before checking permissions. A disabled file or picture must
     // never fall back to sending its path or alternate text representation.
-    private func classify(_ types: [Kind]) -> ClipboardKind? {
+    func classify(_ types: [NSPasteboard.PasteboardType]) -> ClipboardKind? {
         guard Self.unrestricted(types) else { return nil }
         let pixels = Self.representations.contains { types.contains($0) }
         if chatCopy && pixels { return .image }
