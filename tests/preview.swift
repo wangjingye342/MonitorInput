@@ -33,7 +33,10 @@ do {
     for (pane, query) in routes {
         var attempts: [URL] = []
         precondition(pane.open { attempts.append($0); return attempts.count == 2 })
-        precondition(attempts.count == 2 && attempts[0].query == query && attempts[1].query == nil)
+        // Foundation can treat the settings scheme as an opaque URI.
+        // Compare what is passed to NSWorkspace, including the pane suffix.
+        let root = "x-apple.systempreferences:com.apple.preference.security"
+        precondition(attempts.map { $0.absoluteString } == [root + "?" + query, root])
         precondition(attempts.allSatisfy { $0.scheme == "x-apple.systempreferences" })
         attempts.removeAll()
         precondition(pane.open { attempts.append($0); return true } && attempts.count == 1)

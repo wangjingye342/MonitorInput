@@ -387,10 +387,10 @@ struct ClipboardTests {
         try contents.write(to: secondReport)
         let names = NSPasteboard.PasteboardType("NSFilenamesPboardType")
         board.declareTypes([names], owner: nil)
-        let selected = [report.path, secondReport.path]
-        precondition(board.setPropertyList(selected, forType: names))
+        let legacySelection = [report.path, secondReport.path]
+        precondition(board.setPropertyList(legacySelection, forType: names))
         guard let legacyCopy = chat.poll(), let documents = chat.fileSnapshot(legacyCopy),
-              documents.map({ ClipboardContent.localPath($0.path) }) == selected.map(ClipboardContent.localPath)
+              documents.map({ ClipboardContent.localPath($0.path) }) == legacySelection.map(ClipboardContent.localPath)
         else { fatalError("Legacy file list lost a document") }
 
         let photo = temp.appendingPathComponent("图片.png")
