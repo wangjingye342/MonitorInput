@@ -1,8 +1,8 @@
 // update.h — 在线自动更新 + 本地就地替换
 //
 // 1. 在线更新（和 Mac 端 Update.swift 一致）：
-//    - 通过 Windows 原生 WinHTTP 请求 GitHub Releases API 对比版本号
-//    - 优先下载 MonitorInput-Setup-<ver>.exe，下载完成后静默安装并自动重启
+//    - 通过 WinHTTP 查询 GitHub Releases API，必要时改用公开发布页
+//    - 优先下载 MonitorInput-Setup-<ver>.exe，通过 SHA256SUMS.txt 校验后安装
 //    - 若 Release 只有单文件 MonitorInput-*.exe，则自动回退到就地替换流程
 // 2. 本地就地替换（兼容手动下载 exe 放进同目录的场景）：
 //    - 扫描同目录 MonitorInput*.exe，通过 --apply-update 助手进程替换并重启
@@ -14,6 +14,7 @@ typedef struct {
     char  tag[32];        // 例如 "v1.6.9"
     WCHAR url[512];       // GitHub 附件直链
     BOOL  isSetup;        // TRUE = 安装包 (MonitorInput-Setup-*.exe)
+    BOOL  viaRelease;     // API 不可用时，通过公开发布页的跳转检查版本
     BOOL  hasUpdate;      // TRUE = 远端版本高于当前版本
 } UpdateOnlineInfo;
 

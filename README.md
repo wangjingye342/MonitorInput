@@ -2,7 +2,7 @@
 
 在 Windows 托盘或 Mac 菜单栏里，点一下就能切换显示器输入源。两台电脑各用一根视频线连接同一台支持 DDC/CI 的显示器。如果本机无法访问这块屏，MonitorInput 可以委托正在显示画面的电脑代切。
 
-**v2.4 支持 Windows ↔ Windows、Windows ↔ Mac、Mac ↔ Mac 三种组合。** 每组由两台电脑和一块共享屏组成，Windows 可以同时使用其他独立显示器。硬件仍需支持通过 VCP `0x60` 读写输入源。
+**v2.4.1 支持 Windows ↔ Windows、Windows ↔ Mac、Mac ↔ Mac 三种组合。** 每组由两台电脑和一块共享屏组成，Windows 可以同时使用其他独立显示器。硬件仍需支持通过 VCP `0x60` 读写输入源。
 
 [下载最新版本](https://github.com/wangjingye342/MonitorInput/releases/latest) · [报告问题](https://github.com/wangjingye342/MonitorInput/issues)
 
@@ -13,6 +13,14 @@
 | 已安装旧版 | 两台电脑分别打开“设置 → 通用与诊断 → 检查更新”。ZIP 供 Mac 内置更新器使用 |
 
 Mac 版使用临时签名，未做 Apple 公证。首次打开前请核对来源，发布页含 SHA256SUMS.txt。
+
+## 应用内更新
+
+Windows 和 Mac 都可在 **设置 → 通用与诊断 → 检查更新** 中确认下载和安装。Windows 还会在启动时自动检查一次。Mac 请先把应用拖进“应用程序”，从磁盘映像运行时无法原地更新。
+
+从 v2.4.1 开始，如果 GitHub API 限流、超时或返回异常，两端会自动查询本项目的 [最新发布页](https://github.com/wangjingye342/MonitorInput/releases/latest)，从 GitHub 返回的跳转地址读取正式版本号。遇到限流后，会在等待期间直接使用发布页。安装前按该版本的 `SHA256SUMS.txt` 校验 Windows 安装包或 Mac 更新 ZIP。若 GitHub 发布页及下载服务也不可访问，需等网络恢复后重试。
+
+旧版还没有这条备用通道。旧版遇到限流时可以稍后再点“检查更新”，也可从发布页手动安装一次 v2.4.1 或更新版本。Windows 运行 EXE，Mac 用 DMG 中的应用替换原应用。
 
 ## 快捷面板
 
@@ -180,6 +188,7 @@ cd macos
 - `shared/clipboard.c` 使用独立的 TCP 连接和从联动凭据派生的认证及加密密钥，先验证对端，再用 Monocypher 的 XChaCha20-Poly1305 传送 PNG。`tests/clipboard.py` 在两个隔离进程间验证双向传图、凭据不匹配、大小限制、撤销授权和剪贴板冲突。`tests/imageclip.cpp` 使用模拟 Windows 剪贴板，`tests/image-settings.py` 验证注册表偏好和重连，`tests/mac-clipboard.swift` 使用独立的 Mac 粘贴板。
 - `tests/pair.c` 覆盖延迟启动、单向广播、丢包重试、候选冲突、对端身份和双屏隔离。
 - `tests/wire.c` 和 `tests/check_wire.py` 在两端验证消息认证、篡改、错误凭据及重复包。Windows 另有 `python tests/routing.py`，以模拟设备验证真实工作线程的目标路由和复制判定。`tests/display.c` 模拟显示驱动，检查旧快照清理、重启恢复、热插拔及拒绝复制时的行为。测试不会操作真实显示器。
+- `tests/update.c` 和 `tests/mac-update.swift` 模拟限流、网络失败、无效跳转和校验不通过。发布预检还运行 `--live`，模拟 API 限流后从公开发布页找到并下载当前版本，校验通过即结束，不执行安装。
 - CI 不能覆盖显示器固件行为。实机验收需分别检查双向代切、重启和延迟联网、睡眠唤醒、撤销配对以及独用屏的分辨率和位置。
 
 ## License

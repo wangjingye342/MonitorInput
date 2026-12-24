@@ -2,6 +2,8 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <winhttp.h>
+#include <bcrypt.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -15,7 +17,10 @@
 #define APP_EXE_NAME   L"MonitorInput.exe"
 #define APP_NEW_NAME   L"MonitorInput.new.exe"
 #define GH_API_HOST    L"api.github.com"
-#define GH_API_PATH    L"/repos/wangjingye342/MonitorInput/releases/latest"
+#define RELEASES "/wangjingye342/MonitorInput/releases/"
+#define GH_API_PATH    L"/repos" RELEASES "latest"
+#define GH_WEB_HOST    L"github.com"
+#define GH_WEB_PATH    L"" RELEASES "latest"
 
 // exe 所在目录，带结尾反斜杠
 static void exeDir(WCHAR *out, int cap) {
@@ -84,17 +89,85 @@ static const char *jsonFindString(const char *text, const char *key, char *out, 
     return *p == '"' ? p + 1 : p;
 }
 
-static BOOL endsWithIgnoreCase(const char *s, const char *suf) {
-    size_t sl = strlen(s), sufl = strlen(suf);
-    if (sl < sufl) return FALSE;
-    return _stricmp(s + sl - sufl, suf) == 0;
+// Only accept stable release tags from this project. Never use a URL or a
+// filename taken from a release note, HTML document or an arbitrary redirect.
+static BOOL stableTag(const char *tag) {
+    if (!tag || *tag++!='v') return FALSE;
+    for (int i=0;i<3;i++) {
+        size_t n=strspn(tag,"0123456789");
+        if (!n || n>9 || (n>1 && *tag=='0')) return FALSE;
+        tag+=n;
+        if (i<2 && *tag++!='.') return FALSE;
+    }
+    return !*tag;
 }
 
-static BOOL startsWithIgnoreCase(const char *s, const char *pre) {
-    return _strnicmp(s, pre, strlen(pre)) == 0;
+static void assetName(char name[80],const char *version,BOOL setup) {
+    snprintf(name,80,"MonitorInput-%s%s.exe",setup?"Setup-":"",version);
 }
 
-// ---------------- WinHTTP 辅助 ----------------
+static void assetPath(WCHAR path[256],const char *tag,const char *name) {
+    swprintf(path,256,L"" RELEASES "download/%hs/%hs",tag,name);
+}
+
+static BOOL releaseInfo(UpdateOnlineInfo *info,const char *current,const char *tag,
+                        const char *json) {
+    if (!stableTag(tag)) return FALSE;
+    UpdateOnlineInfo next={0};
+    strcpy(next.tag,tag);
+    strcpy(next.version,tag+1);
+    next.viaRelease=!json;
+    next.hasUpdate=Update_CompareVersion(next.version,current)>0;
+    if (next.hasUpdate) {
+        // Release filenames are part of the build contract. The fallback
+        // only needs the tag, regardless of changes to the HTML layout.
+        for (int setup=1;setup>=0;setup--) {
+            char name[80],expected[256];
+            assetName(name,next.version,setup);
+            snprintf(expected,sizeof expected,"https://github.com" RELEASES "download/%s/%s",tag,name);
+            if (json) {
+                char quoted[280];
+                snprintf(quoted,sizeof quoted,"\"%s\"",expected);
+                if (!strstr(json,quoted)) continue;
+            }
+            MultiByteToWideChar(CP_UTF8,0,expected,-1,next.url,512);
+            next.isSetup=setup;
+            break;
+        }
+        if (!*next.url) return FALSE;
+    }
+    *info=next;
+    return TRUE;
+}
+
+enum Endpoint { API, WEB, CHECKSUM, PACKAGE };
+typedef struct {
+    DWORD status, size;
+    BYTE *body;
+    char location[512];
+    time_t retryAt;
+} Response;
+typedef void (*Fetch)(enum Endpoint,const WCHAR *,Response *);
+
+static time_t retryTime(time_t now,const WCHAR *after,const WCHAR *reset) {
+    WCHAR *end;
+    long long seconds=wcstoll(after,&end,10);
+    if (*end || seconds<=0 || seconds>86400) {
+        SYSTEMTIME date;
+        FILETIME stamp;
+        seconds=0;
+        if (*after && WinHttpTimeToSystemTime(after,&date) && SystemTimeToFileTime(&date,&stamp)) {
+            ULARGE_INTEGER ticks;
+            ticks.LowPart=stamp.dwLowDateTime;
+            ticks.HighPart=stamp.dwHighDateTime;
+            long long delta=(long long)(ticks.QuadPart/10000000)-11644473600LL-now;
+            if (delta>0 && delta<=86400) seconds=delta;
+        }
+    }
+    long long ts=wcstoll(reset,&end,10);
+    if (!*end && ts>now && ts-now<=86400 && ts-now>seconds) seconds=ts-now;
+    return now+(seconds ? seconds : 60)+1;
+}
 
 static HINTERNET openHttpSession(void) {
     HINTERNET h = WinHttpOpen(L"MonitorInput-Updater/1.0",
@@ -110,241 +183,221 @@ static HINTERNET openHttpSession(void) {
     return h;
 }
 
-BOOL Update_CheckOnline(const char *currentVersion, UpdateOnlineInfo *out) {
-    if (!out) return FALSE;
-    ZeroMemory(out, sizeof(*out));
+static BOOL trustedAsset(HINTERNET request) {
+    WCHAR target[4096];
+    DWORD length=sizeof target;
+    if (!WinHttpQueryOption(request,WINHTTP_OPTION_URL,target,&length)) return FALSE;
+    static const WCHAR *allowed[]={
+        L"https://github.com" RELEASES "download/",
+        L"https://release-assets.githubusercontent.com/",
+        L"https://objects.githubusercontent.com/",
+        L"https://github-releases.githubusercontent.com/"
+    };
+    for (size_t i=0;i<sizeof allowed/sizeof *allowed;i++)
+        if (!_wcsnicmp(target,allowed[i],wcslen(allowed[i]))) return TRUE;
+    return FALSE;
+}
 
-    HINTERNET hSession = openHttpSession();
-    if (!hSession) return FALSE;
-    WinHttpSetTimeouts(hSession, 12000, 12000, 15000, 15000);
-
-    HINTERNET hConnect = WinHttpConnect(hSession, GH_API_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!hConnect) { WinHttpCloseHandle(hSession); return FALSE; }
-
-    HINTERNET hReq = WinHttpOpenRequest(hConnect, L"GET", GH_API_PATH, NULL,
-                                        WINHTTP_NO_REFERER,
-                                        WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                        WINHTTP_FLAG_SECURE);
-    if (!hReq) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return FALSE;
-    }
-
-    WinHttpAddRequestHeaders(hReq,
-        L"Accept: application/vnd.github+json\r\n",
-        (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
-
-    BOOL ok = WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
-           && WinHttpReceiveResponse(hReq, NULL);
-
-    DWORD status = 0, statusSize = sizeof(status);
-    if (ok) {
-        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
-                            WINHTTP_NO_HEADER_INDEX);
-        if (status != 200) ok = FALSE;
-    }
-
-    // 读取响应 JSON（上限 512 KB）
-    char *body = NULL;
-    DWORD total = 0, cap = 65536;
-    if (ok) {
-        body = (char *)malloc(cap);
-        if (!body) ok = FALSE;
-    }
-
-    while (ok) {
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(hReq, &avail)) { ok = FALSE; break; }
-        if (!avail) break;
-        if (total + avail + 1 > cap) {
-            if (cap >= 512 * 1024) break;
-            cap *= 2;
-            char *nb = (char *)realloc(body, cap);
-            if (!nb) { ok = FALSE; break; }
-            body = nb;
+static BOOL readResponse(HINTERNET request,Response *r,DWORD limit) {
+    DWORD cap=0;
+    for (;;) {
+        BYTE buf[32768];
+        DWORD n=0;
+        if (!WinHttpReadData(request,buf,sizeof buf,&n)) return FALSE;
+        if (!n) break;
+        if (n>limit-r->size) return FALSE;
+        if (r->size+n>cap) {
+            cap=cap?cap*2:sizeof buf;
+            if (cap>limit) cap=limit;
+            BYTE *data=realloc(r->body,(size_t)cap+1);
+            if (!data) return FALSE;
+            r->body=data;
         }
-        DWORD rd = 0;
-        if (!WinHttpReadData(hReq, body + total, avail, &rd) || rd == 0) break;
-        total += rd;
+        memcpy(r->body+r->size,buf,n);
+        r->size+=n;
     }
-
-    WinHttpCloseHandle(hReq);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-
-    if (!ok || !body || total == 0) {
-        free(body);
-        return FALSE;
-    }
-    body[total] = 0;
-
-    char tag[32] = "";
-    if (!jsonFindString(body, "tag_name", tag, sizeof(tag)) || !tag[0]) {
-        free(body);
-        return FALSE;
-    }
-
-    strncpy(out->tag, tag, sizeof(out->tag) - 1);
-    const char *ver = (tag[0] == 'v' || tag[0] == 'V') ? tag + 1 : tag;
-    strncpy(out->version, ver, sizeof(out->version) - 1);
-
-    if (Update_CompareVersion(out->version, currentVersion) <= 0) {
-        out->hasUpdate = FALSE;
-        free(body);
-        return TRUE;
-    }
-
-    // 在 "assets" 中寻找 Windows 产物：优先安装包 MonitorInput-Setup*.exe，其次单文件 MonitorInput*.exe
-    const char *assets = strstr(body, "\"assets\"");
-    char bestUrl[512] = "";
-    BOOL bestIsSetup = FALSE;
-
-    if (assets) {
-        const char *scan = assets;
-        while (scan) {
-            char name[128] = "";
-            const char *afterName = jsonFindString(scan, "name", name, sizeof(name));
-            if (!afterName) break;
-
-            char dlUrl[512] = "";
-            const char *afterUrl = jsonFindString(afterName, "browser_download_url", dlUrl, sizeof(dlUrl));
-            if (!afterUrl) break;
-
-            if (startsWithIgnoreCase(name, "MonitorInput") && endsWithIgnoreCase(name, ".exe")) {
-                BOOL isSetup = (strstr(name, "Setup") != NULL || strstr(name, "setup") != NULL);
-                if (isSetup) {
-                    strncpy(bestUrl, dlUrl, sizeof(bestUrl) - 1);
-                    bestIsSetup = TRUE;
-                    break;
-                } else if (!bestUrl[0]) {
-                    strncpy(bestUrl, dlUrl, sizeof(bestUrl) - 1);
-                    bestIsSetup = FALSE;
-                }
-            }
-            scan = afterUrl;
-        }
-    }
-
-    free(body);
-
-    if (!bestUrl[0]) {
-        out->hasUpdate = FALSE;
-        return TRUE;
-    }
-
-    MultiByteToWideChar(CP_UTF8, 0, bestUrl, -1, out->url, 512);
-    out->url[511] = 0;
-    out->isSetup = bestIsSetup;
-    out->hasUpdate = TRUE;
+    if (!r->size) return FALSE;
+    r->body[r->size]=0;
     return TRUE;
 }
 
-BOOL Update_Download(const UpdateOnlineInfo *info, WCHAR *outPath, int cap) {
-    if (!info || !info->url[0] || !outPath || cap <= 0) return FALSE;
-
-    URL_COMPONENTS uc;
-    ZeroMemory(&uc, sizeof(uc));
-    uc.dwStructSize = sizeof(uc);
-    WCHAR host[256] = L"";
-    WCHAR path[1024] = L"";
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = 256;
-    uc.lpszUrlPath = path;
-    uc.dwUrlPathLength = 1024;
-    if (!WinHttpCrackUrl(info->url, 0, 0, &uc)) return FALSE;
-
-    // 目标路径：安装包放 %TEMP%，单文件放 exe 同目录 MonitorInput.new.exe
-    WCHAR dest[MAX_PATH] = L"";
-    if (info->isSetup) {
-        WCHAR tmpDir[MAX_PATH] = L"";
-        if (!GetTempPathW(MAX_PATH, tmpDir)) return FALSE;
-        WCHAR wver[32] = L"";
-        MultiByteToWideChar(CP_UTF8, 0, info->version, -1, wver, 32);
-        swprintf(dest, MAX_PATH, L"%sMonitorInput-Setup-%s.exe", tmpDir, wver[0] ? wver : L"latest");
-    } else {
-        WCHAR dir[MAX_PATH] = L"";
-        exeDir(dir, MAX_PATH);
-        swprintf(dest, MAX_PATH, L"%s%s", dir, APP_NEW_NAME);
+static void fetch(enum Endpoint route,const WCHAR *path,Response *r) {
+    HINTERNET session=openHttpSession(),connect=NULL,request=NULL;
+    if (!session) return;
+    int timeout=route==PACKAGE ? 60000 : (route==API ? 6000 : 12000);
+    WinHttpSetTimeouts(session,5000,6000,timeout,timeout);
+    connect=WinHttpConnect(session,route==API ? GH_API_HOST : GH_WEB_HOST,INTERNET_DEFAULT_HTTPS_PORT,0);
+    if (!connect) goto done;
+    request=WinHttpOpenRequest(connect,L"GET",path,NULL,WINHTTP_NO_REFERER,
+                                WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE|WINHTTP_FLAG_REFRESH);
+    if (!request) goto done;
+    // Inspect the release redirect without downloading the HTML. Only the
+    // two pinned asset paths can follow GitHub's HTTPS CDN redirects.
+    DWORD policy=route==API || route==WEB ? WINHTTP_OPTION_REDIRECT_POLICY_NEVER :
+                                          WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    if (!WinHttpSetOption(request,WINHTTP_OPTION_REDIRECT_POLICY,&policy,sizeof policy)) goto done;
+    const WCHAR *headers=route==API ? L"Accept: application/vnd.github+json\r\n" : NULL;
+    if (!WinHttpSendRequest(request,headers,headers?(DWORD)-1:0,NULL,0,0,0) ||
+        !WinHttpReceiveResponse(request,NULL)) goto done;
+    DWORD len=sizeof r->status;
+    if (!WinHttpQueryHeaders(request,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
+                             NULL,&r->status,&len,NULL)) goto done;
+    if (route==WEB) {
+        WCHAR location[512];
+        len=sizeof location;
+        if (WinHttpQueryHeaders(request,WINHTTP_QUERY_LOCATION,NULL,location,&len,NULL))
+            WideCharToMultiByte(CP_UTF8,0,location,-1,r->location,sizeof r->location,NULL,NULL);
+    } else if (route==API && (r->status==403 || r->status==429)) {
+        WCHAR after[48]=L"",reset[48]=L"";
+        len=sizeof after;
+        WinHttpQueryHeaders(request,WINHTTP_QUERY_CUSTOM,L"Retry-After",after,&len,NULL);
+        len=sizeof reset;
+        WinHttpQueryHeaders(request,WINHTTP_QUERY_CUSTOM,L"X-RateLimit-Reset",reset,&len,NULL);
+        r->retryAt=retryTime(time(NULL),after,reset);
+    } else if (r->status==200) {
+        DWORD limit=route==PACKAGE ? 64*1024*1024 : (route==API ? 512*1024 : 65536);
+        if ((route!=API && !trustedAsset(request)) || !readResponse(request,r,limit))
+            r->status=0;
     }
+done:
+    if (request) WinHttpCloseHandle(request);
+    if (connect) WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
+}
 
-    WCHAR part[MAX_PATH] = L"";
-    swprintf(part, MAX_PATH, L"%s.part", dest);
-
-    HINTERNET hSession = openHttpSession();
-    if (!hSession) return FALSE;
-    WinHttpSetTimeouts(hSession, 15000, 15000, 30000, 120000);
-
-    HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
-    if (!hConnect) { WinHttpCloseHandle(hSession); return FALSE; }
-
-    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET hReq = WinHttpOpenRequest(hConnect, L"GET", path, NULL,
-                                        WINHTTP_NO_REFERER,
-                                        WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                        flags);
-    if (!hReq) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return FALSE;
+static BOOL checkLatest(const char *current,UpdateOnlineInfo *info,Fetch get,time_t *retryAt) {
+    if (!info || !current) return FALSE;
+    ZeroMemory(info,sizeof *info);
+    if (time(NULL)>=*retryAt) {
+        Response api={0};
+        get(API,GH_API_PATH,&api);
+        char tag[32];
+        BOOL ok=api.status==200 && api.body &&
+                jsonFindString((char *)api.body,"tag_name",tag,sizeof tag) &&
+                releaseInfo(info,current,tag,(char *)api.body);
+        if (api.status==403 || api.status==429)
+            *retryAt=api.retryAt ? api.retryAt : time(NULL)+60;
+        free(api.body);
+        if (ok) return TRUE;
     }
+    Response page={0};
+    get(WEB,GH_WEB_PATH,&page);
+    free(page.body);
+    if (page.status!=301 && page.status!=302 && page.status!=303 &&
+        page.status!=307 && page.status!=308) return FALSE;
+    const char *url=page.location;
+    static const char host[]="https://github.com",prefix[]=RELEASES "tag/";
+    if (!strncmp(url,host,sizeof host-1)) url+=sizeof host-1;
+    return !strncmp(url,prefix,sizeof prefix-1) &&
+           releaseInfo(info,current,url+sizeof prefix-1,NULL);
+}
 
-    BOOL ok = WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
-           && WinHttpReceiveResponse(hReq, NULL);
-
-    DWORD status = 0, statusSize = sizeof(status);
-    if (ok) {
-        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
-                            WINHTTP_NO_HEADER_INDEX);
-        if (status != 200) ok = FALSE;
+BOOL Update_CheckOnline(const char *currentVersion,UpdateOnlineInfo *out) {
+    // Respect the API's backoff across restarts. A manual check still works
+    // via the ordinary public release redirect throughout the cooldown.
+    static const WCHAR key[]=L"Software\\MonitorInputSwitcher";
+    static const WCHAR value[]=L"UpdateAPIRetry";
+    ULONGLONG saved=0;
+    DWORD size=sizeof saved;
+    RegGetValueW(HKEY_CURRENT_USER,key,value,RRF_RT_REG_QWORD|RRF_ZEROONFAILURE,NULL,&saved,&size);
+    time_t now=time(NULL);
+    time_t retry=saved>(ULONGLONG)now && saved<=(ULONGLONG)now+86401 ? (time_t)saved : 0;
+    BOOL ok=checkLatest(currentVersion,out,fetch,&retry);
+    if (saved!=(ULONGLONG)retry) {
+        saved=(ULONGLONG)retry;
+        RegSetKeyValueW(HKEY_CURRENT_USER,key,value,REG_QWORD,&saved,sizeof saved);
     }
+    return ok;
+}
 
-    HANDLE hf = INVALID_HANDLE_VALUE;
-    DWORD totalBytes = 0;
-    if (ok) {
-        hf = CreateFileW(part, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hf == INVALID_HANDLE_VALUE) ok = FALSE;
-    }
-
-    BYTE buf[32768];
-    while (ok) {
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(hReq, &avail)) { ok = FALSE; break; }
-        if (!avail) break;
-        while (avail > 0) {
-            DWORD chunk = avail > sizeof(buf) ? sizeof(buf) : avail;
-            DWORD rd = 0;
-            if (!WinHttpReadData(hReq, buf, chunk, &rd) || rd == 0) { ok = FALSE; break; }
-            DWORD wr = 0;
-            if (!WriteFile(hf, buf, rd, &wr, NULL) || wr != rd) { ok = FALSE; break; }
-            totalBytes += rd;
-            avail -= rd;
+// SHA256SUMS.txt is generated alongside both packages in the release job.
+// Reject ambiguous entries and check the exact asset before writing any EXE.
+static BOOL checksum(const char *manifest,const char *name,BYTE hash[32]) {
+    BOOL found=FALSE;
+    while (*manifest) {
+        size_t n=strcspn(manifest,"\r\n");
+        if (n==66+strlen(name) && manifest[64]==' ' &&
+            (manifest[65]==' ' || manifest[65]=='*') && !memcmp(manifest+66,name,n-66)) {
+            if (found || strspn(manifest,"0123456789abcdefABCDEF")!=64) return FALSE;
+            for (int i=0;i<32;i++) {
+                char hex[3]={manifest[i*2],manifest[i*2+1],0};
+                hash[i]=(BYTE)strtoul(hex,NULL,16);
+            }
+            found=TRUE;
         }
+        manifest+=n;
+        manifest+=strspn(manifest,"\r\n");
     }
+    return found;
+}
 
-    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
-    WinHttpCloseHandle(hReq);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
+static BOOL verifiedPackage(const Response *file,const BYTE expected[32]) {
+    if (file->status!=200 || !file->body || file->size<65536 ||
+        file->body[0]!='M' || file->body[1]!='Z') return FALSE;
+    BCRYPT_ALG_HANDLE alg=NULL;
+    BYTE actual[32];
+    if (BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,NULL,0)<0) return FALSE;
+    BOOL ok=BCryptHash(alg,NULL,0,file->body,file->size,actual,sizeof actual)>=0 &&
+            !memcmp(actual,expected,sizeof actual);
+    BCryptCloseAlgorithmProvider(alg,0);
+    return ok;
+}
 
-    // 防止误把短错误页当成可执行文件运行
-    if (!ok || totalBytes < 65536) {
+static BOOL savePackage(const Response *file,BOOL setup,const char *version,WCHAR *outPath,int cap) {
+    WCHAR dir[MAX_PATH]={0},dest[MAX_PATH]={0},part[MAX_PATH]={0};
+    ULONG random=0;
+    if (BCryptGenRandom(NULL,(BYTE *)&random,sizeof random,BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0) return FALSE;
+    int n;
+    if (setup) {
+        DWORD count=GetTempPathW(MAX_PATH,dir);
+        if (!count || count>=MAX_PATH) return FALSE;
+        n=swprintf(dest,MAX_PATH,L"%lsMonitorInput-Setup-%hs-%08lx.exe",dir,version,random);
+    } else {
+        exeDir(dir,MAX_PATH);
+        n=swprintf(dest,MAX_PATH,L"%ls%ls",dir,APP_NEW_NAME);
+    }
+    if (n<=0 || n>=MAX_PATH || n>=cap) return FALSE;
+    n=swprintf(part,MAX_PATH,L"%ls.%08lx.part",dest,random);
+    if (n<=0 || n>=MAX_PATH) return FALSE;
+    HANDLE f=CreateFileW(part,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+    if (f==INVALID_HANDLE_VALUE) return FALSE;
+    DWORD written=0;
+    BOOL ok=WriteFile(f,file->body,file->size,&written,NULL) && written==file->size;
+    CloseHandle(f);
+    if (!ok || !MoveFileExW(part,dest,setup ? 0 : MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(part);
         return FALSE;
     }
-
-    if (!MoveFileExW(part, dest, MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(part);
-        return FALSE;
-    }
-
-    wcsncpy(outPath, dest, cap - 1);
-    outPath[cap - 1] = 0;
+    wcscpy(outPath,dest);
     return TRUE;
+}
+
+static BOOL download(const UpdateOnlineInfo *info,WCHAR *outPath,int cap,Fetch get) {
+    if (!outPath || cap<=0) return FALSE;
+    *outPath=0;
+    if (!info || !info->hasUpdate || !stableTag(info->tag) || strcmp(info->tag+1,info->version))
+        return FALSE;
+    WCHAR path[256];
+    char name[80];
+    assetName(name,info->version,info->isSetup);
+    assetPath(path,info->tag,"SHA256SUMS.txt");
+    Response list={0};
+    get(CHECKSUM,path,&list);
+    BYTE expected[32];
+    BOOL ok=list.status==200 && list.body && checksum((char *)list.body,name,expected);
+    free(list.body);
+    if (!ok) return FALSE;
+
+    assetPath(path,info->tag,name);
+    Response file={0};
+    get(PACKAGE,path,&file);
+    ok=verifiedPackage(&file,expected) && savePackage(&file,info->isSetup,info->version,outPath,cap);
+    free(file.body);
+    return ok;
+}
+
+BOOL Update_Download(const UpdateOnlineInfo *info,WCHAR *outPath,int cap) {
+    return download(info,outPath,cap,fetch);
 }
 
 BOOL Update_RunDownloaded(const WCHAR *path, BOOL isSetup) {

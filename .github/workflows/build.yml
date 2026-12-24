@@ -33,6 +33,14 @@ jobs:
           clang -O2 -dynamiclib tests/clipboard.c shared/wire.c shared/monocypher/monocypher.c -o clipboard.dylib
           python3 tests/clipboard.py ./clipboard.dylib
 
+      - name: Test Mac update channels
+        run: |
+          swiftc macos/Sources/Update.swift tests/mac-update.swift -o update-test
+          ./update-test
+      - name: Verify public Mac release without installing
+        if: startsWith(github.ref, 'refs/heads/release-')
+        run: ./update-test --live
+
       - name: Test display preferences
         run: |
           swiftc macos/Sources/DisplayMemory.swift tests/display-memory.swift -o memory-test
@@ -145,6 +153,13 @@ jobs:
           g++ -O2 -static tests/imageclip.cpp -o imageclip-test.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32
           ./imageclip-test.exe
           gcc -O2 -shared tests/clipboard.c shared/wire.c shared/monocypher/monocypher.c -lbcrypt -lws2_32 -o clipboard.dll
+      - name: Test Windows update channels
+        run: |
+          gcc -O2 -static tests/update.c -o update-test.exe -lwinhttp -lbcrypt -lshell32 -ladvapi32
+          ./update-test.exe
+      - name: Verify public Windows release without installing
+        if: startsWith(github.ref, 'refs/heads/release-')
+        run: ./update-test.exe --live
       - name: Check Windows HMAC compatibility
         shell: pwsh
         run: |

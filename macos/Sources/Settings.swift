@@ -213,6 +213,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
     private var diagView: NSTextView?
     private var verLabel: NSTextField?
+    private weak var updateButton: NSButton?
+    private var updateProgress: String? { didSet { refreshUpdateButton() } }
+
+    private func refreshUpdateButton() {
+        updateButton?.title = updateProgress ?? "检查更新"
+        updateButton?.isEnabled = updateProgress == nil
+    }
 
     func reloadForExternalSync() {
         guard window != nil else { return }
@@ -671,6 +678,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let updBtn = NSButton(title: "检查更新", target: self, action: #selector(doUpdate))
         updBtn.bezelStyle = .rounded
         updBtn.controlSize = .small
+        updateButton = updBtn
+        refreshUpdateButton()
         let aboutBtn = NSButton(title: "关于", target: self, action: #selector(doAbout))
         aboutBtn.bezelStyle = .rounded
         aboutBtn.controlSize = .small
@@ -944,41 +953,40 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func doUpdate() {
+        guard updateProgress == nil else { return }
         NSApp.activate(ignoringOtherApps: true)
-        Update.check { [weak self] info in
-            DispatchQueue.main.async {
-                guard self != nil else { return }
+        updateProgress = "正在检查…"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.updateProgress = nil }
+            var installing = false
+            do {
+                let info = try await Update.client.check(current: Update.currentVersion)
+                guard self.window != nil else { return }
+                let alert = NSAlert()
                 guard let info else {
-                    let a = NSAlert()
-                    a.messageText = "已是最新版本"
-                    a.informativeText = "当前 \(Update.currentVersion)"
-                    a.addButton(withTitle: "好")
-                    a.runModal()
+                    alert.messageText = "已是最新版本"
+                    alert.informativeText = "当前版本 v\(Update.currentVersion)"
+                    alert.addButton(withTitle: "好")
+                    alert.runModal()
                     return
                 }
-
-                let a = NSAlert()
-                a.messageText = "发现新版本 \(info.version)"
-                a.informativeText = "当前 \(Update.currentVersion)。\n\n"
-                    + "下载完会自动替换并重启，不用再去隐私设置里授权。"
-                a.addButton(withTitle: "下载并安装")
-                a.addButton(withTitle: "以后再说")
-                guard a.runModal() == .alertFirstButtonReturn else { return }
-
-                Update.install(info) { result in
-                    DispatchQueue.main.async {
-                        switch result {
-                        case .success:
-                            NSApp.terminate(nil)
-                        case .failure(let err):
-                            let e = NSAlert()
-                            e.messageText = "更新失败"
-                            e.informativeText = err.message
-                            e.addButton(withTitle: "好")
-                            e.runModal()
-                        }
-                    }
-                }
+                alert.messageText = "发现新版本 v\(info.version)"
+                alert.informativeText = "当前版本 v\(Update.currentVersion)。下载并校验通过后，MonitorInput 将自动更新并重启。"
+                alert.addButton(withTitle: "下载并安装")
+                alert.addButton(withTitle: "以后再说")
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                installing = true
+                self.updateProgress = "下载并校验…"
+                try await Update.install(info)
+                NSApp.terminate(nil)
+            } catch {
+                guard installing || self.window != nil else { return }
+                let alert = NSAlert()
+                alert.messageText = installing ? "更新失败" : "无法检查更新"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle: "好")
+                alert.runModal()
             }
         }
     }

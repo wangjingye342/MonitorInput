@@ -22,7 +22,7 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "2.4.0"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "2.4.1"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -1757,12 +1757,18 @@ static DWORD WINAPI onlineDownloadThread(LPVOID unused) {
 }
 
 static void startOnlineCheck(BOOL manual, BOOL isStartup) {
-    if (g_onlineState == 1 || g_onlineState == 3) return;
+    if (g_onlineState == 1) {
+        // A manual click during the startup check still deserves a result.
+        if (manual) g_onlineManual = TRUE;
+        return;
+    }
+    if (g_onlineState == 3) return;
     g_onlineState = 1;
     g_onlineManual = manual;
     refreshSettings();
     HANDLE ht = CreateThread(NULL, 0, onlineCheckThread, (LPVOID)(INT_PTR)isStartup, 0, NULL);
     if (ht) CloseHandle(ht);
+    else PostMessageW(g_hwnd, WM_ONLINE_CHECK_DONE, FALSE, 0);
 }
 
 static void promptOnlineUpdate(void) {
@@ -1795,6 +1801,7 @@ static void promptOnlineUpdate(void) {
     refreshSettings();
     HANDLE ht = CreateThread(NULL, 0, onlineDownloadThread, NULL, 0, NULL);
     if (ht) CloseHandle(ht);
+    else PostMessageW(g_hwnd, WM_ONLINE_DL_DONE, FALSE, 0);
 }
 
 // ---------------- 图片同步（仅主线程维护授权与剪贴板序号） ----------------
@@ -2123,14 +2130,14 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     if (g_onlineState == 1) {
         wcscpy(updVal, L"正在检查…");
     } else if (g_onlineState == 3) {
-        wcscpy(updVal, L"正在下载…");
+        wcscpy(updVal, L"正在下载并校验…");
     } else if (g_onlineState == 2 && g_onlineInfo.version[0]) {
         WCHAR wv[32] = L"";
         MultiByteToWideChar(CP_UTF8, 0, g_onlineInfo.version, -1, wv, 32);
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.4.0");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.4.1");
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 
@@ -2634,7 +2641,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     MessageBoxW(g_hwnd, L"当前已是最新版本。", APP_TITLE, MB_OK | MB_ICONINFORMATION);
                 } else {
                     int r = MessageBoxW(g_hwnd,
-                        L"检查更新失败（可能是网络暂时无法访问 GitHub）。\n\n"
+                        L"暂时无法从 GitHub 接口或发布页获取版本信息，请稍后重试。\n\n"
                         L"要在浏览器中打开 Releases 页面手动查看吗？",
                         APP_TITLE, MB_YESNO | MB_ICONWARNING);
                     if (r == IDYES) {
@@ -2667,7 +2674,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_onlineState = 2;
         refreshSettings();
         int r = MessageBoxW(g_hwnd,
-            L"下载或启动更新失败。\n\n要在浏览器中打开 Releases 页面手动下载吗？",
+            L"更新包下载、校验或启动失败。\n\n要在浏览器中打开 Releases 页面手动下载吗？",
             APP_TITLE, MB_YESNO | MB_ICONWARNING);
         if (r == IDYES) {
             ShellExecuteW(NULL, L"open",

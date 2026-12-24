@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "2.4.0"
+  #define MyAppVersion "2.4.1"
 #endif
 
 [Setup]
@@ -43,7 +43,7 @@ Name: "{autoprograms}\MonitorInput"; Filename: "{app}\MonitorInput.exe"
 Name: "{autodesktop}\MonitorInput"; Filename: "{app}\MonitorInput.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MonitorInputSwitcher"; ValueData: """{app}\MonitorInput.exe"""; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MonitorInputSwitcher"; ValueData: """{app}\MonitorInput.exe"""; Tasks: autostart; Check: AllowStartupEntry; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\MonitorInput.exe"; Description: "Launch MonitorInput"; Flags: nowait postinstall skipifsilent
@@ -52,6 +52,16 @@ Filename: "{app}\MonitorInput.exe"; Flags: nowait skipifnotsilent
 [Code]
 const
   WM_CLOSE = $0010;
+
+var
+  SilentUpgrade: Boolean;
+
+function AllowStartupEntry: Boolean;
+begin
+  { An in-app upgrade must not undo a later opt-out in the tray settings. }
+  Result := (not SilentUpgrade) or
+    RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'MonitorInputSwitcher');
+end;
 
 procedure CloseRunningApp;
 var
@@ -74,6 +84,7 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  SilentUpgrade := WizardSilent and FileExists(ExpandConstant('{app}\MonitorInput.exe'));
   CloseRunningApp;
   Result := '';
 end;
