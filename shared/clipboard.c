@@ -222,6 +222,20 @@ void mi_clip_preparing(uint64_t expected,int kind) {
     preparing->kind=kind;
     activity(preparing,MI_CLIP_PREPARING,-1,0);
 }
+// Only native source callbacks may select these statuses. Keep them out
+// of peer replies and never turn a failed read into a delivery notice.
+static int local_file_error(int result) {
+    return result==MI_CLIP_FILE_UNAVAILABLE ||
+           (result>=MI_CLIP_FILE_PERMISSION && result<=MI_CLIP_FILE_REFERENCE);
+}
+void mi_clip_read_error(uint64_t expected,int result) {
+    if (!preparing || !source_config || offer_result || expected!=preparing_sequence ||
+        (preparing->kind!=MI_CLIP_IMAGE && preparing->kind!=MI_CLIP_FILES) ||
+        !local_file_error(result)) return;
+    acquire();
+    if (active.epoch==source_config->epoch && latest==expected) offer_result=result;
+    release();
+}
 static void no_delay(Socket sock) {
     // The short authentication tag precedes the payload. Sending it must
     // not make the first bytes wait for a delayed TCP acknowledgement.
@@ -607,6 +621,8 @@ static int stream_body(Stream *s,const FileList *list,void *ctx,MIClipFileRead r
             if (!still_current(s)) { result=MI_CLIP_SKIPPED; break; }
             if (ok!=1) {
                 result=sending ? MI_CLIP_FILE_UNAVAILABLE : MI_CLIP_UNREACHABLE;
+                if (sending && ok<0 && ok>=-MI_CLIP_FILE_REFERENCE && local_file_error(-ok))
+                    result=-ok;
                 break;
             }
             ok=sending ? record_io(s,1,buf,n) : write_file(ctx,i,offset,buf,n);

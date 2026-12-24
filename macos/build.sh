@@ -31,6 +31,7 @@ xcrun clang -O2 -fobjc-arc -target "$ARCH-apple-macos12.0" -c Sources/HDR.m -o "
 swiftc -O -import-objc-header ../shared/wire.h "$obj"/*.o \
     -target "${ARCH}-apple-macos12.0" \
     -o "$APP/Contents/MacOS/MonitorInput" \
+    Sources/Permissions.swift \
     Sources/DisplayMemory.swift \
     Sources/ImageClipboard.swift \
     Sources/ClipboardItems.swift \

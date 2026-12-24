@@ -15,13 +15,21 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
-    <string>2.6.1</string>
+    <string>2.6.2</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.6.1</string>
+    <string>2.6.2</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>通过局域网发现另一台电脑，协同切换显示器输入源。双方开启图片同步后，也用于传输新复制的图片。</string>
+    <string>通过本地网络发现并连接另一台电脑，协同切换显示器，并传输双方已开启同步的剪贴板内容。</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>将你从桌面拷贝的文件发送到已连接的电脑。</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>将你从“文稿”拷贝的文件发送到已连接的电脑。</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>将你从“下载”拷贝的文件发送到已连接的电脑。</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>将你从移动存储设备拷贝的文件发送到已连接的电脑。</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>

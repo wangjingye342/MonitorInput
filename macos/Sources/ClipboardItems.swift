@@ -298,7 +298,17 @@ struct ClipboardCache {
 enum ClipboardContent {
     enum Failure: Error {
         case rejected(line: Int, code: Int32), tooLarge, batchLimit, unavailable, noSpace
+        case permissionDenied, missing, notDownloaded, changed, unsupportedFile
         static func invalid(line: Int = #line) -> Failure { .rejected(line: line, code: errno) }
+
+        static func sourceError(_ code: Int32 = errno) -> Failure {
+            switch code {
+            case EACCES, EPERM: return .permissionDenied
+            case ENOENT, ENOTDIR: return .missing
+            case ELOOP, EISDIR: return .unsupportedFile
+            default: return .unavailable
+            }
+        }
     }
 
     // Foundation can abbreviate /private/var and /private/tmp on a pasteboard
@@ -354,27 +364,66 @@ enum ClipboardContent {
         return URL(fileURLWithPath: parts.path, isDirectory: false)
     }
 
-    private static func regular(_ info: stat) -> Bool {
-        (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) &&
-            info.st_nlink == 1 && info.st_flags & UInt32(SF_DATALESS) == 0
+    // A downloaded attachment can have a second hard link in a chat cache.
+    // Both names refer to the same bytes. Only relax the link count for
+    // read-only sources owned by this user. Cache publication and cleanup
+    // still require an exclusive single-link file.
+    private static func validateSource(_ info: stat) throws {
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_size >= 0
+        else { throw Failure.unsupportedFile }
+        guard info.st_flags & UInt32(SF_DATALESS) == 0 else { throw Failure.notDownloaded }
+        guard info.st_nlink > 0 else { throw Failure.changed }
+        guard info.st_nlink == 1 || info.st_uid == geteuid() else { throw Failure.unsupportedFile }
+    }
+
+    private static func checkSource(_ fd: Int32, against expected: stat) throws -> stat {
+        var actual = stat()
+        guard fstat(fd, &actual) == 0 else { throw Failure.sourceError() }
+        try validateSource(actual)
+        guard actual.st_dev == expected.st_dev, actual.st_ino == expected.st_ino,
+              actual.st_nlink == expected.st_nlink, actual.st_size == expected.st_size,
+              actual.st_mtimespec.tv_sec == expected.st_mtimespec.tv_sec,
+              actual.st_mtimespec.tv_nsec == expected.st_mtimespec.tv_nsec,
+              actual.st_ctimespec.tv_sec == expected.st_ctimespec.tv_sec,
+              actual.st_ctimespec.tv_nsec == expected.st_ctimespec.tv_nsec
+        else { throw Failure.changed }
+        return actual
     }
 
     private static func openLocal(_ url: URL) throws -> (Int32, stat) {
-        var before = stat(), after = stat(), volume = statfs()
+        var before = stat(), volume = statfs()
         let path = localPath(url.path)
-        guard url.isFileURL, lstat(path, &before) == 0, regular(before),
-              statfs(path, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0,
-              let values = try? url.resourceValues(forKeys: [.isAliasFileKey, .isRegularFileKey]),
-              values.isAliasFile != true, values.isRegularFile == true else { throw Failure.invalid() }
-        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY)
-        guard fd >= 0 else { throw Failure.invalid() }
-        guard fstat(fd, &after) == 0, regular(after), before.st_dev == after.st_dev,
-              before.st_ino == after.st_ino, after.st_size >= 0,
-              fstatfs(fd, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0 else {
-            close(fd)
-            throw Failure.invalid()
+        guard url.isFileURL else { throw Failure.unsupportedFile }
+        guard lstat(path, &before) == 0 else { throw Failure.sourceError() }
+        try validateSource(before)
+        guard statfs(path, &volume) == 0 else { throw Failure.sourceError() }
+        guard volume.f_flags & UInt32(MNT_LOCAL) != 0 else { throw Failure.unsupportedFile }
+        // A Finder alias can itself be a POSIX regular file.
+        let alias: Bool?
+        do {
+            alias = try url.resourceValues(forKeys: [.isAliasFileKey]).isAliasFile
+        } catch {
+            let failure = error as NSError
+            if failure.domain == NSCocoaErrorDomain {
+                if failure.code == CocoaError.Code.fileReadNoPermission.rawValue { throw Failure.permissionDenied }
+                if failure.code == CocoaError.Code.fileReadNoSuchFile.rawValue { throw Failure.missing }
+            }
+            let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError ?? failure
+            if cause.domain == NSPOSIXErrorDomain { throw Failure.sourceError(Int32(cause.code)) }
+            throw Failure.unavailable
         }
-        return (fd, after)
+        guard alias != true else { throw Failure.unsupportedFile }
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY)
+        guard fd >= 0 else { throw Failure.sourceError() }
+        do {
+            let opened = try checkSource(fd, against: before)
+            guard fstatfs(fd, &volume) == 0 else { throw Failure.sourceError() }
+            guard volume.f_flags & UInt32(MNT_LOCAL) != 0 else { throw Failure.unsupportedFile }
+            return (fd, opened)
+        } catch {
+            close(fd)
+            throw error
+        }
     }
 
     static let automaticLimit = 50 * 1024 * 1024
@@ -383,19 +432,25 @@ enum ClipboardContent {
     // Inspect the whole selection first. No file content is read, buffered
     // or sent while waiting for the user to answer a large-batch prompt.
     final class Outgoing {
-        private struct File {
+        // Preserve the actual pasteboard URL and any access handed to us
+        // with it. Ordinary URLs can be readable without a security scope.
+        // Release acquired scopes even if a later file fails preflight.
+        private final class Access {
             let url: URL
+            private let acquired: Bool
+
+            init(_ url: URL) {
+                self.url = url
+                acquired = url.startAccessingSecurityScopedResource()
+            }
+            deinit {
+                if acquired { url.stopAccessingSecurityScopedResource() }
+            }
+        }
+        private struct File {
+            let access: Access
             let info: stat
             let header: Range<Int>
-
-            func matches(_ other: stat) -> Bool {
-                ClipboardContent.regular(other) && info.st_dev == other.st_dev &&
-                    info.st_ino == other.st_ino && info.st_size == other.st_size &&
-                    info.st_mtimespec.tv_sec == other.st_mtimespec.tv_sec &&
-                    info.st_mtimespec.tv_nsec == other.st_mtimespec.tv_nsec &&
-                    info.st_ctimespec.tv_sec == other.st_ctimespec.tv_sec &&
-                    info.st_ctimespec.tv_nsec == other.st_ctimespec.tv_nsec
-            }
         }
         let manifest: Data
         let size: Int
@@ -419,7 +474,8 @@ enum ClipboardContent {
                 guard current(), ClipboardContent.fileURL(Data(url.absoluteString.utf8)) != nil,
                       ClipboardContent.validName(name), names.insert(name.uppercased()).inserted
                 else { throw Failure.invalid() }
-                guard let (handle, file) = try? ClipboardContent.openLocal(url) else { throw Failure.unavailable }
+                let access = Access(url)
+                let (handle, file) = try ClipboardContent.openLocal(access.url)
                 close(handle)
                 let length = Int(file.st_size)
                 guard length <= ClipboardContent.maximumBatch - total else { throw Failure.batchLimit }
@@ -428,7 +484,7 @@ enum ClipboardContent {
                 append(name.utf8.count, bytes: 2)
                 append(length, bytes: 4)
                 header.append(contentsOf: name.utf8)
-                entries.append(File(url: url, info: file, header: start..<header.count))
+                entries.append(File(access: access, info: file, header: start..<header.count))
             }
             files = entries
             manifest = header
@@ -444,24 +500,25 @@ enum ClipboardContent {
                   let start = buffer.baseAddress else { throw Failure.invalid() }
             let file = files[index]
             if fd < 0 {
-                guard offset == 0, index > activeIndex,
-                      let (handle, opened) = try? ClipboardContent.openLocal(file.url) else { throw Failure.unavailable }
-                fd = handle
+                guard offset == 0, index > activeIndex else { throw Failure.invalid() }
+                do {
+                    fd = try ClipboardContent.openLocal(file.access.url).0
+                } catch Failure.missing { throw Failure.changed }
                 activeIndex = index
                 position = 0
-                guard file.matches(opened) else { throw Failure.unavailable }
             }
-            var stamp = stat()
-            guard activeIndex == index, position == offset, buffer.count <= Int(file.info.st_size) - offset,
-                  fstat(fd, &stamp) == 0, file.matches(stamp) else { throw Failure.unavailable }
+            guard activeIndex == index, position == offset, buffer.count <= Int(file.info.st_size) - offset
+            else { throw Failure.invalid() }
+            _ = try ClipboardContent.checkSource(fd, against: file.info)
             var pos = 0
             while pos < buffer.count {
                 let n = Darwin.read(fd, start.advanced(by: pos), buffer.count - pos)
                 if n < 0 && errno == EINTR { continue }
-                guard n > 0 else { throw Failure.unavailable }
+                if n < 0 { throw Failure.sourceError() }
+                guard n > 0 else { throw Failure.changed }
                 pos += n
             }
-            guard fstat(fd, &stamp) == 0, file.matches(stamp) else { throw Failure.unavailable }
+            _ = try ClipboardContent.checkSource(fd, against: file.info)
             position += pos
             if position == file.info.st_size {
                 close(fd)

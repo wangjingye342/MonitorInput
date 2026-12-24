@@ -8,6 +8,19 @@ struct ClipboardNotice {
     let icon: Icon
     let percent: Int
 
+    static func fileFailure(_ code: Int32) -> String? {
+        switch Int(code) {
+        case Int(MI_CLIP_FILE_PERMISSION): return "文件读取权限不足"
+        case Int(MI_CLIP_FILE_OFFLINE): return "文件尚未下载"
+        case Int(MI_CLIP_FILE_MISSING): return "文件已移动或删除"
+        case Int(MI_CLIP_FILE_CHANGED): return "文件已更改，请重新拷贝"
+        case Int(MI_CLIP_FILE_KIND): return "仅支持本地普通文件"
+        case Int(MI_CLIP_FILE_REFERENCE): return "未取得本地文件，请另存后拷贝"
+        case Int(MI_CLIP_FILE_UNAVAILABLE): return "文件读取失败，请重试"
+        default: return nil
+        }
+    }
+
     init(count: UInt32, bytes: UInt64) {
         // Round up so a single extra byte never appears as "50 MB".
         let mb: UInt64 = 1024 * 1024
@@ -53,9 +66,10 @@ struct ClipboardNotice {
             case Int(MI_CLIP_CANCELLED): message = "已取消文件发送"
             case Int(MI_CLIP_NO_SPACE): message = "接收端暂存空间不足"
             case Int(MI_CLIP_UPDATE_REQUIRED): message = "请更新对端软件"
-            case Int(MI_CLIP_FILE_UNAVAILABLE): message = "请确认文件已下载且可读"
             case Int(MI_CLIP_BATCH_LIMIT): message = "单次最多 32 个文件、2 GB"
-            default: return nil
+            default:
+                guard let issue = Self.fileFailure(result) else { return nil }
+                message = issue
             }
             icon = .warning
             return

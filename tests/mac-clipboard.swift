@@ -330,11 +330,11 @@ struct ClipboardTests {
             }
         }
 
-        precondition(chat.classify([.fileURL, .init("image/png")]) == .image)
         let mime = reference("invalid reference")
         precondition(mime.setData(png, forType: .init("public.image")))
         publish(mime)
         verifyImage(chat, bytes: png)
+        precondition(chat.classify([.fileURL, .init("image/png")]) == .image)
 
         // A single temporary chat image without inline data needs both
         // grants. It is decoded as pixels and never sent as a path.
@@ -342,6 +342,45 @@ struct ClipboardTests {
         let temp = fm.temporaryDirectory.appendingPathComponent("MI-chat-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: temp, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: temp) }
+        // A local WeChat document with a thumbnail is still a file. A
+        // disabled file grant must not leak even its preview as an image.
+        let report = temp.appendingPathComponent("测试 报告.txt")
+        let contents = Data("document, not its preview".utf8)
+        try contents.write(to: report)
+        let localhost = "file://localhost" + report.path
+        for raw in [localhost, report.absoluteString, report.path] {
+            publish(mixed(raw, bytes: png))
+            guard let copy = chat.poll(), chat.announcedKind == .files,
+                  images.poll() == nil, noImages.poll() != nil,
+                  let files = chat.fileSnapshot(copy), files.count == 1,
+                  files[0].lastPathComponent == report.lastPathComponent,
+                  chat.textSnapshot(copy) == nil, chat.stillEligible(copy, kind: .files)
+            else { fatalError("Chat document with preview was not preserved") }
+            let wire = try ClipboardContent.Outgoing(files).pack(limit: limit)
+            let entries = try ClipboardContent.parse(wire, limit: limit)
+            precondition(entries.count == 1 && wire[entries[0].range] == contents)
+        }
+        if let ref = (report as NSURL).fileReferenceURL() {
+            let path = ImageClipboard.pasteboardFileURL(Data(ref.absoluteString.utf8))?.path
+            precondition(path.map(ClipboardContent.localPath) == ClipboardContent.localPath(report.path))
+        }
+        for raw in ["file://server/tmp/a.txt","file:///tmp/./a.txt","file:///tmp/%2e%2e/a.txt",
+                    "file:///tmp/x%2Fy.txt", "file:///tmp/a%00.txt", "file:///tmp/a.txt#b",
+                    "/tmp/../a.txt", "//server/tmp/a.txt", "file:///.file/id=bad", "relative.txt"] {
+            precondition(ImageClipboard.pasteboardFileURL(Data(raw.utf8)) == nil)
+        }
+        publish(mixed(report.absoluteString, bytes: png), mixed(url + ".txt", bytes: png))
+        let many = chat.poll()!
+        precondition(chat.announcedKind == .files && chat.fileSnapshot(many)?.count == 2)
+        publish(reference(report.absoluteString), reference("file://host/private.txt"))
+        let partial = chat.poll()!
+        precondition(chat.fileSnapshot(partial) == nil && chat.fileSnapshot(many) == nil)
+        let ordinary = NSPasteboardItem()
+        precondition(ordinary.setString(report.absoluteString, forType: .string))
+        publish(ordinary)
+        let plain = chat.poll()!
+        precondition(chat.announcedKind == .text && chat.fileSnapshot(plain) == nil)
+
         let photo = temp.appendingPathComponent("图片.png")
         try png.write(to: photo)
         for value in [photo.absoluteString, photo.absoluteString.replacingOccurrences(of: "file:///", with: "file://localhost/")] {
@@ -487,6 +526,94 @@ struct ClipboardTests {
         precondition(!fm.fileExists(atPath: batch.urls[0].path) && fm.fileExists(atPath: unrelated.path))
         precondition(fm.fileExists(atPath: batch.urls[1].path))
         try testStreaming(root: root, report: report, empty: empty, content: content)
+        try testLinkedDownloads(board, root: root, limit: limit)
+    }
+
+    // Model a chat app storing the bytes once and linking them into a
+    // second, human-readable folder where Finder can select the downloads.
+    private static func testLinkedDownloads(_ board: NSPasteboard, root: URL, limit: Int) throws {
+        let fm = FileManager.default
+        let documents = root.appendingPathComponent("Library/Containers/com.tencent.xinWeChat/Data/Documents")
+        let objects = documents.appendingPathComponent("storage")
+        let downloads = documents.appendingPathComponent("downloads")
+        try fm.createDirectory(at: objects, withIntermediateDirectories: true)
+        try fm.createDirectory(at: downloads, withIntermediateDirectories: true)
+        let payloads = [Data("已下载\n".utf8), Data([0, 1, 2, 3, 255])]
+        let names = ["项目 简介.txt", "archive.bin"]
+        let original = names.indices.map { objects.appendingPathComponent("object-\($0)") }
+        let selected = names.map { downloads.appendingPathComponent($0) }
+        for i in names.indices {
+            try payloads[i].write(to: original[i])
+            try fm.linkItem(at: original[i], to: selected[i])
+            var a = stat(), b = stat()
+            precondition(lstat(original[i].path, &a) == 0 && lstat(selected[i].path, &b) == 0)
+            precondition(a.st_ino == b.st_ino && b.st_nlink == 2)
+        }
+        let finder = ImageClipboard(board, enabled: ClipboardKind.files.rawValue)
+        board.clearContents()
+        precondition(board.writeObjects(selected.map { $0 as NSURL }))
+        guard let seq = finder.poll(), let urls = finder.fileSnapshot(seq), urls.count == 2
+        else { fatalError("Finder download selection was lost") }
+        let wire = try ClipboardContent.Outgoing(urls).pack(limit: limit)
+        let entries = try ClipboardContent.parse(wire, limit: limit)
+        precondition(entries.map { $0.name } == names)
+        for i in names.indices {
+            precondition(wire[entries[i].range] == payloads[i])
+        }
+
+        // Outbound read permission must not weaken cleanup on the receiver.
+        let cache = ClipboardCache(parent: root)
+        let batch = try cache.receive(wire, limit: limit)
+        let saved = root.appendingPathComponent("saved.txt")
+        try fm.linkItem(at: batch.urls[0], to: saved)
+        cache.cleanup(now: Date().addingTimeInterval(25 * 3600))
+        precondition((try? Data(contentsOf: saved)) == payloads[0])
+        precondition(fm.fileExists(atPath: batch.urls[0].path) && !fm.fileExists(atPath: batch.urls[1].path))
+        for i in names.indices {
+            precondition((try? Data(contentsOf: original[i])) == payloads[i])
+            precondition((try? Data(contentsOf: selected[i])) == payloads[i])
+        }
+
+        // Symlinks and Finder alias files still cannot stand in for a download.
+        let symlink = root.appendingPathComponent("shortcut.txt")
+        try fm.createSymbolicLink(at: symlink, withDestinationURL: selected[0])
+        let bookmark = try selected[0].bookmarkData(options: .suitableForBookmarkFile,
+                                                    includingResourceValuesForKeys: nil, relativeTo: nil)
+        let bookmarkFile = root.appendingPathComponent("document.alias")
+        try URL.writeBookmarkData(bookmark, to: bookmarkFile)
+        let alias = root.appendingPathComponent("renamed.txt")
+        try fm.moveItem(at: bookmarkFile, to: alias)
+        for unsafe in [alias, symlink, URL(fileURLWithPath: downloads.path, isDirectory: false)] {
+            do {
+                _ = try ClipboardContent.Outgoing([unsafe])
+                fatalError("Allowed an alias, symbolic link or directory as an outgoing file")
+            } catch ClipboardContent.Failure.unsupportedFile {}
+        }
+        do {
+            _ = try ClipboardContent.Outgoing([downloads.appendingPathComponent("missing.txt")])
+            fatalError("Allowed a missing file")
+        } catch ClipboardContent.Failure.missing {}
+        if geteuid() != 0 {
+            let denied = downloads.appendingPathComponent("denied.txt")
+            try payloads[0].write(to: denied)
+            precondition(chmod(denied.path, 0) == 0)
+            defer { _ = chmod(denied.path, 0o600) }
+            do {
+                _ = try ClipboardContent.Outgoing([denied])
+                fatalError("Allowed an unreadable file")
+            } catch ClipboardContent.Failure.permissionDenied {}
+        }
+
+        // Substituting a different inode of the same size after selection
+        // must fail even though both files are ordinary local documents.
+        let pending = try ClipboardContent.Outgoing([selected[0]])
+        try Data(repeating: 1, count: payloads[0].count).write(to: selected[0], options: .atomic)
+        do {
+            _ = try pending.pack(limit: limit)
+            fatalError("Transferred a replacement for a selected file")
+        } catch ClipboardContent.Failure.changed {}
+        precondition((try? Data(contentsOf: original[0])) == payloads[0])
+        print("Linked downloads, Finder copy, byte fidelity, alias checks and cache isolation passed.")
     }
 
     private static func testStreaming(root: URL, report: URL, empty: URL, content: Data) throws {

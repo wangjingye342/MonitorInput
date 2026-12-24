@@ -29,10 +29,15 @@ void mi_clip_observe(MIClipActivity callback);
 uint64_t mi_clip_last_activity(void);
 // A read adapter calls this once it has classified an eligible item.
 void mi_clip_preparing(uint64_t expected,int kind);
+// Sender-only, synchronous with readAny. Report a local MI_CLIP_FILE_*
+// error for the current image or file copy, then return NULL/zero length.
+void mi_clip_read_error(uint64_t expected,int result);
 // File sizes exclude the leaf names and protocol headers. The ordinary
 // MIF1 path remains compatible with 2.5. Larger transfers use bounded I/O.
 #define MI_CLIP_AUTO_FILES (50u*1024u*1024u)
 #define MI_CLIP_MAX_BATCH (2u*1024u*1024u*1024u)
+// Return 1 on success, 0 on generic failure or a negative MI_CLIP_FILE_*
+// error. Specific source diagnostics stay on the sender.
 typedef int (*MIClipFileRead)(void *ctx,unsigned index,uint64_t offset,unsigned char *out,size_t length);
 typedef void *(*MIClipFileBegin)(uint64_t expected,const unsigned char *manifest,size_t n);
 typedef int (*MIClipFileWrite)(void *ctx,unsigned index,uint64_t offset,const unsigned char *data,size_t length);
@@ -65,7 +70,9 @@ enum { MI_CLIP_OFF, MI_CLIP_READY, MI_CLIP_SENT, MI_CLIP_RECEIVED,
        MI_CLIP_RECEIVED_TEXT, MI_CLIP_SENT_FILES, MI_CLIP_RECEIVED_FILES,
        MI_CLIP_UNSUPPORTED, MI_CLIP_DECLINED, MI_CLIP_CANCELLED,
        MI_CLIP_NO_SPACE, MI_CLIP_UPDATE_REQUIRED, MI_CLIP_FILE_UNAVAILABLE,
-       MI_CLIP_BATCH_LIMIT };
+       MI_CLIP_BATCH_LIMIT, MI_CLIP_FILE_PERMISSION, MI_CLIP_FILE_OFFLINE,
+       MI_CLIP_FILE_MISSING, MI_CLIP_FILE_CHANGED, MI_CLIP_FILE_KIND,
+       MI_CLIP_FILE_REFERENCE };
 int mi_clip_status(void);
 #ifdef __cplusplus
 }

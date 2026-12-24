@@ -536,6 +536,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         let enableToggle = ClosureToggle(on: Store.linkEnabled)
         enableToggle.onToggle = { [weak self] on in
+            if on { Permissions.introduceNetwork() }
             AutoLink.stop()
             Store.linkEnabled = on
             Link.reset()
@@ -620,6 +621,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             clipboardToggles[kind] = toggle
             toggle.onToggle = { [weak self] on in
                 ClipboardSync.enable(on, for: kind)
+                if on && ClipboardSync.isEnabled(kind) {
+                    Permissions.introduceClipboard(files: kind == .files)
+                }
                 self?.updateClipboardUI()
             }
             clipboard.addRow(makeSettingRow(title: title, subtitle: subtitle, control: toggle))
@@ -639,9 +643,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         clipboardStatus = summary
         clipboard.addRow(makeSettingRow(title: "同步状态", control: summary))
         addFullWidth(stack, clipboard)
+        let guide = NSButton(title: "查看说明", target: self, action: #selector(showPermissions))
+        guide.controlSize = .small
+        let privacy = CardView()
+        privacy.addRow(makeSettingRow(title: "权限说明", subtitle: "本地网络、剪贴板和文件访问。", control: guide))
+        addFullWidth(stack, privacy)
         updateClipboardUI()
         return stack
     }
+
+    @objc private func showPermissions() { Permissions.showGuide() }
 
     func updateClipboardUI() {
         guard selectedTab == 1 else { return }

@@ -631,7 +631,10 @@ enum ClipboardSync {
         if !enabled { return canEnable ? "已关闭" : "请先连接另一台电脑" }
         guard Link.online else { return "等待对端上线" }
         if clipboard?.readFailed == true { return "无法读取图片，请重新复制" }
-        switch Int(mi_clip_status()) {
+        if clipboardDenied { return "请允许从其他 App 粘贴" }
+        let result = mi_clip_status()
+        if let issue = ClipboardNotice.fileFailure(result) { return issue }
+        switch Int(result) {
         case Int(MI_CLIP_SENT): return "已发送图片"
         case Int(MI_CLIP_RECEIVED): return "已接收图片"
         case Int(MI_CLIP_RECOVERED): return "已恢复为可粘贴的图片"
@@ -649,10 +652,16 @@ enum ClipboardSync {
         case Int(MI_CLIP_CANCELLED): return "已取消文件发送"
         case Int(MI_CLIP_NO_SPACE): return "接收端暂存空间不足"
         case Int(MI_CLIP_UPDATE_REQUIRED): return "请更新对端软件"
-        case Int(MI_CLIP_FILE_UNAVAILABLE): return "请确认文件已下载且可读"
         case Int(MI_CLIP_BATCH_LIMIT): return "单次最多 32 个文件、2 GB"
         default: return "等待复制内容"
         }
+    }
+
+    private static var clipboardDenied: Bool {
+        #if compiler(>=6.1)
+        if #available(macOS 15.4, *) { return NSPasteboard.general.accessBehavior == .alwaysDeny }
+        #endif
+        return false
     }
 
     static func stop() {
@@ -680,17 +689,27 @@ enum ClipboardSync {
             stop()
             return
         }
+        if clipboardDenied {
+            stop()
+            Permissions.clipboardAccessDenied()
+            return
+        }
         let active = Session(peer: peer, ip: Link.peerIp, port: Link.port, limit: limitMB, mask: mask,
                              generation: Link.generation)
         if session != active {
             stop()
             session = active
+            Permissions.introduceClipboard(files: mask & ClipboardKind.files.rawValue != 0)
             clipboard = ImageClipboard(.general, enabled: mask, isChatActive: {
                 ImageClipboard.isWeChat(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
             })
             mi_clip_observe { token, phase, kind, percent, result in
                 DispatchQueue.main.async {
                     guard ClipboardSync.session != nil else { return }
+                    if phase == Int32(MI_CLIP_DONE), result == Int32(MI_CLIP_FILE_PERMISSION),
+                       token == mi_clip_last_activity() {
+                        Permissions.fileAccessDenied()
+                    }
                     ClipboardHUD.shared.update(token: token, phase: phase, kind: kind,
                                                percent: percent, result: result)
                 }
@@ -738,6 +757,18 @@ enum ClipboardSync {
         return clipboard
     }
 
+    private static func fileError(_ error: Error) -> Int32 {
+        switch error {
+        case ClipboardContent.Failure.permissionDenied: return Int32(MI_CLIP_FILE_PERMISSION)
+        case ClipboardContent.Failure.notDownloaded: return Int32(MI_CLIP_FILE_OFFLINE)
+        case ClipboardContent.Failure.missing: return Int32(MI_CLIP_FILE_MISSING)
+        case ClipboardContent.Failure.changed: return Int32(MI_CLIP_FILE_CHANGED)
+        case ClipboardContent.Failure.unsupportedFile: return Int32(MI_CLIP_FILE_KIND)
+        case ClipboardContent.Failure.rejected: return Int32(MI_CLIP_FILE_REFERENCE)
+        default: return Int32(MI_CLIP_FILE_UNAVAILABLE)
+        }
+    }
+
     private static func read(_ expected: UInt64, _ limit: Int, _ mask: Int32,
                              _ kind: UnsafeMutablePointer<Int32>?, _ length: UnsafeMutablePointer<Int>?)
         -> UnsafeMutablePointer<UInt8>? {
@@ -767,6 +798,7 @@ enum ClipboardSync {
                     })
                     switch outgoing {
                     case .ignore, .echo: return nil
+                    case .permissionDenied: throw ClipboardContent.Failure.permissionDenied
                     case .unreadable:
                         DispatchQueue.main.sync {
                             if activeBoard === source { source.markReadFailure(expected) }
@@ -781,11 +813,19 @@ enum ClipboardSync {
                     }) else { return nil }
                     payload = try ClipboardContent.text(bytes)
                 case .files:
-                    guard let urls = try DispatchQueue.main.sync(execute: { () throws -> [URL]? in
-                        guard activeBoard === source else { return nil }
-                        if source.tooManyFiles(expected) { throw ClipboardContent.Failure.batchLimit }
-                        return source.fileSnapshot(expected)
-                    }) else { throw ClipboardContent.Failure.invalid() }
+                    // Some copy providers publish the type before its URL.
+                    var selection: [URL]?
+                    for delay in [0.0, 0.04, 0.12] {
+                        if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                        guard current() else { return nil }
+                        selection = try DispatchQueue.main.sync { () throws -> [URL]? in
+                            guard activeBoard === source else { return nil }
+                            if source.tooManyFiles(expected) { throw ClipboardContent.Failure.batchLimit }
+                            return source.fileSnapshot(expected)
+                        }
+                        if selection != nil { break }
+                    }
+                    guard let urls = selection else { throw ClipboardContent.Failure.invalid() }
                     let files = try ClipboardContent.Outgoing(urls, current: current)
                     guard current() else { return nil }
                     // Synchronous worker call. The context stays alive through
@@ -801,7 +841,7 @@ enum ClipboardSync {
                                     let buffer = UnsafeMutableRawBufferPointer(start: out, count: count)
                                     try source.read(index: Int(index), offset: Int(offset), into: buffer)
                                     return 1
-                                } catch { return 0 }
+                                } catch { return -ClipboardSync.fileError(error) }
                             }
                         }
                     }
@@ -811,14 +851,14 @@ enum ClipboardSync {
             } catch ClipboardContent.Failure.batchLimit {
                 if current() { length.pointee = -2 }
                 return nil
-            } catch ClipboardContent.Failure.unavailable {
-                if current() { length.pointee = -3 }
-                return nil
             } catch ClipboardContent.Failure.tooLarge {
                 if current() { length.pointee = limit + 1 }
                 return nil
             } catch {
-                if current() { length.pointee = -1 }
+                if current() {
+                    if type == .text { length.pointee = -1 }
+                    else { mi_clip_read_error(expected, fileError(error)) }
+                }
                 return nil
             }
             guard DispatchQueue.main.sync(execute: {
@@ -1042,7 +1082,7 @@ enum Link {
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
 
-        var sent = false
+        var sent = false, denied = false
         func sendTo(_ ip: in_addr) {
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -1056,6 +1096,7 @@ enum Link {
                                socklen_t(MemoryLayout<sockaddr_in>.size))
                     }
                     if count == data.count { sent = true }
+                    else if count < 0 && (errno == EPERM || errno == EACCES) { denied = true }
                 }
             }
         }
@@ -1069,6 +1110,9 @@ enum Link {
             if inet_pton(AF_INET, destination, &a) == 1 {
                 for _ in 0..<(broadcast ? 1 : 3) { sendTo(a) }
             }
+        }
+        if !sent && denied {
+            DispatchQueue.main.async { if Store.linkEnabled { Permissions.networkAccessDenied() } }
         }
         return sent
     }
@@ -1727,6 +1771,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         Store.selectedKey = current?.key ?? Store.shared
         updateSharedPort()
+        if Store.linkEnabled { Permissions.introduceNetwork() }
         Link.startListening()
         if Store.linkEnabled {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {

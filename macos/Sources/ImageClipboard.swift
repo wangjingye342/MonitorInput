@@ -87,6 +87,9 @@ final class ImageClipboard {
     // switches to another app before the sender takes its snapshot.
     private var chatCopy = false
     private var chatFile: URL?
+    private static let filenames = Kind("NSFilenamesPboardType")
+    private var preferDocument = false
+    private var legacyPaths: [String]?
     let enabled: Int32
     private(set) var announcedKind: ClipboardKind?
     private var lastChange: Int
@@ -120,23 +123,54 @@ final class ImageClipboard {
     func classify(_ types: [NSPasteboard.PasteboardType]) -> ClipboardKind? {
         guard Self.unrestricted(types) else { return nil }
         let pixels = Self.representations.contains { types.contains($0) }
+        if preferDocument && (types.contains(.fileURL) || types.contains(Self.filenames)) { return .files }
         if chatCopy && pixels { return .image }
         if types.contains(.fileURL) { return chatFile == nil ? .files : .image }
-        if types.contains(Kind("NSFilenamesPboardType")) { return nil }
+        if types.contains(Self.filenames) { return nil }
         if pixels { return .image }
         return types.contains(.string) ? .text : nil
     }
 
-    // A bare chat file reference needs file consent too. Only reinterpret
-    // local image files in temporary or WeChat-owned locations. A Finder
-    // selection stays a file and retains the original name and bytes.
+    // Only call these for explicit file representations. Text, links, HTML
+    // and private chat payloads must never authorize reading a local path.
+    static func filenameURL(_ path: String) -> URL? {
+        guard path.hasPrefix("/"), path.utf8.count <= 4096,
+              !path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+                .contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+              path.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        let file = URL(fileURLWithPath: path, isDirectory: false)
+        return ClipboardContent.fileURL(Data(file.absoluteString.utf8))
+    }
+
+    static func pasteboardFileURL(_ data: Data) -> URL? {
+        guard data.count <= 4096,
+              var raw = String(data: data.last == 0 ? Data(data.dropLast()) : data, encoding: .utf8),
+              raw.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        if raw.hasPrefix("/") { return filenameURL(raw) }
+        let local = "file://localhost/"
+        if raw.hasPrefix(local) { raw = "file:///" + raw.dropFirst(local.count) }
+        guard raw.hasPrefix("file:///"), !raw.contains("?"), !raw.contains("#"),
+              !raw.contains("\\"), !raw.lowercased().contains("%2f") else { return nil }
+        if raw.hasPrefix("file:///.file/") {
+            // Finder may give us a file ID, which is not a literal path.
+            guard raw.range(of: #"^file:///[.]file/id=[0-9]+[.][0-9]+$"#, options: .regularExpression) != nil,
+                  let resolved = NSURL(string: raw)?.filePathURL,
+                  !resolved.path.hasPrefix("/.file/") else { return nil }
+            return ClipboardContent.fileURL(Data(resolved.absoluteString.utf8))
+        }
+        // Accept unescaped spaces and Unicode without decoding escapes twice.
+        guard let path = String(raw.dropFirst("file://".count)).removingPercentEncoding else { return nil }
+        return filenameURL(path)
+    }
+
+    private static func imageName(_ url: URL) -> Bool {
+        ["png","jpg","jpeg","webp","bmp","tif","tiff","heic","heif","gif","avif"]
+            .contains(url.pathExtension.lowercased())
+    }
+
+    // A bare chat image needs file consent too. A Finder selection stays a file.
     private static func localChatImage(_ raw: Data) -> URL? {
-        let localhost = Data("file://localhost/".utf8)
-        let local = raw.starts(with: localhost)
-            ? Data("file:///".utf8) + raw.dropFirst(localhost.count) : raw
-        guard raw.count <= 4096, let url = ClipboardContent.fileURL(local),
-              ["png","jpg","jpeg","webp","bmp","tif","tiff","heic","heif","gif"]
-                .contains(url.pathExtension.lowercased()) else { return nil }
+        guard let url = pasteboardFileURL(raw), imageName(url) else { return nil }
         let path = ClipboardContent.localPath(url.path)
         let tmp = ClipboardContent.localPath(NSTemporaryDirectory())
         if path.hasPrefix("/private/tmp/") || path.hasPrefix(tmp.hasSuffix("/") ? tmp : tmp + "/") {
@@ -169,16 +203,45 @@ final class ImageClipboard {
 
     func tooManyFiles(_ expected: UInt64) -> Bool {
         announced == expected && announcedKind == .files && sequence == expected &&
-            (board.pasteboardItems?.count ?? 0) > 32
+            (legacyPaths?.count ?? board.pasteboardItems?.count ?? 0) > 32
     }
 
     func fileSnapshot(_ expected: UInt64) -> [URL]? {
-        guard let items = currentItems(expected, kind: .files) else { return nil }
+        guard announced == expected, announcedKind == .files, sequence == expected,
+              enabled & ClipboardKind.files.rawValue != 0, let types = board.types,
+              classify(types) == .files else { return nil }
         var urls = [URL]()
-        for item in items {
-            guard sequence == expected, let data = item.data(forType: .fileURL),
-                  let url = ClipboardContent.fileURL(data) else { return nil }
-            urls.append(url)
+        if let paths = legacyPaths {
+            // The old AppKit list can contain multiple paths in one item.
+            guard !types.contains(.fileURL), types.contains(Self.filenames),
+                  (1...32).contains(paths.count),
+                  let items = board.pasteboardItems, items.count <= 1,
+                  items.allSatisfy({ Self.unrestricted($0.types) }),
+                  board.propertyList(forType: Self.filenames) as? [String] == paths else { return nil }
+            urls = paths.compactMap(Self.filenameURL)
+            guard urls.count == paths.count else { return nil }
+        } else {
+            guard let items = currentItems(expected, kind: .files) else { return nil }
+            for item in items {
+                guard sequence == expected, item.types.contains(.fileURL),
+                      let data = item.data(forType: .fileURL),
+                      let url = Self.pasteboardFileURL(data) else { return nil }
+                urls.append(url)
+            }
+        }
+        // Prefer AppKit's URL (which can carry a security scope) only for
+        // exactly the same ordered local selection as the validated bytes.
+        if sequence == expected,
+           let native = board.readObjects(forClasses: [NSURL.self],
+                                          options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           native.count == urls.count {
+            for i in urls.indices {
+                let file = native[i]
+                guard ClipboardContent.fileURL(Data(file.absoluteString.utf8)) != nil,
+                      ClipboardContent.localPath(file.path).utf8.elementsEqual(
+                        ClipboardContent.localPath(urls[i].path).utf8) else { continue }
+                urls[i] = file
+            }
         }
         return sequence == expected ? urls : nil
     }
@@ -191,6 +254,8 @@ final class ImageClipboard {
             announcedKind = nil
             chatCopy = isChatActive()
             chatFile = nil
+            preferDocument = false
+            legacyPaths = nil
             readFailed = false
             // A screenshot tool can clear the pasteboard before declaring
             // representations, without a second ownership change.
@@ -205,23 +270,40 @@ final class ImageClipboard {
         awaitingTypesUntil = nil
         guard Self.unrestricted(types) else { return nil }
         chatCopy = chatCopy || types.contains { Self.isWeChat($0.rawValue) }
-        // Prefer the actual image, without requesting the companion URL.
-        // A union of types from separate items isn't one chat image.
-        if chatCopy && types.contains(where: { Self.representations.contains($0) }) {
+        let pixels = types.contains(where: { Self.representations.contains($0) })
+        let filesEnabled = enabled & ClipboardKind.files.rawValue != 0
+        if types.contains(.fileURL), filesEnabled || (chatCopy && pixels) {
             guard let items = board.pasteboardItems, !items.isEmpty else {
                 awaitingTypesUntil = deadline
                 return nil
             }
-            guard items.count == 1, classify(items[0].types) == .image else { return nil }
-        } else if types.contains(.fileURL), enabled & ClipboardKind.files.rawValue != 0,
-                  let items = board.pasteboardItems, items.count == 1,
-                  Self.unrestricted(items[0].types),
-                  let data = items[0].data(forType: .fileURL), data.count <= 4096 {
-            // An input method may republish a temporary reference right
-            // after a copy. Don't announce it or open its file. Incoming
-            // image repair has a separate, stricter check in mayRepair().
-            if let raw = String(data: data, encoding: .utf8), Self.isWeTypeImageURL(raw) { return nil }
-            if chatCopy { chatFile = Self.localChatImage(data) }
+            guard items.allSatisfy({ Self.unrestricted($0.types) && $0.types.contains(.fileURL) })
+            else { return nil }
+            if items.count > 1 {
+                // Multi-selection is all files or nothing. Never send just one preview.
+                preferDocument = true
+            } else if let data = items[0].data(forType: .fileURL), data.count <= 4096 {
+                if let raw = String(data: data, encoding: .utf8), Self.isWeTypeImageURL(raw) { return nil }
+                if chatCopy && pixels, let url = Self.pasteboardFileURL(data) {
+                    // A document can also advertise its thumbnail as a bitmap.
+                    preferDocument = !Self.imageName(url)
+                } else if chatCopy && filesEnabled {
+                    chatFile = Self.localChatImage(data)
+                }
+            } else if chatCopy && pixels {
+                awaitingTypesUntil = deadline
+                return nil
+            }
+        } else if !types.contains(.fileURL), types.contains(Self.filenames),
+                  filesEnabled || (chatCopy && pixels),
+                  let paths = board.propertyList(forType: Self.filenames) as? [String], !paths.isEmpty {
+            legacyPaths = paths
+            preferDocument = !chatCopy || !pixels || paths.count != 1 ||
+                Self.filenameURL(paths[0]).map { !Self.imageName($0) } != false
+        }
+        if chatCopy && pixels && !preferDocument {
+            guard let items = board.pasteboardItems, items.count == 1,
+                  classify(items[0].types) == .image else { return nil }
         }
         guard let kind = classify(types), enabled & kind.rawValue != 0,
               board.changeCount == change else { return nil }
@@ -263,7 +345,8 @@ final class ImageClipboard {
     }
 
     func stillEligible(_ expected: UInt64, kind: ClipboardKind = .image) -> Bool {
-        currentItems(expected, kind: kind) != nil
+        if kind == .files { return fileSnapshot(expected) != nil }
+        return currentItems(expected, kind: kind) != nil
     }
 
     func markReadFailure(_ expected: UInt64) {
@@ -405,7 +488,7 @@ final class ImageClipboard {
     }
 
     enum Outgoing {
-        case send(Data), ignore, tooLarge, unreadable, echo
+        case send(Data), ignore, tooLarge, unreadable, permissionDenied, echo
     }
 
     // Called by the transport worker. Retry here, since the transport
@@ -445,6 +528,8 @@ final class ImageClipboard {
                         let result = outgoing(bytes, limit: limit, received: received)
                         if case .ignore = result { return .unreadable }
                         return result
+                    } catch ClipboardContent.Failure.permissionDenied {
+                        return current() ? .permissionDenied : .ignore
                     } catch { return current() ? .unreadable : .ignore }
                 case .image(let data, let next):
                     let result = autoreleasepool { outgoing(data, limit: limit, received: received) }

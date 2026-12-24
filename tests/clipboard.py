@@ -13,7 +13,8 @@ HOST = "127.0.0.1"
 KEY = b"A0123456789BCDEF0123"
 (OFF, READY, SENT, RECEIVED, LIMIT, UNREACHABLE, PORT, SKIPPED, RECOVERED, REPLACED,
  SENT_TEXT, RECEIVED_TEXT, SENT_FILES, RECEIVED_FILES, UNSUPPORTED, DECLINED,
- CANCELLED, NO_SPACE, UPDATE_REQUIRED, FILE_UNAVAILABLE, BATCH_LIMIT) = range(21)
+ CANCELLED, NO_SPACE, UPDATE_REQUIRED, FILE_UNAVAILABLE, BATCH_LIMIT, FILE_PERMISSION,
+ FILE_OFFLINE, FILE_MISSING, FILE_CHANGED, FILE_KIND, FILE_REFERENCE) = range(27)
 IMAGE, TEXT, FILES = 1, 2, 4
 PREPARING, SENDING, RECEIVING, APPLYING, WAITING, DONE, HIDE = range(1, 8)
 
@@ -44,6 +45,8 @@ def peer(lib, port, pipe):
     api.mi_clip_last_activity.restype = C.c_uint64
     api.mi_clip_preparing.argtypes = [C.c_uint64, C.c_int]
     api.mi_clip_preparing.restype = None
+    api.mi_clip_read_error.argtypes = [C.c_uint64, C.c_int]
+    api.mi_clip_read_error.restype = None
 
     @C.CFUNCTYPE(None, C.c_uint64, C.c_int, C.c_int, C.c_int, C.c_int)
     def observe(token, phase, kind, percent, result):
@@ -67,6 +70,7 @@ def peer(lib, port, pipe):
 
     prompts, staged, finished = [], [], []
     offered, refuse, fail_after = None, False, None
+    read_error, fail_code = None, 0
     streamed = 0
     api.mi_clip_confirm.argtypes = [C.c_uint64, C.c_int]
     api.mi_clip_confirm.restype = None
@@ -81,7 +85,7 @@ def peer(lib, port, pipe):
     def read_chunk(ctx, index, offset, out, size):
         nonlocal streamed
         if fail_after is not None and streamed >= fail_after:
-            return 0
+            return fail_code
         if not (0 < size <= 1024 * 1024):
             return 0
         C.memset(out, (index + offset // 1048576 + 3) % 256, size)
@@ -141,6 +145,10 @@ def peer(lib, port, pipe):
         data = image
         kind[0] = item_type
         api.mi_clip_preparing(expected, item_type)
+        if read_error and read_error[0] == expected:
+            _, delta, result = read_error
+            api.mi_clip_read_error(expected + delta, result)
+            return None
         if offered == expected:
             offered = None
             if api.mi_clip_offer_files(expected, data, len(data), None, read_chunk):
@@ -180,10 +188,17 @@ def peer(lib, port, pipe):
                                            sequence, read, write)
         elif cmd == "disable":
             api.mi_clip_disable()
+        elif cmd == "read_error":
+            seq += 1
+            item_type, delta, result = args
+            read_error = seq, delta, result
+            image = b"unreadable"
+            api.mi_clip_changed(seq)
         elif cmd == "offer":
             seq += 1
             item_type, offered, streamed = FILES, seq, 0
-            image, fail_after = args
+            image, fail_after, *failure = args
+            fail_code = failure[0] if failure else 0
             api.mi_clip_changed(seq)
         elif cmd == "confirm":
             api.mi_clip_confirm(*args)
@@ -562,6 +577,26 @@ def test_progress():
     assert b("events") == []
 
 
+def test_source_errors():
+    a.enable(b, kinds=7)
+    b.enable(a, kinds=7)
+    before = b("state")[:2]
+    for kind in (FILES, IMAGE):
+        for code in (FILE_PERMISSION, FILE_OFFLINE, FILE_MISSING, FILE_CHANGED, FILE_KIND, FILE_REFERENCE):
+            a("events", True)
+            a("read_error", kind, 0, code)
+            wait(lambda: any(e[1:5] == (DONE, kind, -1, code) for e in a("events")))
+            assert a("state")[0] == code
+    # Stale callbacks, text and unrelated result codes must not post file
+    # errors, report false success or send any bytes to the peer.
+    for kind, delta, code in [(FILES, -1, FILE_CHANGED), (IMAGE, 0, SENT), (TEXT, 0, FILE_KIND)]:
+        a("events", True)
+        a("read_error", kind, delta, code)
+        wait(lambda: any(e[1] == HIDE for e in a("events")))
+        assert a("state")[0] == FILE_REFERENCE
+    assert b("state")[:2] == before
+
+
 def test_file_offers():
     a("disable")
     b("disable")
@@ -573,9 +608,9 @@ def test_file_offers():
         items = [("报告.txt".encode(), first), (b"two.txt", second), (b"empty.txt", 0)]
         return struct.pack(">I", 3) + b"".join(struct.pack(">HI", len(name), n) + name for name, n in items)
 
-    def request(device, data, fail_after=None):
+    def request(device, data, fail_after=None, fail_code=0):
         count = len(device("files")[0])
-        device("offer", data, fail_after)
+        device("offer", data, fail_after, fail_code)
         wait(lambda: len(device("files")[0]) > count)
         return device("files")[0][-1]
 
@@ -634,6 +669,16 @@ def test_file_offers():
     done(a, token, FILE_UNAVAILABLE)
     wait(lambda: len(b("files")[3]) == 1)
     assert b("files")[3][0][0] is False and b("state")[1] == before
+    # The sender retains specific native diagnostics after approval; the
+    # receiver only sees an interrupted transfer and rolls back its files.
+    for failure, code in [(-FILE_PERMISSION, FILE_PERMISSION), (-FILE_CHANGED, FILE_CHANGED),
+                          (-SENT_FILES, FILE_UNAVAILABLE), (-2**31, FILE_UNAVAILABLE)]:
+        count = len(b("files")[3])
+        token, *_ = request(a, large, mb, failure)
+        a("confirm", token, True)
+        done(a, token, code)
+        wait(lambda: len(b("files")[3]) == count + 1 and b("state")[0] == UNREACHABLE)
+        assert not b("files")[3][-1][0] and b("state")[1] == before
 
     # 50 MiB of actual file data is automatic even with header overhead and lower image caps.
     count = len(a("files")[0])
@@ -716,6 +761,7 @@ if __name__ == "__main__":
         test_competing_writer()
         test_items()
         test_progress()
+        test_source_errors()
         test_file_offers()
     finally:
         a.stop()

@@ -2,6 +2,44 @@
 // Uses sample devices and never starts the app delegate or DDC service.
 let app = NSApplication.shared
 precondition(mi_hdr_read(0) == -1 && mi_hdr_write(0, 1) == 0)
+
+// Exercise the same persistence and settings routes as the first-use guide
+// without showing a guide, querying permissions, or opening System Settings.
+do {
+    let suite = "MonitorInput.PermissionsTest." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let history = Permissions.History(defaults: defaults)
+    precondition(history.manual == [.network, .clipboard, .files])
+    precondition(history.take(.files) == [.clipboard, .files])
+    precondition(history.take(.clipboard).isEmpty)
+    precondition(history.take(.network) == [.network])
+    let restored = Permissions.History(defaults: UserDefaults(suiteName: suite)!)
+    precondition(restored.take(.network).isEmpty && restored.take(.files).isEmpty)
+    precondition(!restored.manual.contains(.disk))
+    precondition(restored.take(.files, denied: true) == [.files, .disk])
+    precondition(restored.take(.files, denied: true).isEmpty && restored.manual.contains(.disk))
+    for pane in [Permissions.Pane.network, .clipboard] {
+        precondition(restored.take(pane, denied: true) == [pane])
+        precondition(restored.take(pane, denied: true).isEmpty)
+    }
+    defaults.removePersistentDomain(forName: suite)
+    precondition(history.take(.clipboard) == [.clipboard])
+    precondition(history.take(.files) == [.files])
+    let routes: [Permissions.Pane: String] = [
+        .network: "Privacy_LocalNetwork", .clipboard: "Privacy_Pasteboard",
+        .files: "Privacy_FilesAndFolders", .disk: "Privacy_AllFiles"
+    ]
+    for (pane, query) in routes {
+        var attempts: [URL] = []
+        precondition(pane.open { attempts.append($0); return attempts.count == 2 })
+        precondition(attempts.count == 2 && attempts[0].query == query && attempts[1].query == nil)
+        precondition(attempts.allSatisfy { $0.scheme == "x-apple.systempreferences" })
+        attempts.removeAll()
+        precondition(pane.open { attempts.append($0); return true } && attempts.count == 1)
+    }
+}
+
 var sample = PanelModel()
 sample.inputs = [InputSource(code: 16, title: "DisplayPort", short: "DP"),
                  InputSource(code: 17, title: "HDMI 1"),
@@ -118,7 +156,7 @@ func visibleLabels(_ view: NSView) -> [String] {
     return view.subviews.flatMap(visibleLabels)
 }
 let linkLabels = visibleLabels(content)
-precondition(["剪贴板同步", "同步图片", "同步文本", "同步文件", "单张图片上限", "同步状态"]
+precondition(["剪贴板同步", "同步图片", "同步文本", "同步文件", "单张图片上限", "同步状态", "权限说明"]
     .allSatisfy(linkLabels.contains))
 content.cacheDisplay(in:content.bounds,to:bitmap)
 try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-pairing.png"))
@@ -126,6 +164,15 @@ window.close()
 
 // Synthetic status events only. Exercise the same non-activating panel used
 // by the menu bar app without starting clipboard or network monitoring.
+let fileMessages = [MI_CLIP_FILE_PERMISSION, MI_CLIP_FILE_OFFLINE, MI_CLIP_FILE_MISSING,
+                    MI_CLIP_FILE_CHANGED, MI_CLIP_FILE_KIND, MI_CLIP_FILE_REFERENCE,
+                    MI_CLIP_FILE_UNAVAILABLE].map { code -> String in
+    let notice = ClipboardNotice(phase: Int32(MI_CLIP_DONE), kind: ClipboardKind.files.rawValue,
+                                 percent: -1, result: Int32(code))!
+    precondition(notice.icon == .warning && ClipboardNotice.fileFailure(Int32(code)) == notice.message)
+    return notice.message
+}
+precondition(Set(fileMessages).count == fileMessages.count)
 let hud = ClipboardHUD()
 func notifyHUD(_ token: UInt64, _ phase: Int32, _ kind: ClipboardKind, _ result: Int32 = 0) {
     hud.update(token: token, phase: phase, kind: kind.rawValue, percent: -1, result: result)
