@@ -13,8 +13,8 @@ permissions:
 jobs:
   macos:
     name: macOS (Apple Silicon)
-    # 用 Intel runner 交叉编译到 arm64（同一套 Xcode 工具链，产物就是 arm64）
-    runs-on: macos-15-intel
+    # 与发布版一致，原生验证 arm64 的显示接口和 AppKit 界面。
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
