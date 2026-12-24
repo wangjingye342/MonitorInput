@@ -53,16 +53,24 @@ struct ClipboardNotice {
 // The progress ring is drawn in the existing panel. Width changes never
 // move the panel's center, and only an indeterminate ring needs animation.
 final class ClipboardPill: NSView {
-    static let size = NSSize(width: 214, height: 38)
+    static func canvasSize(enlarged: Bool) -> NSSize {
+        let padding = 2 * PopupSizing.gutter
+        return NSSize(width: (enlarged ? 238 : 214) + padding,
+                      height: (enlarged ? 42 : 38) + padding)
+    }
+    static let size = canvasSize(enlarged: false)
+    override var isOpaque: Bool { false }
     var notice: ClipboardNotice? { didSet { needsDisplay = true } }
     var angle: CGFloat = 0 { didSet { needsDisplay = true } }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let item = notice else { return }
         NSGraphicsContext.current?.cgContext.clear(bounds)
+        guard let item = notice else { return }
+        let body = bounds.insetBy(dx: PopupSizing.gutter, dy: PopupSizing.gutter)
+        let enlarged = body.height > 38
         let glass = Glass(dark: true)
         let attrs: [NSAttributedString.Key:Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: enlarged ? 15 : 13, weight: .medium),
             .foregroundColor: NSColor.white
         ]
         let title = item.message as NSString
@@ -70,16 +78,19 @@ final class ClipboardPill: NSView {
         // Reserve the same digit field for 0%, 10% and 100% so neither
         // the icon nor the left side of the label jumps during a transfer.
         let reserved = ("正在发送图片 100%" as NSString).size(withAttributes: attrs).width
-        let group = ceil(item.percent < 0 ? label.width : reserved) + 25
-        let width = min(bounds.width, max(150, group + 34))
-        let frame = NSRect(x: bounds.midX - width / 2, y: 0, width: width, height: bounds.height)
+        let group = ceil(item.percent < 0 ? label.width : reserved) + (enlarged ? 28 : 25)
+        let width = min(body.width, max(enlarged ? 166 : 150, ceil((group + 34) / 2) * 2))
+        let frame = NSRect(x: body.midX - width / 2, y: body.minY, width: width, height: body.height)
         let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.95
-        glass.flat(frame.insetBy(dx: 0.5, dy: 0.5), 18.5, glass.color(0x202329, alpha), glass.color(0xffffff, 0.16))
-        let center = NSPoint(x: (bounds.midX - group / 2).rounded() + 8, y: bounds.midY)
-        let circle = NSBezierPath(ovalIn: NSRect(x: center.x - 7.2, y: center.y - 7.2, width: 14.4, height: 14.4))
-        circle.lineWidth = 1.6
+        glass.floatingSurface(frame, radius: frame.height / 2, fill: glass.color(0x202329, alpha),
+                              edge: glass.color(0xffffff, 0.16))
+        let center = NSPoint(x: (body.midX - group / 2).rounded() + (enlarged ? 9 : 8), y: body.midY)
+        let radius: CGFloat = enlarged ? 8 : 7.2
+        let circle = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
+                                                 width: 2 * radius, height: 2 * radius))
+        circle.lineWidth = enlarged ? 1.8 : 1.6
         let mark = NSBezierPath()
-        mark.lineWidth = 1.8
+        mark.lineWidth = enlarged ? 2 : 1.8
         mark.lineCapStyle = .round
         mark.lineJoinStyle = .round
         switch item.icon {
@@ -89,7 +100,7 @@ final class ClipboardPill: NSView {
             glass.color(0x65b2ff).setStroke()
             let start = item.percent < 0 ? 90 - angle : 90
             let sweep: CGFloat = item.percent < 0 ? 105 : max(1, CGFloat(item.percent) * 3.6)
-            mark.appendArc(withCenter: center, radius: 7.2, startAngle: start, endAngle: start - sweep, clockwise: true)
+            mark.appendArc(withCenter: center, radius: radius, startAngle: start, endAngle: start - sweep, clockwise: true)
         case .success:
             glass.color(0x5fde9c).setStroke()
             circle.stroke()
@@ -105,7 +116,7 @@ final class ClipboardPill: NSView {
             mark.line(to: NSPoint(x: center.x, y: center.y - 3.3))
         }
         mark.stroke()
-        title.draw(at: NSPoint(x: center.x + 17, y: (bounds.midY - label.height / 2).rounded()), withAttributes: attrs)
+        title.draw(at: NSPoint(x: center.x + (enlarged ? 19 : 17), y: (bounds.midY - label.height / 2).rounded()), withAttributes: attrs)
     }
 }
 
@@ -123,7 +134,7 @@ final class ClipboardHUD {
                                   backing: .buffered, defer: false)
         view.isOpaque = false
         view.backgroundColor = .clear
-        view.hasShadow = true
+        view.hasShadow = false
         view.hidesOnDeactivate = false
         view.ignoresMouseEvents = true
         view.isExcludedFromWindowsMenu = true
@@ -196,8 +207,10 @@ final class ClipboardHUD {
         guard let screen = usable.first(where: { $0.frame.contains(mouse) }) ?? usable.first ?? NSScreen.main
         else { return }
         let frame = screen.visibleFrame
+        let size = ClipboardPill.canvasSize(enlarged: PopupSizing.compactUltrawide(screen))
+        if pill.frame.size != size { panel.setContentSize(size) }
         destination = NSPoint(x: (frame.midX - pill.bounds.width / 2).rounded(),
-                              y: (frame.minY + frame.height * 0.10).rounded())
+                              y: (frame.minY + frame.height * 0.10 - PopupSizing.gutter).rounded())
         if !panel.isVisible {
             animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             shown = now
@@ -206,7 +219,6 @@ final class ClipboardHUD {
             panel.orderFrontRegardless()
         }
         pill.notice = item
-        panel.invalidateShadow()
         // Also retire a missing terminal event after the transport timeout.
         hideAt = now + (item.icon == .progress ? 45 : item.icon == .success ? 1.05 : 2.1)
         refresh()

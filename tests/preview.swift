@@ -15,26 +15,83 @@ sample.peerIp = "192.0.2.1"
 sample.selfCode = 15
 sample.peerCode = 16
 sample.canMirror = true
-for dark in [false, true] {
-    let panel = PanelView(model: sample)
-    panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-    let size = panel.bounds.size
-    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width)*2,
-                               pixelsHigh: Int(size.height)*2, bitsPerSample: 8, samplesPerPixel: 4,
-                               hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-                               bytesPerRow: 0, bitsPerPixel: 0)!
-    rep.size = size
-    NSGraphicsContext.saveGraphicsState()
-    let ctx = NSGraphicsContext(bitmapImageRep: rep)!
-    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx.cgContext, flipped: true)
-    let transform = NSAffineTransform()
-    transform.translateX(by: 0, yBy: size.height)
-    transform.scaleX(by: 1, yBy: -1)
-    transform.concat()
-    panel.draw(panel.bounds)
-    NSGraphicsContext.restoreGraphicsState()
-    try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: dark ? "mac-dark.png" : "mac-light.png"))
+for (width, height, scale, expected) in [(2560,1080,1,true), (3840,1080,1,true),
+                                       (1920,1080,1,false), (3440,1440,1,false),
+                                       (2560,1080,2,false), (1728,1117,2,false)] {
+    precondition(PopupSizing.compactUltrawide(NSSize(width: CGFloat(width), height: CGFloat(height)),
+                                              backingScale: CGFloat(scale)) == expected)
 }
+for enlarged in [false,true] {
+    for dark in [false,true] {
+        let panel = PanelView(model: sample, enlarged: enlarged)
+        panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let size = panel.bounds.size
+        precondition(panel.surface.width == (enlarged ? 400 : 368))
+        for scale in [1,2] {
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width)*scale,
+                                       pixelsHigh: Int(size.height)*scale, bitsPerSample: 8, samplesPerPixel: 4,
+                                       hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                       bytesPerRow: 0, bitsPerPixel: 0)!
+            rep.size = size
+            NSGraphicsContext.saveGraphicsState()
+            let ctx = NSGraphicsContext(bitmapImageRep: rep)!
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx.cgContext, flipped: true)
+            let transform = NSAffineTransform()
+            transform.translateX(by: 0, yBy: size.height)
+            transform.scaleX(by: 1, yBy: -1)
+            transform.concat()
+            // Start with white corners to catch stale rectangular pixels.
+            NSColor.white.setFill()
+            panel.bounds.fill()
+            panel.draw(panel.bounds)
+            NSGraphicsContext.restoreGraphicsState()
+            let pad = Int(PopupSizing.gutter)
+            for x in [pad+1, Int(size.width)-pad-2] {
+                for y in [pad+1, Int(size.height)-pad-2] {
+                    let pixel = rep.colorAt(x: x*scale, y: y*scale)!.usingColorSpace(.deviceRGB)!
+                    // Only a faint black shadow is allowed outside the curve.
+                    precondition(pixel.alphaComponent < 0.4)
+                    precondition(pixel.alphaComponent < 0.01 ||
+                                 max(pixel.redComponent, pixel.greenComponent, pixel.blueComponent) < 0.20)
+                }
+            }
+            precondition(rep.colorAt(x: rep.pixelsWide/2, y: rep.pixelsHigh/2)!.alphaComponent > 0.9)
+            if (scale == 2 && !enlarged) || scale == 1 {
+                let suffix = scale == 2 ? "" : enlarged ? "-wide" : "-1x"
+                let theme = dark ? "dark" : "light"
+                try rep.representation(using: .png, properties: [:])!.write(
+                    to: URL(fileURLWithPath: "mac-\(theme)\(suffix).png"))
+            }
+        }
+        // Construct the real borderless window too. A rectangular backdrop
+        // behind the custom view cannot be detected by draw(_:) alone.
+        let popup = PopupPanel(view: panel, surfaceOrigin: NSPoint(x: 120, y: 120))
+        panel.stopMotion()
+        precondition(popup.contentView === panel && !popup.hasShadow && !popup.isOpaque)
+        precondition(!panel.isOpaque && popup.backgroundColor.alphaComponent == 0)
+        precondition(panel.surface.size == NSSize(width: enlarged ? 400 : 368, height: enlarged ? 305 : 281))
+        var selected: UInt16?
+        panel.onPickInput = { selected = $0 }
+        let point = NSPoint(x: panel.surface.minX + 210 * panel.drawScale,
+                            y: panel.surface.minY + (sample.gridY + 20) * panel.drawScale)
+        let location = panel.convert(point, to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 1,
+                                           windowNumber: popup.windowNumber, context: nil,
+                                           eventNumber: 1, clickCount: 1, pressure: 1)!
+            if type == .leftMouseDown { panel.mouseDown(with: event) } else { panel.mouseUp(with: event) }
+        }
+        precondition(selected == 17)
+        let top = popup.frame.maxY
+        var expanded = sample
+        expanded.monitors = ["第一块", "第二块"]
+        panel.refresh(model: expanded)
+        precondition(popup.frame.maxY == top && panel.frame.size == PanelView.windowSize(expanded, scale: panel.drawScale))
+        panel.stopMotion()
+        popup.close()
+    }
+}
+print("Panel alpha at all four corners, both themes, display sizing and input hit areas passed.")
 
 // Capture the display tab on the isolated runner. Keep network settings out of previews.
 UserDefaults.standard.register(defaults:["SharedDisplay":"LHC907D","LinkEnabled":true])
@@ -102,23 +159,28 @@ let examples: [(Int32, ClipboardKind, Int32, Int32, String)] = [
     (Int32(MI_CLIP_DONE), .files, -1, Int32(MI_CLIP_RECEIVED_FILES), "文件可粘贴"),
     (Int32(MI_CLIP_DONE), .text, -1, Int32(MI_CLIP_UNREACHABLE), "请检查对端的同步设置")
 ]
-let hudPreview = ClipboardPill(frame: NSRect(origin: .zero, size: ClipboardPill.size))
-let grid = NSSize(width: 470, height: 240)
-let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(grid.width)*2, pixelsHigh: Int(grid.height)*2,
-                           bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                           colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-rep.size = grid
-NSGraphicsContext.saveGraphicsState()
-let ctx = NSGraphicsContext(bitmapImageRep: rep)!
-NSGraphicsContext.current = ctx
-for (index, item) in examples.enumerated() {
-    hudPreview.notice = ClipboardNotice(phase: item.0, kind: item.1.rawValue, percent: item.2, result: item.3)
-    precondition(hudPreview.notice?.message == item.4)
-    ctx.cgContext.saveGState()
-    ctx.cgContext.translateBy(x: CGFloat(10 + index % 2 * 235), y: CGFloat(191 - index / 2 * 60))
-    hudPreview.draw(hudPreview.bounds)
-    ctx.cgContext.restoreGState()
+for enlarged in [false,true] {
+    let tileSize = ClipboardPill.canvasSize(enlarged: enlarged)
+    let hudPreview = ClipboardPill(frame: NSRect(origin: .zero, size: tileSize))
+    let grid = NSSize(width: tileSize.width * 2, height: tileSize.height * 4)
+    let scale = enlarged ? 1 : 2
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(grid.width)*scale, pixelsHigh: Int(grid.height)*scale,
+                               bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                               colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    rep.size = grid
+    NSGraphicsContext.saveGraphicsState()
+    let ctx = NSGraphicsContext(bitmapImageRep: rep)!
+    NSGraphicsContext.current = ctx
+    for (index, item) in examples.enumerated() {
+        hudPreview.notice = ClipboardNotice(phase: item.0, kind: item.1.rawValue, percent: item.2, result: item.3)
+        precondition(hudPreview.notice?.message == item.4)
+        ctx.cgContext.saveGState()
+        ctx.cgContext.translateBy(x: CGFloat(index % 2)*tileSize.width, y: CGFloat(3-index / 2)*tileSize.height)
+        hudPreview.draw(hudPreview.bounds)
+        ctx.cgContext.restoreGState()
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    let filename = enlarged ? "mac-clipboard-wide.png" : "mac-clipboard.png"
+    try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: filename))
 }
-NSGraphicsContext.restoreGraphicsState()
-try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "mac-clipboard.png"))
 print("Clipboard HUD phases, progress, quiet text, stale callbacks and non-activating panel passed.")

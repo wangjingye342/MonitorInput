@@ -1,7 +1,21 @@
 import Cocoa
 import QuartzCore
 
-// The window supplies a real vibrancy backdrop. Only the controls catch highlights.
+// Use the actual display, never the work area reduced by the Dock or menu bar.
+// Retina and already scaled desktops keep the normal layout.
+enum PopupSizing {
+    static func compactUltrawide(_ size: NSSize, backingScale: CGFloat) -> Bool {
+        backingScale == 1 && (900...1200).contains(size.height) && size.width >= 2 * size.height
+    }
+    static func compactUltrawide(_ screen: NSScreen?) -> Bool {
+        guard let screen else { return false }
+        return compactUltrawide(screen.frame.size, backingScale: screen.backingScaleFactor)
+    }
+    // The transparent border holds the complete shadow, including the area
+    // between the bottom corners and the rectangle enclosing the panel.
+    static let gutter: CGFloat = 12
+}
+
 struct Glass {
     let dark: Bool
     var ink: NSColor { color(dark ? 0xf3f3f5 : 0x202125) }
@@ -30,6 +44,23 @@ struct Glass {
         let alpha:CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.93
         flat(r.insetBy(dx:0.5,dy:0.5),radius,color(dark ? 0x202125 : 0xf5f5f7,alpha),
              color(dark ? 0xffffff : 0x101014,dark ? 0.14 : 0.09))
+    }
+    // One path for the fill, outline and shadow. A separate window backdrop
+    // or system shadow can otherwise leave a square seam at the corners.
+    func floatingSurface(_ rect: NSRect, radius: CGFloat, fill: NSColor, edge: NSColor) {
+        let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5),
+                                xRadius: radius - 0.5, yRadius: radius - 0.5)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowOffset = NSSize(width: 0, height: -2)
+        shadow.shadowBlurRadius = 7
+        shadow.shadowColor = NSColor.black.withAlphaComponent(dark ? 0.29 : 0.18)
+        shadow.set()
+        fill.setFill()
+        path.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        edge.setStroke()
+        path.stroke()
     }
     func symbol(_ name: String,_ rect: NSRect,_ tint: NSColor) {
         guard let image = NSImage(systemSymbolName:name,accessibilityDescription:nil) else { return }
@@ -164,6 +195,21 @@ final class SettingsTabs: NSView {
 
 final class PanelView: NSView {
     var model: PanelModel
+    let drawScale: CGFloat
+    override var isOpaque: Bool { false }
+    var surface: NSRect { bounds.insetBy(dx: PopupSizing.gutter, dy: PopupSizing.gutter) }
+    static func windowSize(_ model: PanelModel, scale: CGFloat) -> NSSize {
+        let pad = 2 * PopupSizing.gutter
+        return NSSize(width: (L.width * scale).rounded() + pad,
+                      height: (PanelModel.height(for: model) * scale).rounded() + pad)
+    }
+    // Drawing and all mouse events use the same logical coordinates.
+    func logicalPoint(_ p: NSPoint) -> NSPoint {
+        NSPoint(x: (p.x - surface.minX) / drawScale, y: (p.y - surface.minY) / drawScale)
+    }
+    private func pointerLocation(_ event: NSEvent) -> NSPoint {
+        logicalPoint(convert(event.locationInWindow, from: nil))
+    }
     var onPickInput: ((UInt16) -> Void)?
     var onPickMonitor: ((Int) -> Void)?
     var onToggleMirror: (() -> Void)?
@@ -184,12 +230,16 @@ final class PanelView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event:NSEvent?) -> Bool { true }
 
-    init(model: PanelModel) {
+    init(model: PanelModel, enlarged: Bool = false) {
         self.model = model
+        drawScale = enlarged ? 400 / L.width : 1
         monitorPosition = CGFloat(model.monIndex)
         mirrorAmount = model.isMirrored ? 1 : 0
-        super.init(frame:NSRect(x:0,y:0,width:L.width,height:PanelModel.height(for:model)))
+        super.init(frame: NSRect(origin: .zero, size: Self.windowSize(model, scale: drawScale)))
         wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
     }
     required init?(coder:NSCoder) { fatalError() }
     deinit { timer?.invalidate() }
@@ -219,11 +269,12 @@ final class PanelView: NSView {
         if Int(monitorPosition) >= model.monitors.count { monitorPosition = CGFloat(model.monIndex) }
         if let w = window {
             var frame = w.frame
-            let height = PanelModel.height(for:model)
-            frame.origin.y += frame.height-height
+            let height = Self.windowSize(model, scale: drawScale).height
+            frame.origin.y += frame.height - height
             frame.size.height = height
-            w.setFrame(frame,display:true)
+            w.setFrame(frame, display: true)
         }
+        needsDisplay = true
         animate()
     }
     private func tile(_ i:Int) -> NSRect {
@@ -274,11 +325,25 @@ final class PanelView: NSView {
         let attrs:[NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize:size,weight:weight),
                                                  .foregroundColor:color,.paragraphStyle:p]
         let height = (title as NSString).size(withAttributes:attrs).height
-        (title as NSString).draw(in:NSRect(x:x,y:y+(h-height)/2,width:w,height:height+1),withAttributes:attrs)
+        let scale = drawScale * (window?.backingScaleFactor ?? 1)
+        let originX = (x * scale).rounded() / scale
+        let originY = ((y + (h-height)/2) * scale).rounded() / scale
+        (title as NSString).draw(in:NSRect(x:originX,y:originY,width:w,height:height+1),withAttributes:attrs)
     }
     override func draw(_ dirtyRect:NSRect) {
         let g = glass
-        g.background(bounds,L.radius)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.clear(bounds)
+        let radius = (L.radius * drawScale).rounded()
+        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        g.floatingSurface(surface, radius: radius,
+                          fill: g.color(g.dark ? 0x202125 : 0xf5f5f7, opaque ? 1 : 0.97),
+                          edge: g.color(g.dark ? 0xffffff : 0x101014, g.dark ? 0.14 : 0.09))
+        NSBezierPath(roundedRect: surface, xRadius: radius, yRadius: radius).addClip()
+        context.translateBy(x: surface.minX, y: surface.minY)
+        context.scaleBy(x: drawScale, y: drawScale)
         let translation = NSAffineTransform()
         translation.translateX(by:0,yBy:slide)
         translation.concat()
@@ -364,11 +429,14 @@ final class PanelView: NSView {
         tracking = area
         addTrackingArea(area)
     }
-    override func mouseMoved(with event:NSEvent) { pointer = convert(event.locationInWindow,from:nil);animate() }
+    override func mouseMoved(with event:NSEvent) { pointer = pointerLocation(event);animate() }
     override func mouseExited(with event:NSEvent) { pointer = NSPoint(x:-1,y:-1);animate() }
     private var start = NSPoint.zero
     override func mouseDown(with event:NSEvent) {
-        start = convert(event.locationInWindow,from:nil)
+        start = pointerLocation(event)
+        let hitShape = NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: L.width, height: PanelModel.height(for: model)),
+                                    xRadius: L.radius, yRadius: L.radius)
+        guard hitShape.contains(start) else { window?.resignKey(); return }
         pointer = start
         pressed = true
         needsDisplay = true
@@ -376,7 +444,7 @@ final class PanelView: NSView {
     override func mouseUp(with event:NSEvent) {
         pressed = false
         needsDisplay = true
-        let end = convert(event.locationInWindow,from:nil)
+        let end = pointerLocation(event)
         func clicked(_ r:NSRect) -> Bool { r.contains(start) && r.contains(end) }
         if clicked(statusPill) { onLink?();return }
         for i in model.inputs.indices where clicked(tile(i)) { onPickInput?(model.inputs[i].code);return }

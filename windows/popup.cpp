@@ -12,6 +12,11 @@ using namespace Glass;
 static HWND popup, ownerWindow;
 static bool initialized, dark, motionOn, translucency;
 static const int W=368, margin=18;
+static constexpr float ultrawideScale=400.f/W;
+static float popupScale(const RECT &screen,UINT dpi) {
+    if(compactUltrawide(screen,dpi))return ultrawideScale;
+    return dpi ? dpi/96.f : 1.f;
+}
 static const int segBase=100,monBase=200,settings=300,quit=301,restore=302,statusPill=303;
 struct Panel {
     PopupItem mons[4], inputs[8];
@@ -58,7 +63,10 @@ static void label(Graphics &g,const WCHAR *text,RectF r,float size,Color color,
     fmt.SetFormatFlags(StringFormatFlagsNoWrap);
     fmt.SetTrimming(StringTrimmingEllipsisCharacter);
     fmt.SetAlignment(align);fmt.SetLineAlignment(StringAlignmentCenter);
+    const bool onGrid=ui.scale==ultrawideScale;
+    if(onGrid)g.SetPixelOffsetMode(PixelOffsetModeDefault);
     g.DrawString(text,-1,&f,r,&fmt,&fill);
+    if(onGrid)g.SetPixelOffsetMode(PixelOffsetModeHalf);
 }
 static void glyph(Graphics &g,const WCHAR *icon,RectF r,float size,Color color) {
     label(g,icon,r,size,color,false,StringAlignmentCenter,L"Segoe MDL2 Assets");
@@ -81,7 +89,7 @@ static void paintPanel(Graphics &g) {
     const float h=(float)ui.height;
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
-    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    g.SetTextRenderingHint(ui.scale==ultrawideScale?TextRenderingHintAntiAliasGridFit:TextRenderingHintAntiAlias);
     g.TranslateTransform(0,8*(1-ui.appear));
     for(int j=10;j>0;j--){
         GraphicsPath p;outline(p,RectF(-j*.86f,5-j*.75f,W+j*1.72f,h+j*1.5f),18+j*.75f);
@@ -296,7 +304,7 @@ void PopupShow(HWND owner,POINT pt,const PopupItem *mons,int n,int selected,cons
     if(!popup)return;
     MONITORINFO mi={sizeof mi};GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST),&mi);
     RECT area=mi.rcWork;
-    ui.scale=GetDpiForWindow(popup)/96.f;
+    ui.scale=popupScale(mi.rcMonitor,GetDpiForWindow(popup));
     ui.scale=fminf(ui.scale,fminf((area.right-area.left)/(float)(W+2*margin),(area.bottom-area.top)/(float)(ui.height+2*margin)));
     int w=(int)ceil((W+2*margin)*ui.scale),h=(int)ceil((ui.height+2*margin)*ui.scale);
     int x=pt.x-w/2,y=pt.y-h;

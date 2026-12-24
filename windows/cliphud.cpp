@@ -90,15 +90,23 @@ const WCHAR *label(const Event &e) {
     }
 }
 
-constexpr float height=38,margin=12;
-float width(const Event &e) {
-    // All localized titles use full-width glyphs. Reserve the whole number
-    // field, keeping the ring and the title still as percentages advance.
-    return std::max(150.f,58.f+13.f*wcslen(label(e))+(e.measured()?44.f:0.f));
+constexpr float margin=12;
+struct Metrics {
+    float height,font,minWidth,numberWidth,iconSpace,padding;
+    float textWidth(const Event &e) const { return font*wcslen(label(e)); }
+    // Reserve the whole number field so progress never shifts the label.
+    float groupWidth(const Event &e) const {
+        return iconSpace+textWidth(e)+(e.measured()?numberWidth:0.f);
+    }
+    float width(const Event &e) const { return std::max(minWidth,padding+groupWidth(e)); }
+};
+constexpr Metrics standard{38,13,150,44,25,33},wide{42,15,166,49,27,34};
+Metrics metricsFor(const RECT &screen,UINT dpi) {
+    return compactUltrawide(screen,dpi) ? wide : standard;
 }
 
-void paint(Graphics &g,const Event &e,float spin) {
-    const float w=width(e),cy=height/2;
+void paint(Graphics &g,const Event &e,float spin,const Metrics &m) {
+    const float w=m.width(e),height=m.height,cy=height/2;
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
@@ -107,13 +115,17 @@ void paint(Graphics &g,const Event &e,float spin) {
              rgb(0x0b1019,(BYTE)(10-i)));
     flat(g,RectF(.5f,.5f,w-1,height-1),cy,rgb(0x202329,243),rgb(0xffffff,40));
 
-    const float textWidth=wcslen(label(e))*13.f;
-    const float cx=(w-(25+textWidth+(e.measured()?44:0)))/2+8;
+    const float left=(w-m.groupWidth(e))/2;
+    const float textStart=left+m.iconSpace;
+    const float iconScale=(m.iconSpace-9)/16;
+    const auto state=g.Save();
+    g.TranslateTransform(left+8*iconScale,cy);
+    g.ScaleTransform(iconScale,iconScale);
     const Color color=rgb(!e.done()?0x65b2ff:e.success()?0x5fde9c:0xffc05e);
     Pen line(color,1.7f);
     line.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
     line.SetLineJoin(LineJoinRound);
-    RectF circle(cx-7.4f,cy-7.4f,14.8f,14.8f);
+    RectF circle(-7.4f,-7.4f,14.8f,14.8f);
     if(!e.done()) {
         Pen rail(rgb(0x65b2ff,65),1.7f);
         g.DrawEllipse(&rail,circle);
@@ -122,27 +134,31 @@ void paint(Graphics &g,const Event &e,float spin) {
     } else {
         g.DrawEllipse(&line,circle);
         if(e.success()) {
-            PointF path[]={{cx-3.3f,cy},{cx-.85f,cy+2.5f},{cx+3.5f,cy-2.3f}};
+            PointF path[]={{-3.3f,0},{-.85f,2.5f},{3.5f,-2.3f}};
             g.DrawLines(&line,path,3);
         } else {
-            g.DrawLine(&line,cx,cy-3.5f,cx,cy+.6f);
+            g.DrawLine(&line,0.f,-3.5f,0.f,.6f);
             SolidBrush dot(color);
-            g.FillEllipse(&dot,cx-1,cy+2.25f,2.f,2.f);
+            g.FillEllipse(&dot,-1.f,2.25f,2.f,2.f);
         }
     }
-    Font font(L"Microsoft YaHei UI",13.f,FontStyleRegular,UnitPixel);
+    g.Restore(state);
+    // The half-pixel offset smooths vector edges but softens small CJK
+    // strokes. On the 1x layout draw the larger glyphs on the pixel grid.
+    if(m.font==wide.font)g.SetPixelOffsetMode(PixelOffsetModeDefault);
+    Font font(L"Microsoft YaHei UI",m.font,FontStyleRegular,UnitPixel);
     StringFormat fmt(StringFormat::GenericTypographic());
     fmt.SetFormatFlags(StringFormatFlagsNoWrap|StringFormatFlagsNoClip|StringFormatFlagsNoFitBlackBox);
     fmt.SetAlignment(StringAlignmentCenter);
     fmt.SetLineAlignment(StringAlignmentCenter);
     SolidBrush ink(rgb(0xffffff));
-    g.DrawString(label(e),-1,&font,PointF(cx+17+textWidth/2,cy),&fmt,&ink);
+    g.DrawString(label(e),-1,&font,PointF(textStart+m.textWidth(e)/2,cy),&fmt,&ink);
     if(e.measured()) {
         WCHAR number[8];
         swprintf(number,8,L"%d%%",e.percent);
-        Font digits(L"Segoe UI",13.f,FontStyleBold,UnitPixel);
+        Font digits(L"Segoe UI",m.font,FontStyleBold,UnitPixel);
         fmt.SetAlignment(StringAlignmentFar);
-        g.DrawString(number,-1,&digits,PointF(cx+textWidth+61,cy),&fmt,&ink);
+        g.DrawString(number,-1,&digits,PointF(left+m.groupWidth(e),cy),&fmt,&ink);
     }
 }
 
@@ -150,8 +166,13 @@ HWND pill;
 HMONITOR (*chooseMonitor)(void);
 ULONG_PTR gdi;
 Event current{};
-RECT work;
-float scale;
+RECT work,screenBounds;
+float scale=1;
+Metrics metrics=standard;
+void updateDensity(UINT dpi) {
+    scale=dpi?dpi/96.f:1.f;
+    metrics=metricsFor(screenBounds,dpi);
+}
 Tick appeared;
 bool animate;
 
@@ -161,7 +182,8 @@ POINT location(RECT area,SIZE size,int lift) {
 }
 
 bool render(Tick now,float opacity) {
-    SIZE size={(LONG)ceilf((width(current)+2*margin)*scale),(LONG)ceilf((height+2*margin)*scale)};
+    SIZE size={(LONG)ceilf((metrics.width(current)+2*margin)*scale),
+               (LONG)ceilf((metrics.height+2*margin)*scale)};
     BITMAPINFO info={};
     info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth=size.cx;info.bmiHeader.biHeight=-size.cy;
@@ -175,7 +197,7 @@ bool render(Tick now,float opacity) {
         g.Clear(Color(0,0,0,0));
         g.ScaleTransform(scale,scale);
         g.TranslateTransform(margin,margin);
-        paint(g,current,animate?(now-current.started)%900*.4f-90.f:-90.f);
+        paint(g,current,animate?(now-current.started)%900*.4f-90.f:-90.f,metrics);
     }
     HDC mem=CreateCompatibleDC(nullptr);
     if(!mem){DeleteObject(bitmap);return false;}
@@ -223,6 +245,9 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
     case WM_NCHITTEST:return HTTRANSPARENT;
     case WM_TIMER:if(wp==1 && hwnd==pill)frame();return 0;
+    case WM_DPICHANGED:
+        if(hwnd==pill)updateDensity(HIWORD(wp));
+        return 0;
     case WM_DISPLAYCHANGE:
         // Invalidate the anchor. A subsequent progress event, even for the
         // same transfer, chooses a monitor again after display hotplug.
@@ -249,6 +274,7 @@ bool place() {
     }
     if(!EqualRect(&work,&mi.rcWork))hide();
     work=mi.rcWork;
+    screenBounds=mi.rcMonitor;
     if(!pill) {
         DWORD ex=WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_TRANSPARENT;
         pill=CreateWindowExW(ex,L"MonitorInputClipboardHud",L"",WS_POPUP,work.left,work.top,1,1,
@@ -256,8 +282,7 @@ bool place() {
         if(!pill)return false;
     }
     if(!appeared)SetWindowPos(pill,HWND_TOPMOST,work.left,work.top,1,1,SWP_NOACTIVATE);
-    scale=GetDpiForWindow(pill)/96.f;
-    if(scale<=0)scale=1.f;
+    updateDensity(GetDpiForWindow(pill));
     animate=motion();
     return true;
 }

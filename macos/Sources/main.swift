@@ -1410,6 +1410,22 @@ enum RowKind: Int, CaseIterable {
 // MARK: - 自绘面板视图
 
 final class PopupPanel: NSPanel {
+    convenience init(view: PanelView, surfaceOrigin: NSPoint) {
+        let frame = NSRect(origin: NSPoint(x: surfaceOrigin.x - PopupSizing.gutter,
+                                           y: surfaceOrigin.y - PopupSizing.gutter), size: view.frame.size)
+        self.init(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        level = .statusBar
+        isFloatingPanel = true
+        hidesOnDeactivate = false
+        animationBehavior = .none
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        contentView = view
+        setFrame(frame, display: false)
+    }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -1646,10 +1662,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         Store.selectedKey = current?.key ?? Store.shared
         let model = buildModel()
-        let h = PanelModel.height(for: model)
-        let size = NSSize(width: L.width, height: h)
-
-        let view = PanelView(model: model)
+        let screen = statusItem.button?.window?.screen ?? NSScreen.main
+        let view = PanelView(model: model, enlarged: PopupSizing.compactUltrawide(screen))
         view.onPickInput = { [weak self] code in self?.commitInput(code) }
         view.onPickMonitor = { [weak self] i in self?.selectMonitor(i) }
         view.onToggleMirror = { [weak self] in self?.toggleMirrorManual() }
@@ -1659,35 +1673,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         view.onRow = { [weak self] kind in self?.handleRow(kind) }
 
-        // 原生毛玻璃底层容器
-        let effect = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        effect.material = .popover
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = L.radius
-        effect.layer?.cornerCurve = .continuous
-        effect.layer?.masksToBounds = true
-        view.frame = effect.bounds
-        view.autoresizingMask = [.width, .height]
-        effect.addSubview(view)
-
-        let p = PopupPanel(contentRect: NSRect(origin: .zero, size: size),
-                           styleMask: [.borderless],
-                           backing: .buffered,
-                           defer: false)
-        p.contentView = effect
-        p.isOpaque = false
-        p.backgroundColor = .clear
-        p.hasShadow = true
-        p.level = .statusBar
-        p.isFloatingPanel = true
-        p.hidesOnDeactivate = false
-        p.animationBehavior = .none
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let origin = panelOrigin(for: view.surface.size)
+        let p = PopupPanel(view: view, surfaceOrigin: origin)
         p.delegate = self
-        p.setFrame(NSRect(origin: panelOrigin(for: size), size: size), display: false)
-
         panel = p
         panelView = view
 
@@ -1721,7 +1709,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             x = min(max(x, vf.minX + 6), vf.maxX - size.width - 6)
             y = max(vf.minY + 6, min(y, vf.maxY - size.height - 6))
         }
-        return NSPoint(x: x, y: y)
+        let scale = win.backingScaleFactor
+        return NSPoint(x: (x * scale).rounded() / scale, y: (y * scale).rounded() / scale)
     }
 
     private func closePanel() {

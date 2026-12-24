@@ -4,6 +4,12 @@
 #include <cmath>
 namespace Glass {
 using namespace Gdiplus;
+// Only unscaled low-height ultrawide desktops need a readability boost.
+// rcMonitor is the full screen, independent of taskbar position.
+inline bool compactUltrawide(const RECT &screen,UINT dpi) {
+    LONG width=screen.right-screen.left,height=screen.bottom-screen.top;
+    return dpi==96 && height>=900 && height<=1200 && width>=2*height;
+}
 inline Color rgb(unsigned value, BYTE alpha=255) {
     return Color(alpha,(BYTE)(value>>16),(BYTE)(value>>8),(BYTE)value);
 }
