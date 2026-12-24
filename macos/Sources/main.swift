@@ -590,6 +590,120 @@ enum AutoLink {
     }
 }
 
+// The listeners and codecs run off the UI thread. Only short pasteboard
+// snapshots and the final compare-and-write belong on the main queue.
+enum ClipboardSync {
+    private struct Session: Equatable {
+        let peer: String
+        let ip: String
+        let port: UInt16
+        let limit: Int
+        let generation: UInt64
+    }
+    private static let preferences = ClipboardPreferences()
+    private static var session: Session?
+    private static var clipboard: ImageClipboard?
+
+    private static var binding: String {
+        var value = [CChar](repeating: 0, count: 33)
+        mi_clip_binding(&value, Store.peerPin, Store.code)
+        return String(cString: value)
+    }
+
+    static var enabled: Bool { preferences.authorized(binding) }
+    static var canEnable: Bool { Link.online && !Link.peerIp.isEmpty && !binding.isEmpty }
+    static var limitMB: Int {
+        get { preferences.limitMB }
+        set { preferences.limitMB = newValue; tick() }
+    }
+
+    static func enable(_ on: Bool) {
+        preferences.setEnabled(on, binding: binding, online: canEnable)
+        tick()
+    }
+
+    static var status: String {
+        if !Store.linkEnabled { return "请先启用局域网联动" }
+        if !enabled { return canEnable ? "已关闭" : "请先连接另一台电脑" }
+        guard Link.online else { return "等待对端上线" }
+        switch Int(mi_clip_status()) {
+        case Int(MI_CLIP_SENT): return "已发送图片"
+        case Int(MI_CLIP_RECEIVED): return "已接收图片"
+        case Int(MI_CLIP_LIMIT): return "超出大小上限"
+        case Int(MI_CLIP_UNREACHABLE): return "请检查对端是否开启图片同步"
+        case Int(MI_CLIP_PORT): return "同步端口不可用"
+        case Int(MI_CLIP_SKIPPED): return "已跳过本次同步"
+        default: return "等待复制图片"
+        }
+    }
+
+    static func stop() {
+        guard session != nil else { return }
+        session = nil
+        clipboard = nil
+        mi_clip_disable()
+    }
+
+    static func tick() {
+        let peer = binding
+        guard preferences.authorized(peer), Link.online, !Link.peerIp.isEmpty else {
+            stop()
+            return
+        }
+        let active = Session(peer: peer, ip: Link.peerIp, port: Link.port, limit: limitMB,
+                             generation: Link.generation)
+        if session != active {
+            stop()
+            session = active
+            clipboard = ImageClipboard(.general)
+        }
+        mi_clip_configure(Store.code, active.ip, Int32(active.port), Int32(active.limit),
+            { DispatchQueue.main.sync { ClipboardSync.activeBoard?.sequence ?? 0 } },
+            { expected, limit, length in ClipboardSync.read(expected, limit, length) },
+            { expected, data, length in ClipboardSync.write(expected, data, length) })
+        if let next = clipboard?.poll() { mi_clip_changed(next) }
+    }
+
+    private static var activeBoard: ImageClipboard? {
+        guard let session, Link.online, session.generation == Link.generation,
+              session.ip == Link.peerIp, session.peer == binding,
+              preferences.authorized(session.peer), session.limit == limitMB else { return nil }
+        return clipboard
+    }
+
+    private static func read(_ expected: UInt64, _ limit: Int, _ length: UnsafeMutablePointer<Int>?)
+        -> UnsafeMutablePointer<UInt8>? {
+        guard let length else { return nil }
+        length.pointee = 0
+        return autoreleasepool {
+            guard let bytes = DispatchQueue.main.sync(execute: { activeBoard?.snapshot(expected) }) else {
+                return nil
+            }
+            switch ImageClipboard.outgoing(bytes, limit: limit) {
+            case .ignore: return nil
+            case .tooLarge: length.pointee = limit + 1; return nil
+            case .send(let png):
+                guard DispatchQueue.main.sync(execute: { activeBoard?.sequence == expected }),
+                      let result = malloc(png.count)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                png.copyBytes(to: result, count: png.count)
+                length.pointee = png.count
+                return result
+            }
+        }
+    }
+
+    private static func write(_ expected: UInt64, _ data: UnsafePointer<UInt8>?, _ length: Int) -> Int32 {
+        guard let data, length > 0, length <= 50 * 1024 * 1024 else { return 0 }
+        return autoreleasepool {
+            guard let image = ImageClipboard.incoming(Data(bytes: data, count: length)) else { return 0 }
+            return DispatchQueue.main.sync {
+                guard let board = activeBoard, length <= limitMB * 1024 * 1024 else { return 0 }
+                return board.commit(image, expected: expected, authorized: { mi_clip_can_write() != 0 }) ? 1 : 0
+            }
+        }
+    }
+}
+
 enum Link {
     static let defaultPort: UInt16 = 47823
 
@@ -662,9 +776,17 @@ enum Link {
         return Store.linkEnabled && !Store.shared.isEmpty && lastSeen > 0 && Date().timeIntervalSince1970 - lastSeen < 16
     }
     private static var lastSeen: TimeInterval = 0
+    // If the Mac slept past the timeout, the first post-wake HELLO may
+    // arrive before the main timer observes the offline interval.
+    private static var connectionGeneration: UInt64 = 0
+    static var generation: UInt64 {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return connectionGeneration
+    }
     static var peerActive = false
     static var localActive = false
     static func reset() {
+        ClipboardSync.stop()
         stateLock.lock(); lastSeen = 0; stateLock.unlock()
         peerIp = ""; peerPort = 0; peerActive = false; localActive = false; lastPeerVersion = ""
         pair()
@@ -924,7 +1046,13 @@ enum Link {
                     peerPort = p
                     lastPeerVersion = String(parts[3])
                     peerIp = ip
-                    stateLock.lock(); lastSeen = Date().timeIntervalSince1970; stateLock.unlock()
+                    let now = Date().timeIntervalSince1970
+                    stateLock.lock()
+                    if lastSeen == 0 || now < lastSeen || now - lastSeen >= 16 {
+                        connectionGeneration &+= 1
+                    }
+                    lastSeen = now
+                    stateLock.unlock()
                     DispatchQueue.main.async {
                         peerActive = parts[4] == "1"
                         Link.onPeerUpdated?()
@@ -1300,6 +1428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Link.onSwitchRequest = { [weak self] code, key in self?.applyRemoteSwitch(code, key: key) }
         Link.onPeerUpdated = { [weak self] in
             guard let self else { return }
+            ClipboardSync.tick()
             self.settingsWC?.refreshDynamicLabels()
             if let v = self.panelView {
                 v.updateStatus(self.buildModel())
@@ -1609,6 +1738,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func startTicking() {
         discoveryTimer?.invalidate()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            ClipboardSync.tick()
+            self?.settingsWC?.updateClipboardUI()
             guard let self, AutoLink.tick(self.displays.map(\.key)) else { return }
             self.updateSharedPort()
             self.settingsWC?.connectionChanged()
@@ -1803,6 +1934,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.addButton(withTitle: "好")
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        ClipboardSync.stop()
     }
 
     // MARK: NSWindowDelegate

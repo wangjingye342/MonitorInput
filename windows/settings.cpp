@@ -2,7 +2,7 @@
 //
 // 三个标签页，结构与 macOS 端一致：
 //   0. 显示器       显示器改名 / 本机端口 / 重命名输入源
-//   1. 局域网联动   启用联动 / 自动连接状态 / 本机地址 / 名称同步说明
+//   1. 局域网联动   启用联动 / 自动连接状态 / 本机地址 / 图片同步
 //   2. 通用与诊断   开机自启 / 配置文件 / 检查更新 / 关于 / 对端版本 / 调试日志
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -156,6 +156,10 @@ static RectF closeBtnDip(void) {
     return RectF((REAL)(SET_W - PAD_X - 24), (REAL)(TITLE_H / 2.0f - 12), 24.0f, 24.0f);
 }
 
+static int rowHeight(const SetRow &row) {
+    return row.kind==SR_SWITCH && row.value[0] ? 56 : H_ROW;
+}
+
 static void computeSize(void) {
     int y = HEAD_H + PAD_TOP;
     BOOL anyBefore = FALSE;
@@ -191,8 +195,8 @@ static void computeSize(void) {
         g_set.rowDip[i].left = PAD_X;
         g_set.rowDip[i].top = y;
         g_set.rowDip[i].right = SET_W - PAD_X;
-        g_set.rowDip[i].bottom = y + H_ROW;
-        y += H_ROW;
+        y += rowHeight(g_set.rows[i]);
+        g_set.rowDip[i].bottom = y;
         anyBefore = TRUE;
     }
 
@@ -202,7 +206,7 @@ static void computeSize(void) {
         const SetRow &row=g_set.rows[i];
         int &height=heights[row.tab];
         if (row.kind==SR_GROUP) height += (height ? CARD_GAP : 0) + H_GROUP + 4;
-        else height += row.kind==SR_SEP ? H_SEP : H_ROW;
+        else height += row.kind==SR_SEP ? H_SEP : rowHeight(row);
     }
     for (int content:heights) y=std::max(y,HEAD_H+PAD_TOP+content);
     int hgt = y + PAD_BOT;
@@ -265,6 +269,7 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
     Font fGroup(&ff, 13.0f, FontStyleBold, UnitPixel);
     Font fRow(&ff, 13.0f, FontStyleRegular, UnitPixel);
     Font fVal(&ff, 13.0f, FontStyleRegular, UnitPixel);
+    Font fHint(&ff, 11.5f, FontStyleRegular, UnitPixel);
 
     // ---- 标题栏 ----
     Text2(g, L"MonitorInput 设置", &fTitle, RectF((REAL)PAD_X + 28, 0, 260, (REAL)TITLE_H),
@@ -356,8 +361,13 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
         float textR = (REAL)(SET_W - PAD_X - 14);
 
         if (r->kind == SR_SWITCH) {
-            Text2(g, r->label, &fRow, RectF(textL, (REAL)y, textR - textL - 52, (REAL)rh),
-                  lc, StringAlignmentNear);
+            float width = textR - textL - 52;
+            if (r->value[0]) {
+                Text2(g,r->label,&fRow,RectF(textL,y+7,width,22),lc,StringAlignmentNear);
+                Text2(g,r->value,&fHint,RectF(textL,y+29,width,19),C(g_set.th.textSub),StringAlignmentNear);
+            } else {
+                Text2(g,r->label,&fRow,RectF(textL,y,width,rh),lc,StringAlignmentNear);
+            }
             RECT sw;
             sw.left = (int)(textR - 38);
             sw.right = (int)textR;

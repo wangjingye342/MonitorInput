@@ -25,6 +25,11 @@ jobs:
           clang -O2 tests/pair.c shared/pair.c shared/wire.c shared/monocypher/monocypher.c -o pair-test
           ./pair-test
 
+      - name: Test image clipboard
+        run: |
+          swiftc macos/Sources/ImageClipboard.swift tests/mac-clipboard.swift -framework Cocoa -framework ImageIO -o clipboard-test
+          ./clipboard-test
+
       - name: Test display preferences
         run: |
           swiftc macos/Sources/DisplayMemory.swift tests/display-memory.swift -o memory-test
@@ -42,12 +47,13 @@ jobs:
           tmp=$(mktemp -d)
           sed '/^let app = NSApplication.shared/,$d' macos/Sources/main.swift > "$tmp/main.swift"
           cat tests/preview.swift >> "$tmp/main.swift"
+          clang -c shared/clipboard.c -o "$tmp/clipboard.o"
           clang -c shared/wire.c -o "$tmp/wire.o"
           clang -fobjc-arc -c macos/Sources/HDR.m -o "$tmp/HDR.o"
           clang -c shared/pair.c -o "$tmp/pair.o"
           clang -c shared/monocypher/monocypher.c -o "$tmp/monocypher.o"
           swiftc -import-objc-header shared/wire.h "$tmp"/*.o "$tmp/main.swift" \
-            macos/Sources/{DisplayMemory,Glass,Settings,Update}.swift -framework Cocoa -framework IOKit -framework CoreGraphics -o "$tmp/render"
+            macos/Sources/{DisplayMemory,ImageClipboard,Glass,Settings,Update}.swift -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -o "$tmp/render"
           "$tmp/render"
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/heads/release-')
@@ -88,9 +94,10 @@ jobs:
       # 打 tag 时把产物改成带版本号的名字：下载下来一眼能看出是哪个版本，
       # 同目录里堆几个也不会互相覆盖。zip 是给"应用内更新"用的（见 macos/Sources/Update.swift）。
       - name: Name assets with version
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/release-')
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' macos/Info.plist)"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "v$VER" = "$GITHUB_REF_NAME"; fi
           cd macos
           cp MonitorInput.dmg "MonitorInput-${VER}.dmg"
           ditto -c -k --sequesterRsrc --keepParent MonitorInput.app "MonitorInput-${VER}.zip"
@@ -130,6 +137,10 @@ jobs:
           gcc -O2 tests/hdr.c -o hdr-test.exe -luser32 -ladvapi32
           ./hdr-test.exe
           gcc tests/wire.c shared/wire.c -lbcrypt -o wire-test.exe
+      - name: Test image clipboard
+        run: |
+          g++ -O2 -static tests/imageclip.cpp -o imageclip-test.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32
+          ./imageclip-test.exe
       - name: Check Windows HMAC compatibility
         shell: pwsh
         run: |

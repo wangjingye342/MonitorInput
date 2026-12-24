@@ -2,7 +2,7 @@
 //
 // 三个标签页，结构清晰、无冗长滚动：
 //   1. 显示器       显示器改名 / 本机端口 / 切走收拢桌面（含即时切换） / 输入源命名
-//   2. 局域网联动   启用联动 / 自动连接状态 / 本机地址与端口
+//   2. 局域网联动   启用联动 / 自动连接状态 / 本机地址与端口 / 图片同步
 //   3. 通用与诊断   开机自启 / 配置文件 / 检查更新与关于 / 运行日志
 
 import Cocoa
@@ -186,6 +186,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var peerDot: StatusDotView?
     private var peerLabel: NSTextField?
     private var peerDetailLabel: NSTextField?
+    private weak var imageToggle: ClosureToggle?
+    private weak var imageStatus: NSTextField?
     private var mirrorStatusLabel: NSTextField?
     private var mirrorBtn: NSButton?
     private weak var preferredLayout: ClosurePopUp?
@@ -257,6 +259,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func refreshDynamicLabels() {
         updateMirrorUI()
         updatePeerUI()
+        updateClipboardUI()
         verLabel?.stringValue = diagSummaryText()
         diagView?.string = Log.tail(32)
     }
@@ -603,7 +606,42 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addFullWidth(stack, status)
         updatePeerUI()
 
+        addSectionHeader(stack, "图片同步")
+        let images = CardView()
+        let toggle = ClosureToggle(on: ClipboardSync.enabled)
+        imageToggle = toggle
+        toggle.onToggle = { [weak self] on in
+            ClipboardSync.enable(on)
+            self?.updateClipboardUI()
+        }
+        images.addRow(makeSettingRow(title: "同步剪贴板图片",
+                                     subtitle: "仅同步开启后新复制的图片，不传输文字或文件。",
+                                     control: toggle))
+        let sizes = ClipboardPreferences.sizes
+        let limit = ClosurePopUp(items: sizes.map { "\($0) MB" },
+                                 selected: sizes.firstIndex(of: ClipboardSync.limitMB) ?? 1)
+        limit.onSelect = { [weak self] index in
+            guard sizes.indices.contains(index) else { return }
+            ClipboardSync.limitMB = sizes[index]
+            self?.updateClipboardUI()
+        }
+        images.addRow(makeSettingRow(title: "单张大小上限", control: limit))
+        let summary = NSTextField(labelWithString: "")
+        summary.font = NSFont.systemFont(ofSize: 12)
+        summary.textColor = .secondaryLabelColor
+        imageStatus = summary
+        images.addRow(makeSettingRow(title: "同步状态", control: summary))
+        addFullWidth(stack, images)
+        updateClipboardUI()
         return stack
+    }
+
+    func updateClipboardUI() {
+        guard selectedTab == 1, let imageToggle else { return }
+        let enabled = ClipboardSync.enabled
+        imageToggle.state = enabled ? .on : .off
+        imageToggle.isEnabled = enabled || ClipboardSync.canEnable
+        imageStatus?.stringValue = ClipboardSync.status
     }
 
     // MARK: Tab 3 — 通用与诊断

@@ -1,4 +1,4 @@
-// Offscreen test for the pairing page, using documentation-only addresses.
+// Offscreen test for LAN and image preferences, using sample data only.
 #include "../windows/settings.cpp"
 #include <cassert>
 int main() {
@@ -12,9 +12,13 @@ int main() {
         {1,SR_SWITCH,0,0,L"启用局域网联动",L"",TRUE,TRUE},
         {1,SR_ROW,0,0,L"共享显示器",L"主显示器 · LHC907D",FALSE,TRUE},
         {1,SR_GROUP,0,0,L"连接状态"},
-        {1,SR_ROW,0,0,L"对端状态",L"正在自动发现"},
+        {1,SR_ROW,0,0,L"对端状态",L"在线 · 192.0.2.11"},
         {1,SR_ROW,0,0,L"本机地址",L"192.0.2.10:47823"},
-        {1,SR_ROW,0,0,L"忘记此电脑",L"同时关闭联动"}
+        {1,SR_ROW,0,0,L"忘记此电脑",L"同时关闭联动",FALSE,TRUE},
+        {1,SR_GROUP,0,0,L"图片同步"},
+        {1,SR_SWITCH,0,0,L"同步剪贴板图片",L"仅同步开启后新复制的图片，不传输文字或文件。",FALSE,TRUE},
+        {1,SR_ROW,0,0,L"单张大小上限",L"30 MB",FALSE,TRUE},
+        {1,SR_ROW,0,0,L"同步状态",L"已关闭"}
     };
     g_set.n=sizeof rows/sizeof rows[0];
     memcpy(g_set.rows,rows,sizeof rows);
@@ -27,6 +31,9 @@ int main() {
     }
     g_set.tab=STAB_LINK;
     computeSize();
+    assert(g_set.rowDip[8].bottom-g_set.rowDip[8].top>H_ROW);
+    assert(g_set.rowDip[9].top==g_set.rowDip[8].bottom);
+    assert(S(g_set.rowDip[10].bottom+PAD_BOT)<=h+1);
     Bitmap canvas(g_set.w,h,PixelFormat32bppPARGB);
     {
         Graphics g(&canvas);

@@ -55,6 +55,13 @@ settings.localAddress = { "192.0.2.11" }
 settings.show(openLink:true)
 content.layoutSubtreeIfNeeded()
 window.displayIfNeeded()
+precondition(!ClipboardSync.enabled && !ClipboardSync.canEnable && ClipboardSync.limitMB == 30)
+func visibleLabels(_ view: NSView) -> [String] {
+    if let field = view as? NSTextField { return [field.stringValue] }
+    return view.subviews.flatMap(visibleLabels)
+}
+let linkLabels = visibleLabels(content)
+precondition(["图片同步", "同步剪贴板图片", "单张大小上限", "同步状态"].allSatisfy(linkLabels.contains))
 content.cacheDisplay(in:content.bounds,to:bitmap)
 try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-pairing.png"))
 window.close()

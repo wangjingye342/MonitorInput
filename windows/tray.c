@@ -16,12 +16,13 @@
 #include "display.h"
 #include "hdr.h"
 #include "link.h"
+#include "imageclip.h"
 #include "../shared/wire.h"
 #include "update.h"
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "2.3.0"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "2.4.0"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -60,6 +61,8 @@ static int     g_syncCount = 0;
 #define SID_SHARED 410
 #define SID_HIDE 412
 #define SID_RESET 413
+#define SID_IMAGE_SYNC 415
+#define SID_IMAGE_LIMIT 416
 #define SID_LINK         401
 #define SID_EDITCFG      403
 #define SID_UPDATE       404
@@ -165,6 +168,7 @@ static int   g_darkTicks = 0;      // 连续确认对端占用的次数，负值
 static WCHAR sharedKey[32];
 static char pairingCode[21], autoIdentity[65], peerPin[65];
 static volatile LONG peerActive, restoreRequest, pauseHide, g_idleReports;
+static volatile LONG peerGeneration;
 static volatile LONG awaiting, awaitingAt;
 static WCHAR popupKey[32];
 static DWORD popupCodes[8];
@@ -568,7 +572,10 @@ static BOOL peerInput(int i,DWORD value) {
     return value && sharedAt(i) && Link_Online() && peerActive && value==g_peerSelfPort;
 }
 
+static void pauseImageSync(void);
+
 static void configureLink(void) {
+    pauseImageSync();
     char key[64]="";
     if(g_linkOn) WideCharToMultiByte(CP_UTF8,0,sharedKey,-1,key,64,NULL,NULL);
     Link_Configure(pairingCode,key);
@@ -1591,6 +1598,12 @@ static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey
                         unsigned int port, const char *payload) {
     if(!g_linkOn || !sharedKey[0] || !verb)return;
     if(!strcmp(verb,"HELLO")) {
+        // A sleep/resume can span the entire offline interval between UI
+        // ticks. Reset the clipboard baseline even if the peer IP is unchanged.
+        static ULONGLONG lastHello;
+        ULONGLONG now=GetTickCount64();
+        if(!lastHello || now-lastHello>=16000)InterlockedIncrement(&peerGeneration);
+        lastHello=now;
         Link_SetPeerIp(fromIp);
         g_peerSelfPort=port;
         LONG active=payload && payload[0]=='1';
@@ -1784,9 +1797,94 @@ static void promptOnlineUpdate(void) {
     if (ht) CloseHandle(ht);
 }
 
+// ---------------- 图片同步（仅主线程维护授权与剪贴板序号） ----------------
+static DWORD imageLimitMB=30;
+static char imageBinding[33];  // Nonempty only for an explicitly approved peer.
+static char imagePeerIP[16];
+static BOOL imageListener;
+static uint64_t imageSequence;
+static LONG imageGeneration;
+
+static void pauseImageSync(void) {
+    if(!*imagePeerIP)return;
+    *imagePeerIP=0;
+    mi_clip_disable();
+}
+
+static BOOL imagePeerReady(char binding[33]) {
+    mi_clip_binding(binding,peerPin,pairingCode);
+    return *binding && g_linkOn && *sharedKey && Link_Online() && *Link_PeerIp();
+}
+
+static void imageTick(void) {
+    char binding[33];
+    if(!*imageBinding || !imagePeerReady(binding) || strcmp(binding,imageBinding)) {
+        pauseImageSync();
+        return;
+    }
+    char ip[16];
+    int size=snprintf(ip,sizeof ip,"%s",Link_PeerIp());
+    if(size<=0 || size>=(int)sizeof ip) {
+        pauseImageSync();
+        return;
+    }
+    LONG generation=InterlockedCompareExchange(&peerGeneration,0,0);
+    if(generation!=imageGeneration || strcmp(imagePeerIP,ip)) {
+        pauseImageSync();
+        // Never upload an item that was copied before enabling or reconnecting.
+        imageSequence=ImageClip_Sequence();
+        if(!imageListener) {
+            imageListener=ImageClip_Init(g_hwnd);
+            if(!imageListener)return;
+        }
+        strcpy(imagePeerIP,ip);
+        imageGeneration=generation;
+    }
+    mi_clip_configure(pairingCode,imagePeerIP,g_linkPort,(int)imageLimitMB,
+                      ImageClip_Sequence,ImageClip_Read,ImageClip_Write);
+}
+
+static void imageChanged(void) {
+    if(!*imagePeerIP)return;
+    if(!g_linkOn || !Link_Online() || imageGeneration!=InterlockedCompareExchange(&peerGeneration,0,0) ||
+       strcmp(imagePeerIP,Link_PeerIp())) {
+        pauseImageSync();
+        return;
+    }
+    uint64_t seq=ImageClip_Sequence();
+    if(!seq || seq==imageSequence)return;
+    imageSequence=seq;
+    mi_clip_changed(seq);
+}
+
+static const WCHAR *imageStatus(BOOL ready) {
+    if(!g_linkOn)return L"请先启用局域网联动";
+    if(!ready)return *imageBinding ? L"等待对端上线" : L"请先连接另一台电脑";
+    if(!*imageBinding)return L"已关闭";
+    if(!imageListener)return L"无法监听剪贴板，正在重试";
+    switch(mi_clip_status()) {
+    case MI_CLIP_READY:       return L"等待复制图片";
+    case MI_CLIP_SENT:        return L"已发送图片";
+    case MI_CLIP_RECEIVED:    return L"已接收图片";
+    case MI_CLIP_LIMIT:       return L"超出大小上限";
+    case MI_CLIP_UNREACHABLE: return L"请检查对端是否开启图片同步";
+    case MI_CLIP_PORT:        return L"同步端口不可用";
+    case MI_CLIP_SKIPPED:     return L"已跳过本次同步";
+    default:                  return L"正在连接";
+    }
+}
+
 // ---------------- 配对信息（注册表） ----------------
 static const WCHAR *optionsPath=L"Software\\MonitorInputSwitcher";
 static void saveOptions(void) {
+    // Forgetting, rebinding, or replacing a credential revokes consent.
+    // Temporarily disabling the LAN link only pauses the existing grant.
+    if(*imageBinding) {
+        char binding[33];
+        mi_clip_binding(binding,peerPin,pairingCode);
+        if(strcmp(binding,imageBinding))*imageBinding=0;
+    }
+    if(!g_linkOn || !*imageBinding)pauseImageSync();
     HKEY k;
     if(RegCreateKeyExW(HKEY_CURRENT_USER,optionsPath,0,NULL,0,KEY_WRITE,NULL,&k,NULL))return;
     RegSetValueExW(k,L"SharedDisplay",0,REG_SZ,(BYTE*)sharedKey,(wcslen(sharedKey)+1)*sizeof(WCHAR));
@@ -1795,6 +1893,10 @@ static void saveOptions(void) {
     RegSetValueExA(k,"PairingCode",0,REG_SZ,(BYTE*)pairingCode,strlen(pairingCode)+1);
     RegSetValueExW(k,L"LinkEnabled",0,REG_DWORD,(BYTE*)&g_linkOn,sizeof(BOOL));
     RegSetValueExW(k,L"AutoHide",0,REG_DWORD,(BYTE*)&g_autoHide,sizeof(BOOL));
+    RegSetValueExW(k,L"ImageLimitMB",0,REG_DWORD,(BYTE*)&imageLimitMB,sizeof imageLimitMB);
+    if(*imageBinding)
+        RegSetValueExA(k,"ImageBinding",0,REG_SZ,(BYTE*)imageBinding,strlen(imageBinding)+1);
+    else RegDeleteValueW(k,L"ImageBinding");
     RegCloseKey(k);
 }
 static void loadOptions(void) {
@@ -1810,6 +1912,12 @@ static void loadOptions(void) {
     RegGetValueA(HKEY_CURRENT_USER,"Software\\MonitorInputSwitcher","AutoIdentity",RRF_RT_REG_SZ,NULL,autoIdentity,&sz);
     sz=sizeof peerPin;
     RegGetValueA(HKEY_CURRENT_USER,"Software\\MonitorInputSwitcher","PeerPin",RRF_RT_REG_SZ,NULL,peerPin,&sz);
+    sz=sizeof imageBinding;
+    RegGetValueA(HKEY_CURRENT_USER,"Software\\MonitorInputSwitcher","ImageBinding",
+                 RRF_RT_REG_SZ|RRF_ZEROONFAILURE,NULL,imageBinding,&sz);
+    sz=sizeof imageLimitMB;
+    RegGetValueW(HKEY_CURRENT_USER,optionsPath,L"ImageLimitMB",RRF_RT_REG_DWORD,NULL,&imageLimitMB,&sz);
+    if(imageLimitMB!=10 && imageLimitMB!=30 && imageLimitMB!=50)imageLimitMB=30;
     if(!mi_valid(pairingCode)) mi_generate(pairingCode);
     if(!*autoIdentity) mi_identity(autoIdentity);
     saveOptions();
@@ -1988,6 +2096,20 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     setRow(&rows[n++],STAB_LINK,SR_ROW,SID_RESET,0,L"忘记此电脑",L"同时关闭联动");
     rows[n-1].enabled=*peerPin || Link_Online();
 
+    char binding[33];
+    BOOL ready=imagePeerReady(binding);
+    setRow(&rows[n++],STAB_LINK,SR_GROUP,0,0,L"图片同步",NULL);
+    setRow(&rows[n],STAB_LINK,SR_SWITCH,SID_IMAGE_SYNC,0,L"同步剪贴板图片",
+           L"仅同步开启后新复制的图片，不传输文字或文件。");
+    rows[n].on=*imageBinding!=0;
+    rows[n].enabled=rows[n].on || ready;
+    n++;
+    WCHAR limit[24];
+    swprintf(limit,24,L"%lu MB",imageLimitMB);
+    setRow(&rows[n++],STAB_LINK,SR_ROW,SID_IMAGE_LIMIT,0,L"单张大小上限",limit);
+    setRow(&rows[n++],STAB_LINK,SR_ROW,0,0,L"同步状态",imageStatus(ready));
+    rows[n-1].enabled=FALSE;
+
     // ==================== 标签 2：通用与诊断 ====================
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"应用与更新", NULL);
@@ -2008,7 +2130,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.3.0");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.4.0");
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 
@@ -2183,6 +2305,28 @@ static void onSettingsAction(int id, int index) {
         saveOptions();configureLink();SetEvent(g_evtWork);
         refreshSettings();
         break;
+
+    case SID_IMAGE_SYNC: {
+        char binding[33];
+        if(*imageBinding)*imageBinding=0;
+        else if(imagePeerReady(binding))strcpy(imageBinding,binding);
+        saveOptions();
+        imageTick();
+        refreshSettings();
+        break;
+    }
+    case SID_IMAGE_LIMIT: {
+        const WCHAR *choices[]={L"10 MB",L"30 MB",L"50 MB"};
+        const DWORD limits[]={10,30,50};
+        int selected=imageLimitMB==10?0:imageLimitMB==50?2:1;
+        int choice=PickBox(g_hwnd,L"单张大小上限",choices,3,selected);
+        if(choice<0 || choice>=3 || choice==selected)return;
+        imageLimitMB=limits[choice];
+        saveOptions();
+        imageTick();
+        refreshSettings();
+        break;
+    }
 
     case SID_EDITCFG:
         openConfigFile();
@@ -2399,6 +2543,8 @@ static void handleCommand(int id) {
     } else if (id == ID_EXIT) {
         DestroyWindow(g_hwnd);
     } else if (id >= 100 && id < 1000) {
+        // Clipboard consent must come from an explicit settings interaction.
+        if(id==SID_IMAGE_SYNC || id==SID_IMAGE_LIMIT)return;
         // 设置窗口里的动作（SID_*）。正常走 setProc 的点击回调，
         // 这里只是让 --cmd 也能触发，方便自动化验证。
         onSettingsAction(id, g_monSel < 0 ? 0 : g_monSel);
@@ -2420,8 +2566,18 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     switch (msg) {
+    case WM_CLIPBOARDUPDATE:
+        imageChanged();
+        return 0;
     case WM_TIMER:
-        if(wp==3){pairingTick();return 0;}
+        if(wp==3){
+            static int clipStatus=MI_CLIP_OFF;
+            pairingTick();
+            imageTick();
+            int status=mi_clip_status();
+            if(status!=clipStatus){clipStatus=status;refreshSettings();}
+            return 0;
+        }
         if(wp==2){
             if(g_linkOn && !listening) listening=Link_Start(g_linkPort,onLinkEvent);
             if(g_linkOn)Link_SendHello();
@@ -2592,8 +2748,10 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         wcscpy(nid.szInfoTitle,APP_TITLE);wcsncpy(nid.szInfo,(WCHAR*)lp,255);
         Shell_NotifyIconW(NIM_MODIFY,&nid);return 0;
     }
-    case WM_DISPLAYCHANGE:
     case WM_POWERBROADCAST:
+        if(wp==PBT_APMSUSPEND)pauseImageSync();
+        // Fall through: power and display changes both invalidate DDC handles.
+    case WM_DISPLAYCHANGE:
         InterlockedExchange(&g_rescan,1);SetEvent(g_evtWork);return TRUE;
     case WM_POPUP_RESULT:
         if(wp>=ID_INPUT_BASE && wp<ID_INPUT_BASE+8) {
@@ -2623,6 +2781,8 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY: {
+        pauseImageSync();
+        if(imageListener)ImageClip_Close();
         mi_pair_free(pairSession);pairSession=NULL;
         NOTIFYICONDATAW nid = {0};
         nid.cbSize = sizeof(nid);
