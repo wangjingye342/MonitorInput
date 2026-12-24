@@ -116,6 +116,7 @@ private final class ClipboardPanel: NSPanel {
 
 final class ClipboardHUD {
     static let shared = ClipboardHUD()
+    var unavailableDisplay: (() -> CGDirectDisplayID?)?
     private let pill = ClipboardPill(frame: NSRect(origin: .zero, size: ClipboardPill.size))
     private lazy var panel: NSPanel = {
         let view = ClipboardPanel(contentRect: pill.bounds, styleMask: [.borderless, .nonactivatingPanel],
@@ -182,8 +183,18 @@ final class ClipboardHUD {
 
     private func present(_ item: ClipboardNotice) {
         let now = ProcessInfo.processInfo.systemUptime
+        // The shared display can remain in the extended desktop while its
+        // input is on the other computer. Prefer a screen we can still see.
+        let screens = NSScreen.screens
+        let excluded = screens.count > 1 ? unavailableDisplay?() : nil
+        let usable = screens.filter { screen in
+            guard let excluded else { return true }
+            let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            return id?.uint32Value != excluded
+        }
         let mouse = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
+        guard let screen = usable.first(where: { $0.frame.contains(mouse) }) ?? usable.first ?? NSScreen.main
+        else { return }
         let frame = screen.visibleFrame
         destination = NSPoint(x: (frame.midX - pill.bounds.width / 2).rounded(),
                               y: (frame.minY + frame.height * 0.10).rounded())

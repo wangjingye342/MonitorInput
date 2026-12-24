@@ -93,7 +93,8 @@ static void put(UINT f,const void *bytes,size_t n) {
 }
 }
 extern "C" void mi_clip_preparing(uint64_t seq,int kind) {
-    assert(!fake::opened && seq==fake::sequence);
+    // The asynchronous notification precedes a possibly delayed data request.
+    assert(fake::opened && seq==fake::sequence);
     assert(kind==MI_CLIP_IMAGE || kind==MI_CLIP_TEXT || kind==MI_CLIP_FILES);
 }
 extern "C" void mi_clip_watch_replacement(MIClipReplacement check) { fake::checkReplacement=check; }

@@ -1488,6 +1488,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        ClipboardHUD.shared.unavailableDisplay = { [weak self] in
+            guard Link.online, Link.peerActive, !Link.localActive,
+                  let self, let index = self.sharedIndex else { return nil }
+            return self.displays[index].displayID
+        }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {

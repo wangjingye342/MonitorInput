@@ -412,6 +412,9 @@ unsigned char *ImageClip_ReadAny(uint64_t expected,size_t limit,int enabled,int 
     {
         Clipboard clipboard;
         if(!clipboard.open(expected) || !(format=itemFormat(enabled,*kind)))return nullptr;
+        // A delayed-render clipboard owner may spend most of the time in
+        // GetClipboardData. Notify via PostMessage before making that call.
+        mi_clip_preparing(expected,*kind);
         Locked data(format);
         if(!data.data || expected!=ImageClip_Sequence())return nullptr;
         n=GlobalSize(data.handle);
@@ -426,7 +429,6 @@ unsigned char *ImageClip_ReadAny(uint64_t expected,size_t limit,int enabled,int 
         memcpy(raw.get(),data.data,n);
     }
     if(!owner.load() || expected!=ImageClip_Sequence())return nullptr;
-    mi_clip_preparing(expected,*kind);
     Bytes out;
     if(*kind==MI_CLIP_TEXT)out.reset(clipitems::readText(raw.get(),n,limit,*length));
     else if(*kind==MI_CLIP_FILES)out.reset(clipitems::readFiles(raw.get(),n,limit,*length));
