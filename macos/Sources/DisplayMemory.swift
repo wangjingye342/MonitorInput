@@ -56,6 +56,7 @@ final class DisplayMemory {
         guard !model.isEmpty else { return nil }
         if key != model { reset(model) }
         guard now >= waitUntil else { return nil }
+        if layoutReady && temporary(model) && mirrored != nil { reset(model) }
         if !layoutReady {
             if let mirrored, mirrored != mirror(model) {
                 guard attempts < 3 else { return nil }
@@ -63,10 +64,11 @@ final class DisplayMemory {
                 waitUntil = now + 2
                 return .mirror(mirror(model))
             }
-            if temporary(model) {
-                guard mirrored != nil else { return nil }
+            if temporary(model) && mirrored != nil {
                 defaults.removeObject(forKey: pref(model, "temporaryMirror"))
             }
+            // A closed laptop lid can make the built-in panel unavailable.
+            // HDR still belongs to the external screen in that case.
             layoutReady = true
             attempts = 0
         }

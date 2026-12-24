@@ -193,7 +193,7 @@ final class DDCDisplay {
         case unreachable   // 本机够不着，得请对端代劳
     }
 
-    func switchInput(_ code: UInt16) -> SwitchResult {
+    func switchInput(_ code: UInt16, activePeer: UInt16? = nil) -> SwitchResult {
         var detected = currentInput
         for _ in 0..<2 where detected == nil {
             usleep(250_000)
@@ -201,6 +201,8 @@ final class DDCDisplay {
         }
         guard let before = detected else { return .unreachable }
         if before == code { return .done }
+        // Some monitors permit a read but reject writes on the inactive cable.
+        if before == activePeer { return .unreachable }
         let wrote = write(VCP_INPUT, code)
         usleep(800_000)
         guard let after = currentInput else {
@@ -1495,7 +1497,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard !self.switching, idx == self.currentIndex, self.current?.key == d.key else { return }
                 self.lastKnownInput = code
                 if let c = code {
-                    self.darkTicks = 0
                     let shared = idx == self.sharedIndex && Store.linkEnabled
                     let old = Store.effectiveSelfPort(idx)
                     // An inactive cable may still report the other input.
@@ -1566,12 +1567,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let mirrored = DisplayMirror.builtin == nil ? nil : DisplayMirror.isMirrored(target: id)
             Store.memory.remember(key, mirrored: mirrored, hdr: readHDR(id))
         }
+        let activePeer: UInt16? = !remote && shared && local != 0 && local == code &&
+            Link.online && Link.peerActive && Link.peerPort != local ? Link.peerPort : nil
         switching = true
         ddcQueue.async { [weak self] in
-            let result = target?.switchInput(code) ?? .unreachable
+            let result = target?.switchInput(code, activePeer: activePeer) ?? .unreachable
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.switching = false
+                guard !shared || (Store.linkEnabled && Store.shared == key) else { return }
                 switch result {
                 case .unreachable:
                     if !remote {
@@ -1668,6 +1672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let mirrored: Bool? = host ? DisplayMirror.isMirrored(target: id) : nil
         let local = ddcOK && Link.sharedPort != 0 && currentCode == Link.sharedPort
         if !local {
+            settingsWC?.clearHDRStatus()
             if autoMirrored && (!Store.collapseDesktop || !Store.linkEnabled) {
                 if mirrored == false || (host && setMirror(false, target: id)) {
                     Store.memory.setTemporary(false, for: key)
@@ -1689,7 +1694,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         darkTicks = 0
         guard Store.linkEnabled else { return }
-        let action = Store.memory.local(key, mirrored: mirrored, hdr: readHDR(id),
+        let hdr = readHDR(id)
+        settingsWC?.updateHDRStatus(hdr)
+        let action = Store.memory.local(key, mirrored: mirrored, hdr: hdr,
                                         now: ProcessInfo.processInfo.systemUptime)
         switch action {
         case .mirror(let on):

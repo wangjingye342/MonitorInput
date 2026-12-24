@@ -35,6 +35,9 @@ struct MemoryTests {
         }
         precondition(m.local("ABC1234", mirrored: nil, hdr: false, now: 48) == nil)
         precondition(m.hdr("ABC1234"))
+        m.setTemporary(true, for: key)
+        precondition(m.local(key, mirrored: nil, hdr: true, now: 52) == .hdr(false))
+        precondition(m.local(key, mirrored: false, hdr: false, now: 57) == .mirror(true))
         print("Mirror and HDR defaults, handoff, restart, per-display memory and bounded retries passed.")
     }
 }

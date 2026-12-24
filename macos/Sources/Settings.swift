@@ -190,6 +190,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var mirrorBtn: NSButton?
     private weak var preferredLayout: ClosurePopUp?
     private weak var preferredHDR: ClosureToggle?
+    private weak var hdrDetail: NSTextField?
+    private var hdrDescription = "在支持的显示模式下恢复，记住后续更改。"
+    func updateHDRStatus(_ value: Bool?) {
+        if let value {
+            hdrDescription = value ? "当前 HDR 已开启" : "当前 HDR 已关闭"
+        } else {
+            hdrDescription = "当前模式无法控制 HDR，已保留偏好。"
+        }
+        hdrDetail?.stringValue = hdrDescription
+    }
+    func clearHDRStatus() {
+        hdrDescription = "在支持的显示模式下恢复，记住后续更改。"
+        hdrDetail?.stringValue = hdrDescription
+    }
     private var preferenceKey = ""
     var localAddress: () -> String = Link.localAddress
     func connectionChanged() {
@@ -217,7 +231,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             return
         }
 
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 570, height: 590),
+        let available = NSScreen.main?.visibleFrame.height ?? 760
+        let height = min(700, max(460, available - 60))
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 570, height: height),
                          styleMask: [.titled, .closable],
                          backing: .buffered,
                          defer: false)
@@ -461,7 +477,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 self?.onChanged()
             }
             preferredHDR = hdr
-            mirrorCard.addRow(makeSettingRow(title: "切回时开启 HDR", subtitle: "当前显示模式支持时生效，记住后续更改。", control: hdr))
+            let detail = NSTextField(labelWithString: hdrDescription)
+            detail.font = NSFont.systemFont(ofSize: 11)
+            detail.textColor = .secondaryLabelColor
+            hdrDetail = detail
+            mirrorCard.addRow(makeSettingRow(title: "切回时开启 HDR", subtitleView: detail, control: hdr))
         }
         let collapseToggle = ClosureToggle(on: Store.collapseDesktop)
         collapseToggle.onToggle = { [weak self] on in

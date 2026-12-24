@@ -611,7 +611,11 @@ static BOOL readForSwitch(const WCHAR *key,int *idx,DWORD *before) {
             scanMonitors();
         }
         *idx=uniqueMonitor(key);
-        if(*idx<0 || g_mons[*idx].isHidden)return FALSE;
+        if(*idx<0)return FALSE;
+        if(g_mons[*idx].isHidden) {
+            if(Disp_IsClone())return FALSE;
+            continue; // The display may not have been enumerated after wake.
+        }
         DWORD max=0,type=0;
         if(openMonitorAt(*idx) && pGetVCP(g_hMon,0x60,&type,before,&max) && *before && !g_rescan)
             return TRUE;
@@ -774,8 +778,8 @@ static DWORD WINAPI workerProc(LPVOID unused) {
             BOOL have = loadSelfPort(g_mons[g_monSel].key, &known);
             // On startup the first peer heartbeat can arrive after a DDC
             // read. Keep a known local port while waiting for that heartbeat.
-            BOOL waitingForPeer=sharedAt(reading) && have && known && !peerPortValue(reading,known);
-            if (!waitingForPeer && !(c && c->hasSelf) && (!have || known != cur)) {
+            BOOL keepLocalPort=sharedAt(reading) && have && known && !peerPortValue(reading,known);
+            if (!keepLocalPort && !(c && c->hasSelf) && (!have || known != cur)) {
                 saveSelfPort(g_mons[g_monSel].key, cur);
                 dbglog("识别本机端口 0x%02lX（显示器 %d，原记录 0x%02lX）",
                        cur, g_monSel + 1, have ? known : 0);
