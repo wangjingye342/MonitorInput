@@ -26,9 +26,9 @@ jobs:
           clang -O2 tests/pair.c shared/pair.c shared/wire.c shared/monocypher/monocypher.c -o pair-test
           ./pair-test
 
-      - name: Test image clipboard
+      - name: Test clipboard sync
         run: |
-          swiftc macos/Sources/ImageClipboard.swift tests/mac-clipboard.swift -framework Cocoa -framework ImageIO -o clipboard-test
+          swiftc macos/Sources/ClipboardItems.swift macos/Sources/ImageClipboard.swift tests/mac-clipboard.swift -framework Cocoa -framework ImageIO -o clipboard-test
           ./clipboard-test
           clang -O2 -dynamiclib tests/clipboard.c shared/wire.c shared/monocypher/monocypher.c -o clipboard.dylib
           python3 tests/clipboard.py ./clipboard.dylib
@@ -64,7 +64,7 @@ jobs:
           clang -c shared/pair.c -o "$tmp/pair.o"
           clang -c shared/monocypher/monocypher.c -o "$tmp/monocypher.o"
           swiftc -import-objc-header shared/wire.h "$tmp"/*.o "$tmp/main.swift" \
-            macos/Sources/{DisplayMemory,ImageClipboard,Glass,Settings,Update}.swift -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -o "$tmp/render"
+            macos/Sources/{DisplayMemory,ClipboardItems,ImageClipboard,Glass,Settings,Update}.swift -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -o "$tmp/render"
           "$tmp/render"
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/heads/release-')
@@ -148,13 +148,13 @@ jobs:
           gcc -O2 tests/hdr.c -o hdr-test.exe -luser32 -ladvapi32
           ./hdr-test.exe
           gcc tests/wire.c shared/wire.c -lbcrypt -o wire-test.exe
-      - name: Test image clipboard
+      - name: Test clipboard sync
         run: |
-          g++ -O2 -static tests/imageclip.cpp -o imageclip-test.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32
+          g++ -O2 -static tests/imageclip.cpp -o imageclip-test.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32 -lshell32
           ./imageclip-test.exe
           g++ -O2 -static tests/clipconflict.cpp -o clipconflict-test.exe
           ./clipconflict-test.exe
-          g++ -O2 -static -DMI_EPHEMERAL_CI tests/native-imageclip.cpp -o native-imageclip.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32
+          g++ -O2 -static -DMI_EPHEMERAL_CI tests/native-imageclip.cpp -o native-imageclip.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32 -lshell32
           ./native-imageclip.exe
           gcc -O2 -shared tests/clipboard.c shared/wire.c shared/monocypher/monocypher.c -lbcrypt -lws2_32 -o clipboard.dll
       - name: Test Windows update channels

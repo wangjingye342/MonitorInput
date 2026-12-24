@@ -1,9 +1,10 @@
 import Cocoa
 import ImageIO
+import Darwin
 
 @main
 struct ClipboardTests {
-    static func main() {
+    static func main() throws {
         let suite = "MonitorInputClipboard." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -21,6 +22,16 @@ struct ClipboardTests {
         restart.setEnabled(true, binding: "peer", online: true)
         restart.setEnabled(false, binding: "peer", online: false)
         precondition(!restart.authorized("peer"))
+        defaults.set("peer", forKey: "ImageClipboard.AuthorizedPeer")
+        precondition(prefs.mask("peer") == 1)
+        prefs.setEnabled(true, binding: "peer", online: false, for: .files)
+        precondition(prefs.mask("peer") == 1)
+        prefs.setEnabled(true, binding: "peer", online: true, for: .text)
+        prefs.setEnabled(true, binding: "peer", online: true, for: .files)
+        precondition(ClipboardPreferences(defaults: defaults).mask("peer") == 7)
+        prefs.setEnabled(false, binding: "peer", online: false, for: .text)
+        precondition(prefs.mask("peer") == 5)
+        precondition(prefs.mask("other") == 0 && prefs.mask("peer") == 0)
 
         precondition(ImageClipboard.validSize(width: 8_000, height: 4_000))
         precondition(!ImageClipboard.validSize(width: 8_001, height: 4_000))
@@ -203,6 +214,109 @@ struct ClipboardTests {
         precondition(echo.commit(decoded, expected: echo.sequence, authorized: { true }))
         precondition(board.data(forType: .png) == decoded.png && board.data(forType: .tiff) == decoded.tiff)
         precondition(board.data(forType: ImageClipboard.marker) == Data([1]) && echo.poll() == nil)
-        print("Private pasteboard, retries, fallback formats, consent, pixel echoes and replacement checks passed.")
+        try testContent(board, png: png)
+        print("Private pasteboard, images, text, files, consent, cache and replacement checks passed.")
+    }
+
+    static func testContent(_ board: NSPasteboard, png: Data) throws {
+        let plain = ImageClipboard(board, enabled: 2)
+        let all = ImageClipboard(board, enabled: 7)
+        let item = NSPasteboardItem()
+        precondition(item.setData(png, forType: .png) && item.setString("no fallback", forType: .string))
+        board.clearContents()
+        precondition(board.writeObjects([item]))
+        precondition(plain.poll() == nil && all.poll() != nil && all.announcedKind == .image)
+        let secret = NSPasteboardItem()
+        precondition(secret.setString("skip", forType: .string))
+        precondition(secret.setData(Data([1]), forType: .init("org.nspasteboard.ConcealedType")))
+        board.clearContents()
+        precondition(board.writeObjects([secret]) && all.poll() == nil)
+        board.clearContents()
+        precondition(board.setString("你好\r\nMac 😀\rWin", forType: .string))
+        let seq = all.poll()!
+        precondition(all.announcedKind == .text)
+        let text = try ClipboardContent.text(all.textSnapshot(seq)!)
+        precondition(text == Data("你好\nMac 😀\nWin".utf8))
+        for bytes in [Data(), Data([0]), Data([0xff]), Data(repeating: 1, count: 1_048_577)] {
+            precondition((try? ClipboardContent.text(bytes)) == nil)
+        }
+        precondition(!all.commitText(text, expected: seq, authorized: { false }))
+        precondition(all.commitText(text, expected: seq, authorized: { true }))
+        precondition(board.string(forType: .string) == "你好\nMac 😀\nWin" && all.poll() == nil)
+        precondition(board.data(forType: ImageClipboard.marker) == Data([1]))
+
+        // Only generated files under this private temporary directory.
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("MI-tests-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let limit = 10 * 1024 * 1024
+        let report = root.appendingPathComponent("报告.txt")
+        let empty = root.appendingPathComponent("empty.bin")
+        let content = Data("你好\n".utf8)
+        try content.write(to: report)
+        try Data().write(to: empty)
+        board.clearContents()
+        precondition(board.writeObjects([report as NSURL, empty as NSURL]))
+        precondition(plain.poll() == nil)
+        let copy = all.poll()!
+        precondition(all.announcedKind == .files && all.textSnapshot(copy) == nil)
+        let urls = all.fileSnapshot(copy)!
+        precondition(urls.map { $0.lastPathComponent } == ["报告.txt", "empty.bin"])
+        let wire = try ClipboardContent.pack(urls, limit: limit)
+        var expected = Data([0,0,0,2, 0,10, 0,0,0,7])
+        expected.append(contentsOf: "报告.txt".utf8)
+        expected.append(content)
+        expected.append(contentsOf: [0,9, 0,0,0,0])
+        expected.append(contentsOf: "empty.bin".utf8)
+        precondition(wire == expected)
+        let entries = try ClipboardContent.parse(wire, limit: limit)
+        precondition(entries.count == 2 && wire[entries[0].range] == content && entries[1].range.isEmpty)
+        for bad in [Data(), Data(wire.dropLast()), wire + Data([10]), Data([0,0,0,33])] {
+            precondition((try? ClipboardContent.parse(bad, limit: limit)) == nil)
+        }
+        for name in ["", ".", "..", "x.", "x ", "a/b", "b\\a", "x:y", "nul.txt", "con", "COM1.png",
+                     "test.lnk", "link.URL", "a.webloc", String(repeating: "字", count: 81)] {
+            precondition(!ClipboardContent.validName(name))
+        }
+        for raw in ["file://server/x.txt", "file:///tmp/WeType/a.txt", "file:///tmp/LogiOptionsPlus/b.txt",
+                    "file:///tmp/../a.txt", "file:///tmp/abc%2ftest", "https://example.org/a.txt"] {
+            precondition(ClipboardContent.fileURL(Data(raw.utf8)) == nil)
+        }
+        let alias = root.appendingPathComponent("alias")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: report)
+        precondition((try? ClipboardContent.pack([alias], limit: limit)) == nil)
+        precondition((try? ClipboardContent.pack([root], limit: limit)) == nil)
+        precondition((try? ClipboardContent.pack([report, report], limit: limit)) == nil)
+        precondition((try? ClipboardContent.pack(urls, limit: wire.count - 1)) == nil)
+        precondition((try? ClipboardContent.pack(urls, limit: limit, current: { false })) == nil)
+
+        let cache = ClipboardCache(parent: root)
+        let batch = try cache.receive(wire, limit: limit)
+        precondition(batch.urls.count == 2)
+        precondition((try? Data(contentsOf: batch.urls[0])) == content)
+        precondition((try? Data(contentsOf: batch.urls[1])) == Data())
+        for url in batch.urls {
+            var info = stat()
+            precondition(lstat(url.path, &info) == 0 && info.st_mode & 0o177 == 0)
+            precondition(getxattr(url.path, "com.apple.quarantine", nil, 0, 0, 0) > 0)
+            precondition(ClipboardContent.fileURL(Data(url.absoluteString.utf8)) == nil)
+        }
+        precondition(!plain.commitFiles(batch, expected: copy, authorized: { true }))
+        precondition(all.commitFiles(batch, expected: copy, authorized: { true }))
+        precondition(all.poll() == nil)
+        let pasted = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        precondition((pasted as? [URL])?.map { $0.path } == batch.urls.map { $0.path })
+        precondition(board.pasteboardItems!.allSatisfy { $0.types.contains(ImageClipboard.marker) })
+        let aborted = try cache.receive(wire, limit: limit)
+        cache.discard(aborted)
+        precondition(!fm.fileExists(atPath: aborted.urls[0].path))
+        cache.cleanup()
+        precondition(fm.fileExists(atPath: batch.urls[0].path))
+        let unrelated = batch.urls[0].deletingLastPathComponent().appendingPathComponent("keep.txt")
+        try content.write(to: unrelated)
+        cache.cleanup(now: Date().addingTimeInterval(25 * 3600))
+        precondition(!fm.fileExists(atPath: batch.urls[0].path) && fm.fileExists(atPath: unrelated.path))
     }
 }

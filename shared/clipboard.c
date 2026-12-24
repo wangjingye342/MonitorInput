@@ -1,4 +1,4 @@
-// One image per connection. The existing authenticated link supplies the
+// One clipboard item per connection. The existing authenticated link supplies the
 // current peer and shared secret. No clipboard traffic on the UDP control path.
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -91,8 +91,9 @@ typedef struct {
     size_t limit;
     uint8_t auth[32], data[32];
     MIClipSequence sequence;
-    MIClipRead readPNG;
-    MIClipWrite writePNG;
+    int enabled;
+    MIClipReadAny readAny;
+    MIClipWriteAny writeAny;
     MIClipReplacement replacement;
 } Config;
 
@@ -107,8 +108,13 @@ void mi_clip_watch_replacement(MIClipReplacement check) {
 }
 static int status, has_work, seen, bind_failed;
 static uint64_t latest, write_epoch, committed_sequence;
-static uint8_t incoming[16];
-static uint64_t echo_until;
+typedef struct {
+    uint8_t digest[16];
+    uint64_t until;
+    int kind;
+} Echo;
+static Echo received[6];
+static unsigned next_echo;
 
 void mi_clip_binding(char out[33],const char *pin,const char *code) {
     static const char hex[]="0123456789ABCDEF";
@@ -209,14 +215,78 @@ static int image_header(const uint8_t *png,size_t n) {
     return w && h && w<=16384 && h<=16384 && w*h<=32000000;
 }
 
+// Reject invalid UTF-8, surrogate code points, overlong sequences and NUL.
+// File names and plain text never include a trailing terminator on the wire.
+static int utf8(const uint8_t *p,size_t n) {
+    for (size_t i=0;i<n;) {
+        unsigned b=p[i++];
+        if (!b) return 0;
+        if (b<128) continue;
+        if (b<0xc2 || b>0xf4) return 0;
+        unsigned more=b<0xe0 ? 1 : b<0xf0 ? 2 : 3;
+        if (n-i<more || (b==0xe0 && p[i]<0xa0) || (b==0xed && p[i]>0x9f) ||
+            (b==0xf0 && p[i]<0x90) || (b==0xf4 && p[i]>0x8f)) return 0;
+        for (unsigned j=0;j<more;j++) if ((p[i++]&0xc0)!=0x80) return 0;
+    }
+    return 1;
+}
+
+static int allowed_name(const uint8_t *name,size_t n) {
+    if (!n || n>240 || name[n-1]=='.' || name[n-1]==' ' || !utf8(name,n)) return 0;
+    for (size_t i=0;i<n;i++) {
+        if (name[i]<32 || name[i]==127 || strchr("/\\:*?\"<>|",name[i])) return 0;
+    }
+    return 1;
+}
+
+// MIF1 plaintext: u32 file count, then (u16 UTF-8 leaf name length, u32
+// byte length, name, bytes) per file. Integers are big endian. No paths,
+// compression, permissions, symlinks or nested archive extraction.
+static int valid_files(const uint8_t *p,size_t n) {
+    if (n<4) return 0;
+    uint32_t count=number(p);
+    if (!count || count>32) return 0;
+    p+=4;
+    n-=4;
+    for (uint32_t i=0;i<count;i++) {
+        if (n<6) return 0;
+        size_t name=(size_t)p[0]*256+p[1],size=number(p+2);
+        p+=6;
+        n-=6;
+        if (name>n || size>n-name || !allowed_name(p,name)) return 0;
+        n-=name+size;
+        p+=name+size;
+    }
+    return n==0;
+}
+
+static size_t item_limit(const Config *c,int kind) {
+    return kind==MI_CLIP_TEXT ? 1024*1024 : c->limit;
+}
+static int valid_item(int kind,const uint8_t *data,size_t n) {
+    if (!data || !n) return 0;
+    switch (kind) {
+        case MI_CLIP_IMAGE: return image_header(data,n);
+        case MI_CLIP_TEXT: return n<=1024*1024 && utf8(data,n);
+        case MI_CLIP_FILES: return valid_files(data,n);
+        default: return 0;
+    }
+}
+static int result_for(int kind,int sending) {
+    if (kind==MI_CLIP_TEXT) return sending ? MI_CLIP_SENT_TEXT : MI_CLIP_RECEIVED_TEXT;
+    if (kind==MI_CLIP_FILES) return sending ? MI_CLIP_SENT_FILES : MI_CLIP_RECEIVED_FILES;
+    return sending ? MI_CLIP_SENT : MI_CLIP_RECEIVED;
+}
+
 // All messages have a fixed layout with no native structure padding.
-// Client: MIC1, random challenge (24), big-endian PNG size (4), MAC (16).
+// Client: MIC1 (image), MIT1 (text) or MIF1 (files), random challenge (24),
+// big-endian payload size (4), MAC (16). The type is authenticated too.
 // Server: fresh XChaCha20 nonce (24), decision (1), transcript MAC (16).
 // Client: AEAD tag (16), ciphertext. Server: result (1), transcript MAC (16).
-// Each MAC covers its own, distinct transcript length. No image leaves the
+// Each MAC covers its own, distinct transcript length. No content leaves the
 // client until the peer has authenticated the fresh challenge.
 enum { HELLO=32, REQUEST=48, ANSWER=73, RESPONSE=89, RESULT=90, TOTAL=106,
-       ACCEPT_IMAGE=1, OVER_LIMIT=2, APPLIED=3, SKIPPED=4 };
+       ACCEPT_ITEM=1, OVER_LIMIT=2, APPLIED=3, SKIPPED=4, NOT_ENABLED=5 };
 static void sign_prefix(const Config *c,uint8_t *wire,int end) {
     crypto_blake2b_keyed(wire+end,16,c->auth,32,wire,end);
 }
@@ -225,8 +295,10 @@ static int verify_prefix(const Config *c,const uint8_t *wire,int end) {
     crypto_blake2b_keyed(proof,16,c->auth,32,wire,end);
     return !crypto_verify16(wire+end,proof);
 }
-static int upload(Socket sock,const Config *c,uint64_t seq,uint8_t *png,size_t n) {
+static int upload(Socket sock,const Config *c,uint64_t seq,int kind,uint8_t *payload,size_t n) {
     uint8_t wire[TOTAL]="MIC1",tag[16];
+    if (kind==MI_CLIP_TEXT) wire[2]='T';
+    if (kind==MI_CLIP_FILES) wire[2]='F';
     uint32_t size=htonl((uint32_t)n);
     if (!prepare(sock) || !random_nonce(wire+4) || !dial(sock,c)) return MI_CLIP_UNREACHABLE;
     memcpy(wire+28,&size,4);
@@ -236,35 +308,38 @@ static int upload(Socket sock,const Config *c,uint64_t seq,uint8_t *png,size_t n
         !transfer(sock,0,wire+REQUEST,RESPONSE-REQUEST,end,c) ||
         !verify_prefix(c,wire,ANSWER)) return MI_CLIP_UNREACHABLE;
     if (wire[ANSWER-1]==OVER_LIMIT) return MI_CLIP_LIMIT;
-    if (wire[ANSWER-1]!=ACCEPT_IMAGE) return MI_CLIP_UNREACHABLE;
-    crypto_aead_lock(png,tag,c->data,wire+REQUEST,wire,RESPONSE,png,n);
+    if (wire[ANSWER-1]==NOT_ENABLED) return MI_CLIP_DECLINED;
+    if (wire[ANSWER-1]!=ACCEPT_ITEM) return MI_CLIP_UNREACHABLE;
+    crypto_aead_lock(payload,tag,c->data,wire+REQUEST,wire,RESPONSE,payload,n);
     if (!valid(c) || c->sequence()!=seq) return MI_CLIP_SKIPPED;
     end=millis()+25000;
-    if (!transfer(sock,1,tag,16,end,c) || !transfer(sock,1,png,n,end,c) ||
+    if (!transfer(sock,1,tag,16,end,c) || !transfer(sock,1,payload,n,end,c) ||
         !transfer(sock,0,wire+RESPONSE,TOTAL-RESPONSE,millis()+8000,c) ||
         !verify_prefix(c,wire,RESULT)) return MI_CLIP_UNREACHABLE;
-    return wire[RESULT-1]==APPLIED ? MI_CLIP_SENT : MI_CLIP_SKIPPED;
+    return wire[RESULT-1]==APPLIED ? result_for(kind,1) : MI_CLIP_SKIPPED;
 }
-// Only the receiver thread can publish authenticated images. The native
+// Only the receiver thread can publish authenticated content. The native
 // adapter rechecks the sequence while it holds the clipboard open.
-static int publish(const Config *c,uint64_t expected,const uint8_t *png,size_t n) {
+static int publish(const Config *c,uint64_t expected,int kind,const uint8_t *payload,size_t n) {
     if (!valid(c) || c->sequence()!=expected) return 0;
     acquire();
     committed_sequence=0;
     write_epoch=c->epoch;
     release();
-    int ok=mi_clip_can_write() && c->writePNG(expected,png,n);
+    int ok=mi_clip_can_write() && c->writeAny(expected,kind,payload,n);
     acquire();
     write_epoch=0;
     release();
     return ok;
 }
 
-static void suppress_echo(const Config *c,const uint8_t digest[16]) {
+static void suppress_echo(const Config *c,int kind,const uint8_t digest[16]) {
     acquire();
     if (active.epoch==c->epoch) {
-        memcpy(incoming,digest,16);
-        echo_until=millis()+1500;
+        Echo *e=&received[next_echo++ % (sizeof received / sizeof *received)];
+        memcpy(e->digest,digest,16);
+        e->kind=kind;
+        e->until=millis()+3000;
     }
     release();
 }
@@ -274,19 +349,19 @@ static void suppress_echo(const Config *c,const uint8_t digest[16]) {
 // cache. A pending new connection, a different clipboard item, disconnect
 // or a settings change immediately ends the watch. Never fight in a loop.
 static int repair(const Config *c,uint64_t previous,uint64_t current,
-                  const uint8_t *png,size_t n) {
+                  const uint8_t *payload,size_t n) {
     return c->replacement && previous!=current && valid(c) &&
-           c->replacement(previous,current) && publish(c,current,png,n);
+           c->replacement(previous,current) && publish(c,current,MI_CLIP_IMAGE,payload,n);
 }
 static void watch_paste(Socket server,const Config *c,uint64_t previous,
-                        const uint8_t *png,size_t n,const uint8_t digest[16]) {
+                        const uint8_t *payload,size_t n,const uint8_t digest[16]) {
     uint64_t deadline=millis()+3000;
     while (valid(c) && millis()<deadline) {
         if (ready(server,0,millis()+70,c) || !valid(c)) return;
         uint64_t current=c->sequence();
         if (current==previous) continue;
-        if (repair(c,previous,current,png,n)) {
-            suppress_echo(c,digest);
+        if (repair(c,previous,current,payload,n)) {
+            suppress_echo(c,MI_CLIP_IMAGE,digest);
             report(c,MI_CLIP_RECOVERED);
         } else {
             acquire();
@@ -297,50 +372,54 @@ static void watch_paste(Socket server,const Config *c,uint64_t previous,
     }
 }
 
-static void receive_image(Socket server,Socket sock,const Config *c) {
+static void receive_item(Socket server,Socket sock,const Config *c) {
     uint8_t wire[TOTAL],tag[16];
     uint64_t expected=c->sequence(),started=millis(),end=started+4000;
     if (!transfer(sock,0,wire,REQUEST,end,c) ||
-        memcmp(wire,"MIC1",4) || !verify_prefix(c,wire,HELLO) ||
-        !random_nonce(wire+REQUEST)) return;
+        !verify_prefix(c,wire,HELLO) || !random_nonce(wire+REQUEST)) return;
+    int kind=!memcmp(wire,"MIC1",4) ? MI_CLIP_IMAGE : !memcmp(wire,"MIT1",4) ? MI_CLIP_TEXT :
+             !memcmp(wire,"MIF1",4) ? MI_CLIP_FILES : 0;
     size_t n=number(wire+28);
-    if (n<33) return;
-    wire[ANSWER-1]=n>c->limit ? OVER_LIMIT : ACCEPT_IMAGE;
+    if (!kind || !n) return;
+    // Refuse unsupported types and oversized items before allocation or upload.
+    int accepted=(c->enabled&kind)!=0;
+    int watching=kind==MI_CLIP_IMAGE && c->replacement;
+    wire[ANSWER-1]=!accepted ? NOT_ENABLED : n>item_limit(c,kind) ? OVER_LIMIT : ACCEPT_ITEM;
     sign_prefix(c,wire,ANSWER);
-    if (!transfer(sock,1,wire+REQUEST,RESPONSE-REQUEST,end,c)) return;
-    if (n>c->limit) { report(c,MI_CLIP_LIMIT); return; }
-    uint8_t *png=malloc(n);
-    if (!png) return;
+    if (!transfer(sock,1,wire+REQUEST,RESPONSE-REQUEST,end,c) || !accepted) return;
+    if (n>item_limit(c,kind)) { report(c,MI_CLIP_LIMIT); return; }
+    uint8_t *payload=malloc(n);
+    if (!payload) return;
     end=millis()+25000;
-    if (transfer(sock,0,tag,16,end,c) && transfer(sock,0,png,n,end,c) &&
-        !crypto_aead_unlock(png,tag,c->data,wire+REQUEST,wire,RESPONSE,png,n)) {
+    if (transfer(sock,0,tag,16,end,c) && transfer(sock,0,payload,n,end,c) &&
+        !crypto_aead_unlock(payload,tag,c->data,wire+REQUEST,wire,RESPONSE,payload,n)) {
         int ok=0,repaired=0;
         uint64_t written=0;
         uint8_t digest[16];
-        if (image_header(png,n) && valid(c)) {
-            crypto_blake2b(digest,16,png,n);
-            ok=publish(c,expected,png,n);
-            if (!ok && c->replacement && millis()-started<3000)
-                ok=repaired=repair(c,expected,c->sequence(),png,n);
+        if (valid_item(kind,payload,n) && valid(c)) {
+            crypto_blake2b_keyed(digest,16,c->auth,32,payload,n);
+            ok=publish(c,expected,kind,payload,n);
+            if (!ok && watching && millis()-started<3000)
+                ok=repaired=repair(c,expected,c->sequence(),payload,n);
             if (ok) {
-                if (c->replacement) {
+                if (watching) {
                     acquire();
                     written=committed_sequence;
                     release();
                     if (!written) written=c->sequence();
                 }
-                suppress_echo(c,digest);
+                suppress_echo(c,kind,digest);
             }
         }
-        report(c,repaired ? MI_CLIP_RECOVERED : ok ? MI_CLIP_RECEIVED : MI_CLIP_SKIPPED);
+        report(c,repaired ? MI_CLIP_RECOVERED : ok ? result_for(kind,0) : MI_CLIP_SKIPPED);
         wire[RESULT-1]=ok ? APPLIED : SKIPPED;
         sign_prefix(c,wire,RESULT);
         transfer(sock,1,wire+RESPONSE,TOTAL-RESPONSE,millis()+2000,c);
-        if (ok && !repaired && c->replacement)
-            watch_paste(server,c,written,png,n,digest);
+        if (ok && !repaired && watching)
+            watch_paste(server,c,written,payload,n,digest);
     }
-    crypto_wipe(png,n);
-    free(png);
+    crypto_wipe(payload,n);
+    free(payload);
 }
 
 static WORKER sender(void *unused) {
@@ -353,28 +432,35 @@ static WORKER sender(void *unused) {
         has_work=0;
         release();
         size_t n=0;
-        uint8_t *png=c.readPNG(seq,c.limit,&n);
-        if (n>c.limit) {
+        int kind=0;
+        uint8_t *payload=c.readAny(seq,c.limit,c.enabled,&kind,&n);
+        if (n==SIZE_MAX) {
+            report(&c,MI_CLIP_UNSUPPORTED);
+        } else if (n>item_limit(&c,kind)) {
             report(&c,MI_CLIP_LIMIT);
-        } else if (png && image_header(png,n) && valid(&c) && c.sequence()==seq) {
+        } else if (payload && (c.enabled&kind) && valid_item(kind,payload,n) && valid(&c) && c.sequence()==seq) {
             uint8_t digest[16];
-            crypto_blake2b(digest,16,png,n);
+            crypto_blake2b_keyed(digest,16,c.auth,32,payload,n);
             acquire();
-            int echo=millis()<echo_until && !crypto_verify16(digest,incoming);
+            int echo=0;
+            uint64_t now=millis();
+            for (size_t i=0;i<sizeof received/sizeof *received;i++)
+                if (received[i].kind==kind && now<received[i].until &&
+                    !crypto_verify16(received[i].digest,digest)) echo=1;
             release();
             if (!echo) {
                 Socket sock=socket(AF_INET,SOCK_STREAM,0);
                 int result=MI_CLIP_UNREACHABLE;
                 if (sock!=BAD_SOCKET) {
-                    result=upload(sock,&c,seq,png,n);
+                    result=upload(sock,&c,seq,kind,payload,n);
                     close_socket(sock);
                 }
                 report(&c,result);
             }
         }
-        if (png) {
-            crypto_wipe(png,n);
-            free(png);
+        if (payload) {
+            if (n<=c.limit) crypto_wipe(payload,n);
+            free(payload);
         }
         crypto_wipe(&c,sizeof c);
     }
@@ -421,14 +507,21 @@ static WORKER listener(void *unused) {
             usleep(1500000);
 #endif
         } else {
-            while (valid(&c)) {
-                if (!ready(server,0,millis()+1000,&c)) continue;
+            for (;;) {
+                // Toggling another type must not tear down the listening
+                // socket while a new copy is connecting to the same port.
+                acquire();
+                int keep=active.sequence && active.peer.sin_port==c.peer.sin_port;
+                if (keep && c.epoch!=active.epoch) c=active;
+                release();
+                if (!keep) break;
+                if (!ready(server,0,millis()+1000,&c) || !valid(&c)) continue;
                 struct sockaddr_in from;
                 AddrLen len=sizeof from;
                 Socket sock=accept(server,(struct sockaddr *)&from,&len);
                 if (sock==BAD_SOCKET) continue;
                 if (from.sin_addr.s_addr==c.peer.sin_addr.s_addr && valid(&c) && prepare(sock))
-                    receive_image(server,sock,&c);
+                    receive_item(server,sock,&c);
                 close_socket(sock);
             }
             close_socket(server);
@@ -455,8 +548,8 @@ static void reset(void) {
     crypto_wipe(&active,sizeof active);
     active.epoch=next;
     has_work=seen=bind_failed=0;
-    echo_until=write_epoch=0;
-    crypto_wipe(incoming,sizeof incoming);
+    next_echo=write_epoch=committed_sequence=0;
+    crypto_wipe(received,sizeof received);
     status=MI_CLIP_OFF;
 }
 void mi_clip_disable(void) {
@@ -464,23 +557,25 @@ void mi_clip_disable(void) {
     if (active.sequence || status!=MI_CLIP_OFF) reset();
     release();
 }
-void mi_clip_configure(const char *code,const char *ip,int port,int limitMB,
-                       MIClipSequence sequence,MIClipRead readPNG,MIClipWrite writePNG) {
+void mi_clip_configure_content(const char *code,const char *ip,int port,int limitMB,int enabled,
+                               MIClipSequence sequence,MIClipReadAny readAny,MIClipWriteAny writeAny) {
     struct sockaddr_in peer={0};
     peer.sin_family=AF_INET;
     peer.sin_port=htons((uint16_t)port);
     if (!code || !mi_valid(code) || !ip || inet_pton(AF_INET,ip,&peer.sin_addr)!=1 ||
         !peer.sin_addr.s_addr || port<=0 || port>65535 ||
-        (limitMB!=10 && limitMB!=30 && limitMB!=50) || !sequence || !readPNG || !writePNG) {
+        (limitMB!=10 && limitMB!=30 && limitMB!=50) || !sequence || !readAny || !writeAny ||
+        !enabled || (enabled&~(MI_CLIP_IMAGE|MI_CLIP_TEXT|MI_CLIP_FILES))) {
         mi_clip_disable();
         return;
     }
+    // Preserve the v2.4 key derivation and MIC1 image interoperability.
     static const uint8_t context[]="MonitorInput/image/v1";
     uint8_t keys[64];
     crypto_blake2b_keyed(keys,sizeof keys,(const uint8_t *)code,20,context,sizeof context-1);
     size_t limit=(size_t)limitMB*1024*1024;
     acquire();
-    if (active.sequence!=sequence || active.readPNG!=readPNG || active.writePNG!=writePNG ||
+    if (active.enabled!=enabled || active.sequence!=sequence || active.readAny!=readAny || active.writeAny!=writeAny ||
         active.peer.sin_port!=peer.sin_port || active.peer.sin_addr.s_addr!=peer.sin_addr.s_addr ||
         active.limit!=limit || active.replacement!=replacement_check || crypto_verify32(active.auth,keys)!=0) {
         reset();
@@ -488,8 +583,9 @@ void mi_clip_configure(const char *code,const char *ip,int port,int limitMB,
             active.peer=peer;
             active.limit=limit;
             active.sequence=sequence;
-            active.readPNG=readPNG;
-            active.writePNG=writePNG;
+            active.enabled=enabled;
+            active.readAny=readAny;
+            active.writeAny=writeAny;
             active.replacement=replacement_check;
             memcpy(active.auth,keys,32);
             memcpy(active.data,keys+32,32);

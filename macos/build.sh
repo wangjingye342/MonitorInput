@@ -33,6 +33,7 @@ swiftc -O -import-objc-header ../shared/wire.h "$obj"/*.o \
     -o "$APP/Contents/MacOS/MonitorInput" \
     Sources/DisplayMemory.swift \
     Sources/ImageClipboard.swift \
+    Sources/ClipboardItems.swift \
     Sources/Glass.swift \
     Sources/main.swift \
     Sources/Settings.swift \

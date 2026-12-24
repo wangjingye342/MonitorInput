@@ -7,7 +7,7 @@ extern "C" {
 
 // 设置窗口的行模型。数据由调用方（tray.c）填，这里只负责画和派发点击。
 enum {
-    SR_GROUP,    // 分组小标题
+    SR_GROUP,    // 分组小标题，value 可显示右侧说明
     SR_ROW,      // 普通行：左标签 + 右侧灰值
     SR_SWITCH,   // 开关行
     SR_SEP       // 分隔线

@@ -598,12 +598,14 @@ enum ClipboardSync {
         let ip: String
         let port: UInt16
         let limit: Int
+        let mask: Int32
         let generation: UInt64
     }
     private static let preferences = ClipboardPreferences()
     private static var session: Session?
     private static var clipboard: ImageClipboard?
     private static var watch: Timer?
+    private static var nextCleanup: TimeInterval = 0
 
     private static var binding: String {
         var value = [CChar](repeating: 0, count: 33)
@@ -611,15 +613,16 @@ enum ClipboardSync {
         return String(cString: value)
     }
 
-    static var enabled: Bool { preferences.authorized(binding) }
+    static var enabled: Bool { preferences.mask(binding) != 0 }
+    static func isEnabled(_ kind: ClipboardKind) -> Bool { preferences.authorized(binding, for: kind) }
     static var canEnable: Bool { Link.online && !Link.peerIp.isEmpty && !binding.isEmpty }
     static var limitMB: Int {
         get { preferences.limitMB }
         set { preferences.limitMB = newValue; tick() }
     }
 
-    static func enable(_ on: Bool) {
-        preferences.setEnabled(on, binding: binding, online: canEnable)
+    static func enable(_ on: Bool, for kind: ClipboardKind) {
+        preferences.setEnabled(on, binding: binding, online: canEnable, for: kind)
         tick()
     }
 
@@ -633,11 +636,17 @@ enum ClipboardSync {
         case Int(MI_CLIP_RECEIVED): return "已接收图片"
         case Int(MI_CLIP_RECOVERED): return "已恢复为可粘贴的图片"
         case Int(MI_CLIP_REPLACED): return "接收后剪贴板已被替换"
+        case Int(MI_CLIP_SENT_TEXT): return "已发送文本"
+        case Int(MI_CLIP_RECEIVED_TEXT): return "已接收文本"
+        case Int(MI_CLIP_SENT_FILES): return "已发送文件"
+        case Int(MI_CLIP_RECEIVED_FILES): return "已接收文件"
+        case Int(MI_CLIP_UNSUPPORTED): return "不支持此内容"
+        case Int(MI_CLIP_DECLINED): return "对端未开启此类型"
         case Int(MI_CLIP_LIMIT): return "超出大小上限"
-        case Int(MI_CLIP_UNREACHABLE): return "请检查对端是否开启图片同步"
+        case Int(MI_CLIP_UNREACHABLE): return "请检查对端的同步设置"
         case Int(MI_CLIP_PORT): return "同步端口不可用"
         case Int(MI_CLIP_SKIPPED): return "已跳过本次同步"
-        default: return "等待复制图片"
+        default: return "等待复制内容"
         }
     }
 
@@ -652,17 +661,23 @@ enum ClipboardSync {
     }
 
     static func tick() {
-        let peer = binding
-        guard preferences.authorized(peer), Link.online, !Link.peerIp.isEmpty else {
+        // Keep purging expired batches even when file syncing has since been disabled.
+        let now = ProcessInfo.processInfo.systemUptime
+        if now >= nextCleanup {
+            nextCleanup = now + 15 * 60
+            DispatchQueue.global(qos: .utility).async { ClipboardCache().cleanup() }
+        }
+        let peer = binding, mask = preferences.mask(peer)
+        guard mask != 0, Link.online, !Link.peerIp.isEmpty else {
             stop()
             return
         }
-        let active = Session(peer: peer, ip: Link.peerIp, port: Link.port, limit: limitMB,
+        let active = Session(peer: peer, ip: Link.peerIp, port: Link.port, limit: limitMB, mask: mask,
                              generation: Link.generation)
         if session != active {
             stop()
             session = active
-            clipboard = ImageClipboard(.general)
+            clipboard = ImageClipboard(.general, enabled: mask)
             mi_clip_watch_replacement { previous, current in
                 DispatchQueue.main.sync {
                     ClipboardSync.activeBoard?.mayRepair(previous: previous, current: current) == true ? 1 : 0
@@ -679,63 +694,114 @@ enum ClipboardSync {
             RunLoop.main.add(timer, forMode: .common)
             watch = timer
         }
-        mi_clip_configure(Store.code, active.ip, Int32(active.port), Int32(active.limit),
+        mi_clip_configure_content(Store.code, active.ip, Int32(active.port), Int32(active.limit), mask,
             { DispatchQueue.main.sync { ClipboardSync.activeBoard?.sequence ?? 0 } },
-            { expected, limit, length in ClipboardSync.read(expected, limit, length) },
-            { expected, data, length in ClipboardSync.write(expected, data, length) })
+            { expected, limit, mask, kind, length in ClipboardSync.read(expected, limit, mask, kind, length) },
+            { expected, kind, data, length in ClipboardSync.write(expected, kind, data, length) })
     }
 
     private static var activeBoard: ImageClipboard? {
         guard let session, Link.online, session.generation == Link.generation,
               session.ip == Link.peerIp, session.peer == binding,
-              preferences.authorized(session.peer), session.limit == limitMB else { return nil }
+              preferences.mask(session.peer) == session.mask, session.limit == limitMB else { return nil }
         return clipboard
     }
 
-    private static func read(_ expected: UInt64, _ limit: Int, _ length: UnsafeMutablePointer<Int>?)
+    private static func read(_ expected: UInt64, _ limit: Int, _ mask: Int32,
+                             _ kind: UnsafeMutablePointer<Int32>?, _ length: UnsafeMutablePointer<Int>?)
         -> UnsafeMutablePointer<UInt8>? {
-        guard let length else { return nil }
+        guard let length, let kind else { return nil }
         length.pointee = 0
         return autoreleasepool {
-            guard let (source, received) = DispatchQueue.main.sync(execute: {
-                activeBoard.map { ($0, $0.receivedFingerprints()) }
+            guard let (source, type, received) = DispatchQueue.main.sync(execute: {
+                () -> (ImageClipboard, ClipboardKind, [ImageClipboard.Fingerprint])? in
+                guard let board = activeBoard, board.enabled == mask, let type = board.announcedKind,
+                      board.sequence == expected, mask & type.rawValue != 0 else { return nil }
+                return (board, type, board.receivedFingerprints())
             }) else { return nil }
-            // Re-enabling sync (even for the same peer) creates a fresh board
-            // and baseline. A retry must never cross that boundary.
-            let outgoing = ImageClipboard.readOutgoing(limit: limit, received: received, snapshot: { index in
-                DispatchQueue.main.sync { () -> ImageClipboard.Snapshot in
-                    guard activeBoard === source else { return .cancelled }
-                    return source.snapshot(expected, from: index)
-                }
-            })
-            switch outgoing {
-            case .ignore, .echo: return nil
-            case .unreadable:
-                DispatchQueue.main.sync {
-                    if activeBoard === source { source.markReadFailure(expected) }
-                }
-                return nil
-            case .tooLarge: length.pointee = limit + 1; return nil
-            case .send(let png):
-                guard DispatchQueue.main.sync(execute: { activeBoard === source && source.stillEligible(expected) }),
-                      let result = malloc(png.count)?.assumingMemoryBound(to: UInt8.self) else { return nil }
-                png.copyBytes(to: result, count: png.count)
-                length.pointee = png.count
-                return result
+            kind.pointee = type.rawValue
+            func current() -> Bool {
+                DispatchQueue.main.sync { activeBoard === source && source.sequence == expected }
             }
+            let payload: Data
+            do {
+                switch type {
+                case .image:
+                    let outgoing = ImageClipboard.readOutgoing(limit: limit, received: received, snapshot: { index in
+                        DispatchQueue.main.sync { () -> ImageClipboard.Snapshot in
+                            guard activeBoard === source else { return .cancelled }
+                            return source.snapshot(expected, from: index)
+                        }
+                    })
+                    switch outgoing {
+                    case .ignore, .echo: return nil
+                    case .unreadable:
+                        DispatchQueue.main.sync {
+                            if activeBoard === source { source.markReadFailure(expected) }
+                        }
+                        return nil
+                    case .tooLarge: throw ClipboardContent.Failure.tooLarge
+                    case .send(let png): payload = png
+                    }
+                case .text:
+                    guard let bytes = DispatchQueue.main.sync(execute: {
+                        activeBoard === source ? source.textSnapshot(expected) : nil
+                    }) else { return nil }
+                    payload = try ClipboardContent.text(bytes)
+                case .files:
+                    guard let urls = DispatchQueue.main.sync(execute: {
+                        activeBoard === source ? source.fileSnapshot(expected) : nil
+                    }) else { throw ClipboardContent.Failure.invalid }
+                    payload = try ClipboardContent.pack(urls, limit: limit, current: current)
+                }
+            } catch ClipboardContent.Failure.tooLarge {
+                if current() { length.pointee = limit + 1 }
+                return nil
+            } catch {
+                if current() { length.pointee = -1 }
+                return nil
+            }
+            guard DispatchQueue.main.sync(execute: {
+                activeBoard === source && source.stillEligible(expected, kind: type)
+            }), let result = malloc(payload.count)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            payload.copyBytes(to: result, count: payload.count)
+            length.pointee = payload.count
+            return result
         }
     }
 
-    private static func write(_ expected: UInt64, _ data: UnsafePointer<UInt8>?, _ length: Int) -> Int32 {
-        guard let data, length > 0, length <= 50 * 1024 * 1024 else { return 0 }
+    private static func write(_ expected: UInt64, _ kind: Int32, _ data: UnsafePointer<UInt8>?,
+                              _ length: Int) -> Int32 {
+        guard let type = ClipboardKind(rawValue: kind), let data, length > 0,
+              length <= 50 * 1024 * 1024, mi_clip_can_write() != 0 else { return 0 }
         return autoreleasepool {
-            guard let image = ImageClipboard.incoming(Data(bytes: data, count: length)) else { return 0 }
-            return DispatchQueue.main.sync {
-                guard let board = activeBoard, length <= limitMB * 1024 * 1024,
-                      board.commit(image, expected: expected, authorized: { mi_clip_can_write() != 0 })
-                else { return 0 }
-                mi_clip_committed(board.sequence)
-                return 1
+            guard let (source, limit) = DispatchQueue.main.sync(execute: { () -> (ImageClipboard, Int)? in
+                guard let board = activeBoard, board.enabled & kind != 0,
+                      board.sequence == expected, length <= limitMB * 1024 * 1024 else { return nil }
+                return (board, limitMB * 1024 * 1024)
+            }) else { return 0 }
+            func authorized() -> Bool { mi_clip_can_write() != 0 }
+            func publish(_ commit: () -> Bool) -> Int32 {
+                DispatchQueue.main.sync {
+                    guard activeBoard === source, authorized(), commit() else { return 0 }
+                    mi_clip_committed(source.sequence)
+                    return 1
+                }
+            }
+            let bytes = Data(bytes: data, count: length)
+            switch type {
+            case .image:
+                guard let image = ImageClipboard.incoming(bytes) else { return 0 }
+                return publish { source.commit(image, expected: expected, authorized: authorized) }
+            case .text:
+                guard let text = try? ClipboardContent.text(bytes) else { return 0 }
+                return publish { source.commitText(text, expected: expected, authorized: authorized) }
+            case .files:
+                let cache = ClipboardCache()
+                guard let batch = try? cache.receive(bytes, limit: limit, current: authorized) else { return 0 }
+                let result = publish { source.commitFiles(batch, expected: expected, authorized: authorized) }
+                if result == 0 { cache.discard(batch) }
+                return result
             }
         }
     }

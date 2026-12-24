@@ -4,13 +4,15 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-// App lifetime callbacks, invoked on background threads. The reader returns
-// malloc-owned PNG bytes. NULL = ignore (length > limit = too large).
+// One active item at a time, with independent opt-in on each endpoint.
+// readAny returns malloc-owned bytes on the sender thread. NULL with length
+// 0 means ignore, SIZE_MAX means unsupported, > limit means over the cap.
+enum { MI_CLIP_IMAGE=1, MI_CLIP_TEXT=2, MI_CLIP_FILES=4 };
 typedef uint64_t (*MIClipSequence)(void);
-typedef unsigned char *(*MIClipRead)(uint64_t expected,size_t limit,size_t *length);
-typedef int (*MIClipWrite)(uint64_t expected,const unsigned char *png,size_t length);
-void mi_clip_configure(const char *code,const char *ip,int port,int limitMB,
-                       MIClipSequence sequence,MIClipRead readPNG,MIClipWrite writePNG);
+typedef unsigned char *(*MIClipReadAny)(uint64_t expected,size_t limit,int enabled,int *kind,size_t *length);
+typedef int (*MIClipWriteAny)(uint64_t expected,int kind,const unsigned char *data,size_t length);
+void mi_clip_configure_content(const char *code,const char *ip,int port,int limitMB,int enabled,
+                               MIClipSequence sequence,MIClipReadAny readAny,MIClipWriteAny writeAny);
 // Optional native handler for a competing sync service that publishes an
 // image as a file list, either during transfer or shortly after a paste.
 typedef int (*MIClipReplacement)(uint64_t previous,uint64_t current);
@@ -25,7 +27,9 @@ void mi_clip_committed(uint64_t sequence);
 void mi_clip_binding(char out[33],const char *pin,const char *code);
 enum { MI_CLIP_OFF, MI_CLIP_READY, MI_CLIP_SENT, MI_CLIP_RECEIVED,
        MI_CLIP_LIMIT, MI_CLIP_UNREACHABLE, MI_CLIP_PORT, MI_CLIP_SKIPPED,
-       MI_CLIP_RECOVERED, MI_CLIP_REPLACED };
+       MI_CLIP_RECOVERED, MI_CLIP_REPLACED, MI_CLIP_SENT_TEXT,
+       MI_CLIP_RECEIVED_TEXT, MI_CLIP_SENT_FILES, MI_CLIP_RECEIVED_FILES,
+       MI_CLIP_UNSUPPORTED, MI_CLIP_DECLINED };
 int mi_clip_status(void);
 #ifdef __cplusplus
 }

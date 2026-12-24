@@ -1,4 +1,4 @@
-// Offscreen test for LAN and image preferences, using sample data only.
+// Offscreen test for LAN and clipboard preferences, using sample data only.
 #include "../windows/settings.cpp"
 #include <cassert>
 int main() {
@@ -15,10 +15,12 @@ int main() {
         {1,SR_ROW,0,0,L"对端状态",L"在线 · 192.0.2.11"},
         {1,SR_ROW,0,0,L"本机地址",L"192.0.2.10:47823"},
         {1,SR_ROW,0,0,L"忘记此电脑",L"同时关闭联动",FALSE,TRUE},
-        {1,SR_GROUP,0,0,L"图片同步"},
-        {1,SR_SWITCH,0,0,L"同步剪贴板图片",L"仅同步开启后新复制的图片，不传输文字或文件。",FALSE,TRUE},
-        {1,SR_ROW,0,0,L"单张大小上限",L"30 MB",FALSE,TRUE},
-        {1,SR_ROW,0,0,L"同步状态",L"已关闭"}
+        {1,SR_GROUP,0,0,L"剪贴板同步",L"两台电脑都需开启对应类型"},
+        {1,SR_SWITCH,415,0,L"同步图片",L"仅同步开启后新复制的图片",TRUE,TRUE},
+        {1,SR_SWITCH,417,0,L"同步文本",L"仅纯文本，最多 1 MB，可能包含密码和验证码",FALSE,TRUE},
+        {1,SR_SWITCH,418,0,L"同步文件",L"仅普通文件，接收后在本机暂存 24 小时",FALSE,TRUE},
+        {1,SR_ROW,416,0,L"单次大小上限",L"图片与文件 · 30 MB",FALSE,TRUE},
+        {1,SR_ROW,0,0,L"同步状态",L"等待复制内容"}
     };
     g_set.n=sizeof rows/sizeof rows[0];
     memcpy(g_set.rows,rows,sizeof rows);
@@ -31,9 +33,13 @@ int main() {
     }
     g_set.tab=STAB_LINK;
     computeSize();
-    assert(g_set.rowDip[8].bottom-g_set.rowDip[8].top>H_ROW);
-    assert(g_set.rowDip[9].top==g_set.rowDip[8].bottom);
-    assert(S(g_set.rowDip[10].bottom+PAD_BOT)<=h+1);
+    assert(h<=S(720));
+    for(int i=8;i<=10;i++) {
+        const RECT r=g_set.rowDip[i];
+        assert(r.bottom-r.top>H_ROW && g_set.rowDip[i+1].top==r.bottom);
+        assert(hitRow(NULL,S(r.right-30),S((r.top+r.bottom)/2))==i);
+    }
+    assert(S(g_set.rowDip[12].bottom+PAD_BOT)<=h+1);
     Bitmap canvas(g_set.w,h,PixelFormat32bppPARGB);
     {
         Graphics g(&canvas);
@@ -44,4 +50,5 @@ int main() {
     g_set.maxHeight=600;
     computeSize();
     assert(g_set.h<=600);
+    assert((g_set.rowDip[12].bottom+PAD_BOT)*g_set.w/SET_W<=g_set.h);
 }

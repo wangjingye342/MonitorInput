@@ -2,7 +2,7 @@
 //
 // 三个标签页，结构与 macOS 端一致：
 //   0. 显示器       显示器改名 / 本机端口 / 重命名输入源
-//   1. 局域网联动   启用联动 / 自动连接状态 / 本机地址 / 图片同步
+//   1. 局域网联动   启用联动 / 自动连接状态 / 本机地址 / 剪贴板同步
 //   2. 通用与诊断   开机自启 / 配置文件 / 检查更新 / 关于 / 对端版本 / 调试日志
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -157,7 +157,9 @@ static RectF closeBtnDip(void) {
 }
 
 static int rowHeight(const SetRow &row) {
-    return row.kind==SR_SWITCH && row.value[0] ? 56 : H_ROW;
+    if (row.kind==SR_SWITCH && row.value[0]) return 54;
+    // Keep the LAN page within a 720p work area at native scale.
+    return row.tab==STAB_LINK ? 40 : H_ROW;
 }
 
 static void computeSize(void) {
@@ -217,7 +219,7 @@ static void computeSize(void) {
 }
 
 // ---------------- 绘制 ----------------
-static void drawSwitch(Graphics &g, RECT r, BOOL on,float amount) {
+static void drawSwitch(Graphics &g, RECT r, BOOL on,float amount,BOOL enabled) {
     float w = (float)(r.right - r.left), h = (float)(r.bottom - r.top);
     RectF track((REAL)r.left, (REAL)r.top, w, h);
     GraphicsPath p;
@@ -225,7 +227,8 @@ static void drawSwitch(Graphics &g, RECT r, BOOL on,float amount) {
 
     if (on) Glass::cobalt(g, track, h/2);
     else {
-        SolidBrush tb(Glass::rgb(g_set.th.dark ? 0x53617e : 0xa4b2c6));
+        SolidBrush tb(Glass::rgb(enabled ? (g_set.th.dark ? 0x53617e : 0xa4b2c6)
+                                         : (g_set.th.dark ? 0x394252 : 0xd4dbe5)));
         g.FillPath(&tb, &p);
     }
     float pad = 2.5f;
@@ -348,6 +351,9 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
             Text2(g, r->label, &fGroup,
                   RectF((REAL)(PAD_X + 4), (REAL)y, (REAL)(SET_W - PAD_X * 2 - 8), (REAL)rh),
                   C(g_set.th.textSub), StringAlignmentNear);
+            if (r->value[0])
+                Text2(g,r->value,&fHint,RectF(PAD_X+180,(REAL)y,SET_W-PAD_X*2-184,(REAL)rh),
+                      C(g_set.th.textSub),StringAlignmentFar);
             continue;
         }
 
@@ -374,7 +380,7 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
             sw.top = (int)(y + (rh - 22) / 2.0f);
             sw.bottom = (int)(y + (rh + 22) / 2.0f);
             float progress=g_set.slidingSwitch && r->id==g_set.slidingSwitch ? g_set.switchProgress : 1;
-            drawSwitch(g,sw,r->on,r->on ? progress : 1-progress);
+            drawSwitch(g,sw,r->on,r->on ? progress : 1-progress,r->enabled);
         } else {
             float valRight = r->enabled ? (textR - 14) : textR;
             Text2(g, r->label, &fRow, RectF(textL, (REAL)y, 175, (REAL)rh),

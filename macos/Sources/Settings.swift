@@ -2,7 +2,7 @@
 //
 // 三个标签页，结构清晰、无冗长滚动：
 //   1. 显示器       显示器改名 / 本机端口 / 切走收拢桌面（含即时切换） / 输入源命名
-//   2. 局域网联动   启用联动 / 自动连接状态 / 本机地址与端口 / 图片同步
+//   2. 局域网联动   启用联动 / 自动连接状态 / 本机地址与端口 / 剪贴板同步
 //   3. 通用与诊断   开机自启 / 配置文件 / 检查更新与关于 / 运行日志
 
 import Cocoa
@@ -186,8 +186,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var peerDot: StatusDotView?
     private var peerLabel: NSTextField?
     private var peerDetailLabel: NSTextField?
-    private weak var imageToggle: ClosureToggle?
-    private weak var imageStatus: NSTextField?
+    private var clipboardToggles: [ClipboardKind: ClosureToggle] = [:]
+    private weak var clipboardStatus: NSTextField?
     private var mirrorStatusLabel: NSTextField?
     private var mirrorBtn: NSButton?
     private weak var preferredLayout: ClosurePopUp?
@@ -573,10 +573,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             self?.switchTab(1)
         }
         card.addRow(makeSettingRow(title: "共享显示器", control: select))
-        addFullWidth(stack, card)
-
-        addSectionHeader(stack, "连接状态")
-        let status = CardView()
         let reset = NSButton(title: "忘记此电脑",target: self,action: #selector(resetCode))
         reset.isEnabled = !Store.peerPin.isEmpty || Link.online
 
@@ -587,7 +583,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         pLbl.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .medium)
         peerLabel = pLbl
 
-        let peerRight = NSStackView(views: [dot, pLbl])
+        let peerRight = NSStackView(views: [dot, pLbl, reset])
         peerRight.orientation = .horizontal
         peerRight.spacing = 8
         peerRight.alignment = .centerY
@@ -597,58 +593,64 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         detail.textColor = .secondaryLabelColor
         peerDetailLabel = detail
 
-        status.addRow(makeSettingRow(title: "对端状态", subtitleView: detail, control: peerRight))
+        card.addRow(makeSettingRow(title: "对端状态", subtitleView: detail, control: peerRight))
 
         let addrLbl = NSTextField(labelWithString: "\(localAddress()):\(Link.port)")
         addrLbl.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         addrLbl.textColor = .secondaryLabelColor
         addrLbl.isSelectable = true
-        status.addRow(makeSettingRow(
+        card.addRow(makeSettingRow(
             title: "本机地址与端口",
             subtitle: "两台电脑需连接同一局域网。",
             control: addrLbl
         ))
 
-        status.addRow(makeSettingRow(title: "管理连接", control: reset))
-        addFullWidth(stack, status)
+        addFullWidth(stack, card)
         updatePeerUI()
 
-        addSectionHeader(stack, "图片同步")
-        let images = CardView()
-        let toggle = ClosureToggle(on: ClipboardSync.enabled)
-        imageToggle = toggle
-        toggle.onToggle = { [weak self] on in
-            ClipboardSync.enable(on)
-            self?.updateClipboardUI()
+        addSectionHeader(stack, "剪贴板同步")
+        let clipboard = CardView()
+        let choicesByType: [(ClipboardKind, String, String)] = [
+            (.image, "同步图片", "两端都需开启对应类型，仅同步新复制的内容。"),
+            (.text, "同步文本", "纯文本最多 1 MB，可能包含密码和验证码。"),
+            (.files, "同步文件", "仅普通文件，接收后在本机暂存 24 小时。")
+        ]
+        for (kind, title, subtitle) in choicesByType {
+            let toggle = ClosureToggle(on: ClipboardSync.isEnabled(kind))
+            clipboardToggles[kind] = toggle
+            toggle.onToggle = { [weak self] on in
+                ClipboardSync.enable(on, for: kind)
+                self?.updateClipboardUI()
+            }
+            clipboard.addRow(makeSettingRow(title: title, subtitle: subtitle, control: toggle))
         }
-        images.addRow(makeSettingRow(title: "同步剪贴板图片",
-                                     subtitle: "仅同步开启后新复制的图片，不传输文字或文件。",
-                                     control: toggle))
         let sizes = ClipboardPreferences.sizes
-        let limit = ClosurePopUp(items: sizes.map { "\($0) MB" },
+        let limit = ClosurePopUp(items: sizes.map { "图片与文件 · \($0) MB" },
                                  selected: sizes.firstIndex(of: ClipboardSync.limitMB) ?? 1)
         limit.onSelect = { [weak self] index in
             guard sizes.indices.contains(index) else { return }
             ClipboardSync.limitMB = sizes[index]
             self?.updateClipboardUI()
         }
-        images.addRow(makeSettingRow(title: "单张大小上限", control: limit))
+        clipboard.addRow(makeSettingRow(title: "单次大小上限", control: limit))
         let summary = NSTextField(labelWithString: "")
         summary.font = NSFont.systemFont(ofSize: 12)
         summary.textColor = .secondaryLabelColor
-        imageStatus = summary
-        images.addRow(makeSettingRow(title: "同步状态", control: summary))
-        addFullWidth(stack, images)
+        clipboardStatus = summary
+        clipboard.addRow(makeSettingRow(title: "同步状态", control: summary))
+        addFullWidth(stack, clipboard)
         updateClipboardUI()
         return stack
     }
 
     func updateClipboardUI() {
-        guard selectedTab == 1, let imageToggle else { return }
-        let enabled = ClipboardSync.enabled
-        imageToggle.state = enabled ? .on : .off
-        imageToggle.isEnabled = enabled || ClipboardSync.canEnable
-        imageStatus?.stringValue = ClipboardSync.status
+        guard selectedTab == 1 else { return }
+        for (kind, toggle) in clipboardToggles {
+            let enabled = ClipboardSync.isEnabled(kind)
+            toggle.state = enabled ? .on : .off
+            toggle.isEnabled = enabled || ClipboardSync.canEnable
+        }
+        clipboardStatus?.stringValue = ClipboardSync.status
     }
 
     // MARK: Tab 3 — 通用与诊断

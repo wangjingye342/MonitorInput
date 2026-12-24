@@ -61,7 +61,8 @@ func visibleLabels(_ view: NSView) -> [String] {
     return view.subviews.flatMap(visibleLabels)
 }
 let linkLabels = visibleLabels(content)
-precondition(["图片同步", "同步剪贴板图片", "单张大小上限", "同步状态"].allSatisfy(linkLabels.contains))
+precondition(["剪贴板同步", "同步图片", "同步文本", "同步文件", "单次大小上限", "同步状态"]
+    .allSatisfy(linkLabels.contains))
 content.cacheDisplay(in:content.bounds,to:bitmap)
 try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-pairing.png"))
 window.close()

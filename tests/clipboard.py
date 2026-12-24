@@ -11,7 +11,9 @@ import zlib
 
 HOST = "127.0.0.1"
 KEY = b"A0123456789BCDEF0123"
-OFF, READY, SENT, RECEIVED, LIMIT, UNREACHABLE, PORT, SKIPPED, RECOVERED, REPLACED = range(10)
+(OFF, READY, SENT, RECEIVED, LIMIT, UNREACHABLE, PORT, SKIPPED, RECOVERED, REPLACED,
+ SENT_TEXT, RECEIVED_TEXT, SENT_FILES, RECEIVED_FILES, UNSUPPORTED, DECLINED) = range(16)
+IMAGE, TEXT, FILES = 1, 2, 4
 
 
 def fixture(color, large=False):
@@ -30,9 +32,10 @@ def peer(lib, port, pipe):
     api.test_copy.argtypes = [C.c_char_p, C.c_size_t]
     api.test_copy.restype = C.c_void_p
     api.mi_clip_changed.argtypes = [C.c_uint64]
-    api.mi_clip_configure.restype = api.mi_clip_disable.restype = None
+    api.mi_clip_configure_content.restype = api.mi_clip_disable.restype = None
     seq, image, writes, reads = 1, fixture(0), 0, 0
     competing = 0
+    item_type = IMAGE
     api.mi_clip_committed.argtypes = [C.c_uint64]
     api.mi_clip_committed.restype = None
 
@@ -50,31 +53,33 @@ def peer(lib, port, pipe):
     def sequence():
         return seq
 
-    @C.CFUNCTYPE(C.c_void_p, C.c_uint64, C.c_size_t, C.POINTER(C.c_size_t))
-    def read(expected, limit, length):
+    @C.CFUNCTYPE(C.c_void_p, C.c_uint64, C.c_size_t, C.c_int, C.POINTER(C.c_int), C.POINTER(C.c_size_t))
+    def read(expected, limit, enabled, kind, length):
         nonlocal reads
         reads += 1
         if expected != seq or not image:
             return None
         data = image
+        kind[0] = item_type
         length[0] = len(data)
         return api.test_copy(data, len(data)) if len(data) <= limit else None
 
-    @C.CFUNCTYPE(C.c_int, C.c_uint64, C.c_void_p, C.c_size_t)
-    def write(expected, data, size):
-        nonlocal seq, writes, image
+    @C.CFUNCTYPE(C.c_int, C.c_uint64, C.c_int, C.c_void_p, C.c_size_t)
+    def write(expected, kind, data, size):
+        nonlocal seq, writes, image, item_type
         writing.set()
         resume.wait(4)
         if expected != seq or not api.mi_clip_can_write():
             return 0
         seq += 1
         writes += 1
+        item_type = kind
         image = C.string_at(data, size)
         api.mi_clip_committed(seq)
         return 1
 
-    api.mi_clip_configure.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.c_int,
-                                      type(sequence), type(read), type(write)]
+    api.mi_clip_configure_content.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.c_int,
+                                      C.c_int, type(sequence), type(read), type(write)]
     while True:
         cmd, *args = pipe.recv()
         value = None
@@ -86,12 +91,20 @@ def peer(lib, port, pipe):
             image = None
             api.mi_clip_changed(seq)
         elif cmd == "enable":
-            dest, mb, key = args
-            api.mi_clip_configure(key, HOST.encode(), dest, mb, sequence, read, write)
+            dest, mb, key, *options = args
+            api.mi_clip_configure_content(key, HOST.encode(), dest, mb, options[0] if options else IMAGE,
+                                           sequence, read, write)
         elif cmd == "disable":
             api.mi_clip_disable()
+        elif cmd == "raw":
+            seq += 1
+            item_type, image = args
+            api.mi_clip_changed(seq)
+        elif cmd == "same":
+            value = (item_type, image) == tuple(args)
         elif cmd == "copy":
             seq += 1
+            item_type = IMAGE
             image = fixture(*args) if args else None  # non-image, e.g. text
             api.mi_clip_changed(seq)
         elif cmd == "event":
@@ -138,8 +151,8 @@ class Device:
         assert self.pipe.poll(8), args
         return self.pipe.recv()
 
-    def enable(self, other, mb=30, key=KEY):
-        self("enable", other.port, mb, key)
+    def enable(self, other, mb=30, key=KEY, kinds=IMAGE):
+        self("enable", other.port, mb, key, kinds)
         def listening():
             try:
                 with socket.create_connection((HOST, self.port), timeout=.2):
@@ -312,6 +325,86 @@ def test_competing_writer():
     assert b("matches") and b("state")[0] == OFF
 
 
+def files(items):
+    data = bytearray(struct.pack(">I", len(items)))
+    for name, payload in items:
+        raw = name.encode("utf-8")
+        data.extend(struct.pack(">HI", len(raw), len(payload)) + raw + payload)
+    return bytes(data)
+
+
+def test_items():
+    a("disable")
+    b("disable")
+    all_types = IMAGE | TEXT | FILES
+    a.enable(b, kinds=all_types)
+    b.enable(a, kinds=IMAGE)
+    msg = "Windows → Mac\n中文 📋\n".encode()
+    batch = files([("报告.txt", "你好\n".encode()), ("empty.bin", b"")])
+    before = b("state")[1]
+    a("raw", TEXT, msg)
+    wait(lambda: a("state")[0] == DECLINED)
+    assert b("state")[1] == before
+    b.enable(a, kinds=all_types)
+    assert b("state")[1] == before  # consent never resends a prior item
+    a("raw", TEXT, msg)
+    wait(lambda: a("state")[0] == SENT_TEXT)
+    assert b("state")[0] == RECEIVED_TEXT and b("same", TEXT, msg)
+    a_writes = a("state")[1]
+    b("event")  # a third-party service strips the source marker
+    time.sleep(.15)
+    assert a("state")[1] == a_writes
+    b("raw", TEXT, "回传\né".encode())
+    wait(lambda: b("state")[0] == SENT_TEXT)
+    assert a("same", TEXT, "回传\né".encode())
+    a("raw", FILES, batch)
+    wait(lambda: a("state")[0] == SENT_FILES)
+    assert b("state")[0] == RECEIVED_FILES and b("same", FILES, batch)
+    other = files([("a.bin", bytes(range(256)) * 1000)])
+    b("raw", FILES, other)
+    wait(lambda: b("state")[0] == SENT_FILES)
+    assert a("same", FILES, other)
+    # A new item can follow a screenshot immediately, during the brief
+    # check for a competing image clipboard writer.
+    a("copy", 29)
+    wait(lambda: a("state")[0] == SENT and b("matches", 29))
+    a("raw", TEXT, b"after screenshot")
+    wait(lambda: a("state")[0] == SENT_TEXT and b("same", TEXT, b"after screenshot"))
+    a("raw", TEXT, b"A" * (1024*1024+1))
+    wait(lambda: a("state")[0] == LIMIT)
+    a.enable(b, kinds=FILES)
+    b.enable(a, kinds=TEXT)
+    a("raw", FILES, other)
+    wait(lambda: a("state")[0] == DECLINED)
+    before = b("state")[1]
+    a("raw", TEXT, msg)
+    time.sleep(.2)
+    assert b("state")[1] == before  # local send permission is independent
+    b.enable(a, kinds=all_types)
+    a.enable(b, kinds=all_types)
+    for kind, data in [
+        (TEXT, b"embedded\0null"), (TEXT, b"\xf4\x90\x80\x80"),
+        (TEXT, b"\xc0\xaf"), (TEXT, b"\xed\xa0\x80"),
+        (FILES, files([("../secret", b"x")])), (FILES, files([("C:\\x", b"x")])),
+        (FILES, batch[:-1]), (FILES, b"\0\0\0\x21" + batch[4:]), (FILES, batch + b"x"),
+        (FILES, files([("bad.", b"")])), (3, msg), (FILES, b"\0\0\0\1\0\1\xff\xff\xff\xffx")
+    ]:
+        reads = a("state")[2]
+        a("raw", kind, data)
+        wait(lambda: a("state")[2] > reads)
+    time.sleep(.2)
+    assert b("state")[1] == before
+    b("hold")
+    a("raw", FILES, batch)
+    wait(lambda: b("state")[3])
+    b("copy")
+    b("release")
+    wait(lambda: a("state")[0] == SKIPPED)
+    assert b("matches")
+    time.sleep(.15)
+    assert b("state")[1] == before
+
+
 if __name__ == "__main__":
     mp.set_start_method("spawn")
     check_identity()
@@ -321,7 +414,8 @@ if __name__ == "__main__":
         test()
         verify_transport()
         test_competing_writer()
+        test_items()
     finally:
         a.stop()
         b.stop()
-    print("Bidirectional image transport, identity, limits, echo, reconnect and stale write tests passed.")
+    print("Bidirectional text, file and image transport, type consent, identity, limits, echo, reconnect and stale write tests passed.")
