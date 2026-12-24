@@ -47,6 +47,8 @@ jobs:
           ./memory-test
 
       - name: Build
+        # Compile the production target even if a unit test fails. Packaging still requires all tests.
+        if: ${{ !cancelled() }}
         run: |
           cd macos
           chmod +x build.sh

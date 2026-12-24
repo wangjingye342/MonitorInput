@@ -40,13 +40,13 @@ struct ClipboardCache {
     }
 
     private func directory(_ path: String, relativeTo parent: Int32 = AT_FDCWD) throws -> Int32 {
-        let fd = openat(parent, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
-        guard fd >= 0 else { throw Failure.invalid }
+        let fd = openat(parent, ClipboardContent.localPath(path), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { throw Failure.invalid() }
         var info = stat(), volume = statfs()
         guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
               fstatfs(fd, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0 else {
             close(fd)
-            throw Failure.invalid
+            throw Failure.invalid()
         }
         return fd
     }
@@ -55,16 +55,16 @@ struct ClipboardCache {
         let ok = data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
             fsetxattr(fd, name, buffer.baseAddress, buffer.count, 0, XATTR_CREATE)
         }
-        guard ok == 0 else { throw Failure.invalid }
+        guard ok == 0 else { throw Failure.invalid() }
     }
 
     func receive(_ data: Data, limit: Int, current: () -> Bool = { true }) throws -> Batch {
         let entries = try ClipboardContent.parse(data, limit: limit)
-        guard current(), mkdir(root.path, 0o700) == 0 || errno == EEXIST else { throw Failure.invalid }
+        guard current(), mkdir(ClipboardContent.localPath(root.path), 0o700) == 0 || errno == EEXIST else { throw Failure.invalid() }
         let parent = try directory(root.path)
         defer { close(parent) }
         let id = UUID().uuidString
-        guard mkdirat(parent, id, 0o700) == 0 else { throw Failure.invalid }
+        guard mkdirat(parent, id, 0o700) == 0 else { throw Failure.invalid() }
         var done = false
         defer { if !done { _ = unlinkat(parent, id, AT_REMOVEDIR) } }
         let dir = try directory(id, relativeTo: parent)
@@ -74,9 +74,9 @@ struct ClipboardCache {
             close(dir)
         }
         for entry in entries {
-            guard current() else { throw Failure.invalid }
+            guard current() else { throw Failure.invalid() }
             let fd = openat(dir, entry.name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
-            guard fd >= 0 else { throw Failure.invalid }
+            guard fd >= 0 else { throw Failure.invalid() }
             defer { close(fd) }
             names.append(entry.name)
             // Preserve Gatekeeper's downloaded-file checks even when pasted
@@ -87,19 +87,19 @@ struct ClipboardCache {
                 var pos = entry.range.lowerBound - data.startIndex
                 let end = pos + entry.range.count
                 while pos < end {
-                    guard current() else { throw Failure.invalid }
+                    guard current() else { throw Failure.invalid() }
                     let n = Darwin.write(fd, buffer.baseAddress!.advanced(by: pos), min(1024 * 1024, end - pos))
                     if n < 0 && errno == EINTR { continue }
-                    guard n > 0 else { throw Failure.invalid }
+                    guard n > 0 else { throw Failure.invalid() }
                     pos += n
                 }
             }
             var info = stat()
-            guard fstat(fd, &info) == 0, info.st_size == entry.range.count else { throw Failure.invalid }
+            guard fstat(fd, &info) == 0, info.st_size == entry.range.count else { throw Failure.invalid() }
             files.append(Record(entry.name, info))
         }
         try setAttribute(dir, Self.marker, JSONEncoder().encode(Manifest(id: id, files: files)))
-        guard current() else { throw Failure.invalid }
+        guard current() else { throw Failure.invalid() }
         let folder = root.appendingPathComponent(id, isDirectory: true)
         done = true
         return Batch(id: id, urls: names.map { folder.appendingPathComponent($0, isDirectory: false) })
@@ -147,13 +147,23 @@ struct ClipboardCache {
 }
 
 enum ClipboardContent {
-    enum Failure: Error { case invalid, tooLarge }
+    enum Failure: Error {
+        case rejected(line: Int, code: Int32), tooLarge
+        static func invalid(line: Int = #line) -> Failure { .rejected(line: line, code: errno) }
+    }
+
+    // Foundation can abbreviate /private/var and /private/tmp on a pasteboard
+    // round trip. Expand only these system aliases before O_NOFOLLOW_ANY.
+    static func localPath(_ path: String) -> String {
+        if path.hasPrefix("/var/") || path.hasPrefix("/tmp/") { return "/private" + path }
+        return path
+    }
     static let maxText = 1024 * 1024
 
     static func text(_ data: Data) throws -> Data {
-        guard !data.isEmpty, !data.contains(0) else { throw Failure.invalid }
+        guard !data.isEmpty, !data.contains(0) else { throw Failure.invalid() }
         guard data.count <= maxText else { throw Failure.tooLarge }
-        guard let value = String(data: data, encoding: .utf8) else { throw Failure.invalid }
+        guard let value = String(data: data, encoding: .utf8) else { throw Failure.invalid() }
         return Data(value.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n").utf8)
     }
@@ -202,23 +212,24 @@ enum ClipboardContent {
 
     private static func openLocal(_ url: URL) throws -> (Int32, stat) {
         var before = stat(), after = stat(), volume = statfs()
-        guard url.isFileURL, lstat(url.path, &before) == 0, regular(before),
-              statfs(url.path, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0,
+        let path = localPath(url.path)
+        guard url.isFileURL, lstat(path, &before) == 0, regular(before),
+              statfs(path, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0,
               let values = try? url.resourceValues(forKeys: [.isAliasFileKey, .isRegularFileKey]),
-              values.isAliasFile != true, values.isRegularFile == true else { throw Failure.invalid }
-        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY)
-        guard fd >= 0 else { throw Failure.invalid }
+              values.isAliasFile != true, values.isRegularFile == true else { throw Failure.invalid() }
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY)
+        guard fd >= 0 else { throw Failure.invalid() }
         guard fstat(fd, &after) == 0, regular(after), before.st_dev == after.st_dev,
               before.st_ino == after.st_ino, after.st_size >= 0,
               fstatfs(fd, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0 else {
             close(fd)
-            throw Failure.invalid
+            throw Failure.invalid()
         }
         return (fd, after)
     }
 
     static func pack(_ urls: [URL], limit: Int, current: () -> Bool = { true }) throws -> Data {
-        guard (1...32).contains(urls.count), limit <= 50 * 1024 * 1024 else { throw Failure.invalid }
+        guard (1...32).contains(urls.count), limit <= 50 * 1024 * 1024 else { throw Failure.invalid() }
         var result = Data(), names = Set<String>()
         func append(_ value: Int, bytes: Int) {
             for shift in (0..<bytes).reversed() {
@@ -229,7 +240,7 @@ enum ClipboardContent {
         for url in urls {
             let name = url.lastPathComponent.precomposedStringWithCanonicalMapping
             guard current(), fileURL(Data(url.absoluteString.utf8)) != nil,
-                  validName(name), names.insert(name.uppercased()).inserted else { throw Failure.invalid }
+                  validName(name), names.insert(name.uppercased()).inserted else { throw Failure.invalid() }
             let (fd, file) = try openLocal(url)
             defer { close(fd) }
             let length = Int(file.st_size)
@@ -242,18 +253,18 @@ enum ClipboardContent {
             try result.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
                 var pos = 0
                 while pos < length {
-                    guard current() else { throw Failure.invalid }
+                    guard current() else { throw Failure.invalid() }
                     let n = Darwin.read(fd, buffer.baseAddress!.advanced(by: offset + pos),
                                         min(1024 * 1024, length - pos))
                     if n < 0 && errno == EINTR { continue }
-                    guard n > 0 else { throw Failure.invalid }
+                    guard n > 0 else { throw Failure.invalid() }
                     pos += n
                 }
             }
             var final = stat()
             guard fstat(fd, &final) == 0, regular(final), final.st_size == file.st_size,
                   final.st_mtimespec.tv_sec == file.st_mtimespec.tv_sec,
-                  final.st_mtimespec.tv_nsec == file.st_mtimespec.tv_nsec else { throw Failure.invalid }
+                  final.st_mtimespec.tv_nsec == file.st_mtimespec.tv_nsec else { throw Failure.invalid() }
         }
         return result
     }
@@ -267,7 +278,7 @@ enum ClipboardContent {
         guard bytes.count <= min(limit, 50 * 1024 * 1024) else { throw Failure.tooLarge }
         var index = bytes.startIndex
         func take(_ count: Int) throws -> Range<Int> {
-            guard count <= bytes.endIndex - index else { throw Failure.invalid }
+            guard count <= bytes.endIndex - index else { throw Failure.invalid() }
             defer { index += count }
             return index..<(index + count)
         }
@@ -276,16 +287,16 @@ enum ClipboardContent {
             return bytes[range].reduce(0) { ($0 << 8) | Int($1) }
         }
         let count = try number(4)
-        guard (1...32).contains(count) else { throw Failure.invalid }
+        guard (1...32).contains(count) else { throw Failure.invalid() }
         var entries = [Entry](), names = Set<String>()
         for _ in 0..<count {
             let nameSize = try number(2), size = try number(4)
             guard (1...240).contains(nameSize),
                   let name = String(data: bytes[try take(nameSize)], encoding: .utf8),
-                  validName(name), names.insert(name.uppercased()).inserted else { throw Failure.invalid }
+                  validName(name), names.insert(name.uppercased()).inserted else { throw Failure.invalid() }
             entries.append(Entry(name: name, range: try take(size)))
         }
-        guard index == bytes.endIndex else { throw Failure.invalid }
+        guard index == bytes.endIndex else { throw Failure.invalid() }
         return entries
     }
 }

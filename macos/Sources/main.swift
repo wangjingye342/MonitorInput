@@ -751,7 +751,7 @@ enum ClipboardSync {
                 case .files:
                     guard let urls = DispatchQueue.main.sync(execute: {
                         activeBoard === source ? source.fileSnapshot(expected) : nil
-                    }) else { throw ClipboardContent.Failure.invalid }
+                    }) else { throw ClipboardContent.Failure.invalid() }
                     payload = try ClipboardContent.pack(urls, limit: limit, current: current)
                 }
             } catch ClipboardContent.Failure.tooLarge {

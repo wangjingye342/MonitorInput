@@ -219,6 +219,10 @@ struct ClipboardTests {
     }
 
     static func testContent(_ board: NSPasteboard, png: Data) throws {
+        func verify<T>(_ step: String, _ operation: () throws -> T) -> T {
+            do { return try operation() }
+            catch { fatalError("Clipboard test \(step) failed: \(error)") }
+        }
         let plain = ImageClipboard(board, enabled: 2)
         let all = ImageClipboard(board, enabled: 7)
         let item = NSPasteboardItem()
@@ -235,7 +239,7 @@ struct ClipboardTests {
         precondition(board.setString("你好\r\nMac 😀\rWin", forType: .string))
         let seq = all.poll()!
         precondition(all.announcedKind == .text)
-        let text = try ClipboardContent.text(all.textSnapshot(seq)!)
+        let text = verify("text") { try ClipboardContent.text(all.textSnapshot(seq)!) }
         precondition(text == Data("你好\nMac 😀\nWin".utf8))
         for bytes in [Data(), Data([0]), Data([0xff]), Data(repeating: 1, count: 1_048_577)] {
             precondition((try? ClipboardContent.text(bytes)) == nil)
@@ -264,14 +268,17 @@ struct ClipboardTests {
         precondition(all.announcedKind == .files && all.textSnapshot(copy) == nil)
         let urls = all.fileSnapshot(copy)!
         precondition(urls.map { $0.lastPathComponent } == ["报告.txt", "empty.bin"])
-        let wire = try ClipboardContent.pack(urls, limit: limit)
+        precondition(ClipboardContent.localPath("/var/folders/test") == "/private/var/folders/test")
+        precondition(ClipboardContent.localPath("/tmp/test") == "/private/tmp/test")
+        precondition(ClipboardContent.localPath("/Users/test/link") == "/Users/test/link")
+        let wire = verify("pack") { try ClipboardContent.pack(urls, limit: limit) }
         var expected = Data([0,0,0,2, 0,10, 0,0,0,7])
         expected.append(contentsOf: "报告.txt".utf8)
         expected.append(content)
         expected.append(contentsOf: [0,9, 0,0,0,0])
         expected.append(contentsOf: "empty.bin".utf8)
         precondition(wire == expected)
-        let entries = try ClipboardContent.parse(wire, limit: limit)
+        let entries = verify("parse") { try ClipboardContent.parse(wire, limit: limit) }
         precondition(entries.count == 2 && wire[entries[0].range] == content && entries[1].range.isEmpty)
         for bad in [Data(), Data(wire.dropLast()), wire + Data([10]), Data([0,0,0,33])] {
             precondition((try? ClipboardContent.parse(bad, limit: limit)) == nil)
@@ -293,7 +300,7 @@ struct ClipboardTests {
         precondition((try? ClipboardContent.pack(urls, limit: limit, current: { false })) == nil)
 
         let cache = ClipboardCache(parent: root)
-        let batch = try cache.receive(wire, limit: limit)
+        let batch = verify("receive") { try cache.receive(wire, limit: limit) }
         precondition(batch.urls.count == 2)
         precondition((try? Data(contentsOf: batch.urls[0])) == content)
         precondition((try? Data(contentsOf: batch.urls[1])) == Data())
@@ -309,7 +316,7 @@ struct ClipboardTests {
         let pasted = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
         precondition((pasted as? [URL])?.map { $0.path } == batch.urls.map { $0.path })
         precondition(board.pasteboardItems!.allSatisfy { $0.types.contains(ImageClipboard.marker) })
-        let aborted = try cache.receive(wire, limit: limit)
+        let aborted = verify("receive second batch") { try cache.receive(wire, limit: limit) }
         cache.discard(aborted)
         precondition(!fm.fileExists(atPath: aborted.urls[0].path))
         cache.cleanup()
