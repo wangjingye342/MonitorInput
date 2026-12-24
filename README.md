@@ -2,7 +2,7 @@
 
 在 Windows 托盘或 Mac 菜单栏里，点一下就能切换显示器输入源。两台电脑各用一根视频线连接同一台支持 DDC/CI 的显示器。如果本机无法访问这块屏，MonitorInput 可以委托正在显示画面的电脑代切。
 
-**v2.5.1 支持 Windows ↔ Windows、Windows ↔ Mac、Mac ↔ Mac 三种组合。** 每组由两台电脑和一块共享屏组成，Windows 可以同时使用其他独立显示器。硬件仍需支持通过 VCP `0x60` 读写输入源。
+**v2.5.2 支持 Windows ↔ Windows、Windows ↔ Mac、Mac ↔ Mac 三种组合。** 每组由两台电脑和一块共享屏组成，Windows 可以同时使用其他独立显示器。硬件仍需支持通过 VCP `0x60` 读写输入源。
 
 [下载最新版本](https://github.com/wangjingye342/MonitorInput/releases/latest) · [报告问题](https://github.com/wangjingye342/MonitorInput/issues)
 
@@ -26,16 +26,17 @@ Windows 和 Mac 都可在 **设置 → 通用与诊断 → 检查更新** 中确
 
 <p>
   <img src="docs/v2-windows.png" width="390" alt="Windows 深色双屏面板，当前使用本机 DisplayPort">
-  <img src="docs/v2-mac.png" width="355" alt="Mac 浅色面板，当前使用本机 USB-C">
+  <img src="docs/v2-mac.png" width="378" alt="Mac 浅色面板，当前使用本机 USB-C">
 </p>
 
 先选显示器，再点要切换的输入源。蓝色勾选显示当前输入，“本机”和“对端”标出两台电脑连接的端口。读数未确认时不显示勾选。右上角的状态按钮可直接进入联动设置。
 
 - **键盘**　左右选相邻端口，上下跨行预选。按回车执行，Esc 收起。焦点框移动时不会发送切换命令。
 - **外观**　支持深浅色、悬停、按压和焦点移动动画。系统启用减少动态效果后，控件直接切换状态。
+- **带鱼屏**　在 1 倍缩放、屏幕高度 900–1200 像素且宽高比至少 2∶1 时，快捷面板宽度从 368 增至 400 像素，剪贴板提示从 38 增至 42 像素高，字号从 13 增至 15 像素。2560×1080 屏幕会自动启用，普通 16∶9 屏幕、Retina 和已放大的桌面保持原尺寸。
 - **端口名称**　在“设置 → 显示器 → 输入源名称”修改。Windows 还可以右键单个输入源按钮。快捷面板最多展示 8 路输入。
 
-[Windows 联动设置](docs/v2-settings.png) · [Mac 显示器设置](docs/v2-mac-settings.png) · [Windows 浅色面板](docs/v2-light.png) · [Mac 深色面板](docs/v2-mac-dark.png)
+[Windows 联动设置](docs/v2-settings.png) · [Mac 显示器设置](docs/v2-mac-settings.png) · [Windows 浅色面板](docs/v2-light.png) · [Mac 深色面板](docs/v2-mac-dark.png) · [Mac 带鱼屏面板](docs/v252-mac-wide.png) · [Windows 提示新旧对比](docs/v252-hud-1x.png)
 
 ## 首次连接两台电脑
 
