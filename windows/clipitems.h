@@ -81,8 +81,9 @@ inline bool fileOwner(HWND hwnd) {
     if(!name || !*++name)return false;
     // Competing sync services can turn a screenshot into a temporary file.
     // Never read these as user-selected files, even without a descriptor.
-    return _wcsicmp(name,L"wetype_server.exe") && _wcsnicmp(name,L"logioptions",11) &&
-           _wcsnicmp(name,L"logi_flow",9) && _wcsnicmp(name,L"logiflow",8);
+    return _wcsnicmp(name,L"wetype",6) && _wcsnicmp(name,L"logiopt",7) &&
+           _wcsnicmp(name,L"logi_flow",9) && _wcsnicmp(name,L"logiflow",8) &&
+           _wcsnicmp(name,L"logitech",8) && _wcsicmp(name,L"flow.exe");
 }
 
 inline bool same(const wstring &a,const wstring &b) {
@@ -105,10 +106,23 @@ inline bool filename(const wstring &s) {
     auto dot=s.rfind(L'.');
     if(dot!=wstring::npos) {
         auto ext=s.substr(dot);
-        for(auto link:{L".lnk",L".url",L".website",L".scf",L".library-ms",L".search-ms",L".alias"})
+        for(auto link:{L".lnk",L".url",L".webloc",L".inetloc",L".website",L".scf",L".desktop",
+                       L".library-ms",L".search-ms",L".alias"})
             if(same(ext,link))return false;
     }
     return true;
+}
+
+// A clipboard manager can re-publish a file list under a different owner and
+// drop the marker. Do not re-export our cache or another sync service's files.
+inline bool syncFolder(const wstring &path) {
+    for(size_t start=3,end;(end=path.find(L'\\',start))!=wstring::npos;start=end+1) {
+        const auto dir=path.substr(start,end-start);
+        if(same(dir,L"flow") || !_wcsnicmp(dir.c_str(),L"wetype",6) ||
+           !_wcsnicmp(dir.c_str(),L"logiopt",7) || !_wcsnicmp(dir.c_str(),L"logitech",8) ||
+           !_wcsnicmp(path.c_str()+start,L"MonitorInput\\Clipboard\\",23))return true;
+    }
+    return false;
 }
 
 // Check the DOS mapping before any filesystem operation. A substituted drive
@@ -249,6 +263,7 @@ inline BYTE *readFiles(const BYTE *p,size_t n,size_t limit,size_t &length) {
     for(size_t i=0;i<paths.size();i++) {
         const auto &path=paths[i];
         auto name=path.substr(path.find_last_of(L'\\')+1);
+        if(syncFolder(path)) { length=0;return nullptr; }
         if(!distinct(items,name))return nullptr;
         encoded[i]=utf8(name);
         if(encoded[i].empty() || encoded[i].size()>maxName)return nullptr;
@@ -385,9 +400,6 @@ struct Batch {
         for(size_t i=0;i<items.size();i++) {
             const Entry &item=items[i];
             auto target=path+L"\\"+item.name;
-            // Some paste targets cannot handle extended paths. Do not expose
-            // an unpasteable path or silently truncate the original basename.
-            if(target.size()>=MAX_PATH)return false;
             auto &file=files[i];
             if(!file.open(target,GENERIC_WRITE|DELETE|FILE_READ_ATTRIBUTES,0,CREATE_NEW) ||
                !file.inspect(info))return false;
@@ -407,6 +419,7 @@ struct Batch {
             r.volume=info.dwVolumeSerialNumber;
             r.high=info.nFileIndexHigh;r.low=info.nFileIndexLow;
             r.modified=info.ftLastWriteTime;r.size=item.bytes;
+            if(target.size()>=MAX_PATH)list+=L"\\\\?\\";
             list+=target;list+=L'\0';
         }
         Handle metadata;

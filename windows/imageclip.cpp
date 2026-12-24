@@ -29,7 +29,9 @@ const WCHAR *const names[]={
     L"FileName",L"FileNameW",L"Shell IDList Array",
     L"JFIF",L"GIF",L"image/jpeg",L"image/gif",L"image/webp",L"image/tiff"
 };
-enum { pngFormat,mimeFormat,marker,history,cloud,effect,exclude,firstVirtual=10,firstShell=13,firstImage=16 };
+enum { pngFormat,mimeFormat,marker,history,cloud,effect,exclude,ignoreViewer,
+       privateHistory,privateCloud,descriptor,descriptorW,fileContents,firstShell,
+       fileNameWide,shellList,firstImage };
 UINT formats[sizeof names/sizeof names[0]];
 std::atomic<HWND> owner{nullptr};
 
@@ -322,6 +324,7 @@ BOOL ImageClip_Init(HWND hwnd) {
     if(!hwnd)return FALSE;
     if(owner.load())return owner.load()==hwnd;
     for(size_t i=0;i<sizeof formats/sizeof formats[0];i++) {
+        if(formats[i])continue;
         formats[i]=RegisterClipboardFormatW(names[i]);
         if(!formats[i])return FALSE;
     }
@@ -338,9 +341,10 @@ void ImageClip_Cleanup(void) {
     if(pending.exchange(true))return;
     if(!QueueUserWorkItem([](void *)->DWORD {
         try {
+            Codec com;
             clipitems::Parents guard;
             std::wstring root;
-            if(clipitems::cacheRoot(guard,root,false))
+            if(com.ready() && clipitems::cacheRoot(guard,root,false))
                 clipitems::cleanExpired(root,clipitems::timestamp());
         } catch(...) { /* Leave an unreachable batch in place. */ }
         pending.store(false);
@@ -419,8 +423,9 @@ int ImageClip_WriteAny(uint64_t expected,int kind,const unsigned char *data,size
         auto text=clipitems::writeText(data,length);
         if(text.empty() || !encoded.copy(text.c_str(),(text.size()+1)*sizeof(WCHAR)))return 0;
     } else if(kind==MI_CLIP_FILES) {
+        Codec com;
         std::vector<BYTE> drop;
-        if(!copy.copy(&copyOnly,sizeof copyOnly) || !batch.prepare(data,length,drop) ||
+        if(!com.ready() || !copy.copy(&copyOnly,sizeof copyOnly) || !batch.prepare(data,length,drop) ||
            !encoded.copy(drop.data(),drop.size()))return 0;
     } else if(kind==MI_CLIP_IMAGE) {
         Codec codec;
@@ -455,10 +460,10 @@ int ImageClip_WriteAny(uint64_t expected,int kind,const unsigned char *data,size
         EmptyClipboard();
         return 0;
     }
-    if(kind==MI_CLIP_FILES)batch.commit();
     uint64_t published=ImageClip_Sequence();
     if(!CloseClipboard())return 0;
     clipboard.opened=false;
+    if(kind==MI_CLIP_FILES)batch.commit();
     // Closing may synthesize additional native formats. Count them as part
     // of our write only while the same owner and marker are still present.
     uint64_t closed=ImageClip_Sequence();

@@ -3,6 +3,7 @@
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <cstdio>
 #include <cwchar>
 #ifdef NDEBUG
@@ -15,6 +16,48 @@ extern "C" void mi_clip_watch_replacement(MIClipReplacement) {}
 extern "C" int mi_clip_can_write() { return 1; }
 extern "C" void mi_clip_committed(uint64_t seq) { published=seq; }
 #include "../windows/imageclip.cpp"
+
+static void testTextAndFiles(HWND w) {
+    constexpr BYTE text[]={0xe4,0xbd,0xa0,0xe5,0xa5,0xbd,'\n'};
+    constexpr WCHAR native[]=L"\u4f60\u597d\r\n";
+    Block source;
+    assert(source.copy(native,sizeof native) && OpenClipboard(w) && EmptyClipboard() &&
+           source.publish(CF_UNICODETEXT) && CloseClipboard());
+    int kind=0;
+    size_t n=0;
+    Bytes read(ImageClip_ReadAny(ImageClip_Sequence(),1024,MI_CLIP_TEXT,&kind,&n));
+    assert(read && kind==MI_CLIP_TEXT && n==sizeof text && !memcmp(text,read.get(),n));
+    assert(ImageClip_WriteAny(ImageClip_Sequence(),kind,read.get(),n));
+    assert(OpenClipboard(w) && IsClipboardFormatAvailable(formats[marker]) && IsClipboardFormatAvailable(formats[cloud]));
+    {
+        Locked value(CF_UNICODETEXT);
+        assert(value.data && GlobalSize(value.handle)>=sizeof native && !memcmp(value.data,native,sizeof native));
+    }
+    assert(CloseClipboard());
+    constexpr BYTE files[]={0,0,0,2,0,10,0,0,0,7,0xe6,0x8a,0xa5,0xe5,0x91,0x8a,'.','t','x','t',
+        0xe4,0xbd,0xa0,0xe5,0xa5,0xbd,10,0,9,0,0,0,0,'e','m','p','t','y','.','b','i','n'};
+    assert(ImageClip_WriteAny(ImageClip_Sequence(),MI_CLIP_FILES,files,sizeof files));
+    assert(OpenClipboard(w) && IsClipboardFormatAvailable(formats[marker]) &&
+           IsClipboardFormatAvailable(formats[effect]) && IsClipboardFormatAvailable(formats[cloud]));
+    auto drop=static_cast<HDROP>(GetClipboardData(CF_HDROP));
+    WCHAR path[MAX_PATH];
+    assert(drop && DragQueryFileW(drop,0xffffffff,nullptr,0)==2 &&
+           DragQueryFileW(drop,0,path,MAX_PATH)>0 && CloseClipboard());
+    const std::wstring file(path);
+    assert(file.substr(file.rfind(L'\\')+1)==L"\u62a5\u544a.txt");
+    const auto folder=file.substr(0,file.rfind(L'\\'));
+    const auto id=folder.substr(folder.rfind(L'\\')+1);
+    {
+        clipitems::Handle input;
+        BYTE contents[sizeof text];
+        assert(input.open(file,GENERIC_READ,FILE_SHARE_READ) &&
+               input.read(contents,sizeof contents) && !memcmp(text,contents,sizeof text));
+    }
+    assert(!ImageClip_ReadAny(ImageClip_Sequence(),1024,MI_CLIP_FILES,&kind,&n));
+    assert(OpenClipboard(w) && EmptyClipboard() && CloseClipboard());
+    clipitems::cleanBatch(folder,id.c_str(),clipitems::timestamp()+clipitems::day);
+    assert(GetFileAttributesW(folder.c_str())==INVALID_FILE_ATTRIBUTES);
+}
 
 int main() {
 #if !defined(MI_EPHEMERAL_CI)
@@ -52,8 +95,9 @@ int main() {
         assert(GetClipboardData(CF_DIB) && GetClipboardData(formats[pngFormat]));
         assert(CloseClipboard());
     }
+    testTextAndFiles(w);
     ImageClip_Close();
     DestroyWindow(w);
-    puts("Native PNG and DIB paste formats verified on isolated desktop.");
+    puts("Native PNG, DIB, Unicode text and HDROP verified on isolated desktop.");
     return 0;
 }

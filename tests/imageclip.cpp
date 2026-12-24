@@ -1,8 +1,9 @@
-// g++ -O2 -static tests/imageclip.cpp -o imageclip-test.exe -lwindowscodecs -lole32 -luuid
+// g++ -O2 -static tests/imageclip.cpp -o imageclip-test.exe -lwindowscodecs -lole32 -luuid -lshell32
 // Exercise the real Windows codecs with synthetic pixels and a fake clipboard.
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shlobj.h>
 #include <wincodec.h>
 #include "../shared/clipboard.h"
 #define MI_CLIP_CONFLICT_MOCK
@@ -24,6 +25,24 @@ static bool listening,opened,raceRead,raceOpen,denyAtCommit;
 static int gets,empties,permissions;
 static DWORD sequence=10;
 static UINT firstPublished;
+static UINT failPublish;
+static std::wstring sandbox;
+static const WCHAR *exe=L"C:\\Windows\\explorer.exe";
+static HRESULT local(REFKNOWNFOLDERID folder,DWORD,HANDLE,PWSTR *result) {
+    assert(folder==FOLDERID_LocalAppData && !sandbox.empty() && !opened);
+    size_t bytes=(sandbox.size()+1)*sizeof(WCHAR);
+    *result=static_cast<PWSTR>(CoTaskMemAlloc(bytes));
+    assert(*result);
+    memcpy(*result,sandbox.c_str(),bytes);
+    return S_OK;
+}
+static BOOL processName(HANDLE,DWORD,WCHAR *path,DWORD *n) {
+    if(!exe)return FALSE;
+    assert(wcslen(exe)<*n);
+    *n=DWORD(wcslen(exe));
+    wcscpy(path,exe);
+    return TRUE;
+}
 static int busy;
 static MIClipReplacement checkReplacement;
 static const HWND hwnd=reinterpret_cast<HWND>(42);
@@ -49,13 +68,14 @@ static void reset() {
 }
 static BOOL empty() { assert(opened);reset();empties++;return TRUE; }
 static HANDLE get(UINT f) {
-    assert(opened && f!=CF_TEXT && f!=CF_UNICODETEXT && f!=CF_HDROP);
+    assert(opened && f!=CF_TEXT);
     if(raceRead)sequence++;
     gets++;
     return content.at(f);
 }
 static HANDLE set(UINT f,HANDLE h) {
     assert(opened && h && !content.count(f));
+    if(failPublish==f)return nullptr;
     if(content.empty())firstPublished=f;
     sequence++;
     return content[f]=h;
@@ -90,6 +110,10 @@ extern "C" int mi_clip_can_write(void) {
 #define EnumClipboardFormats fake::next
 #define GetClipboardSequenceNumber() fake::sequence
 #define IsClipboardFormatAvailable(f) fake::content.count(f)
+#define SHGetKnownFolderPath fake::local
+#define GetWindowThreadProcessId(hwnd,pid) ((hwnd)?(*(pid)=42):0)
+#define OpenProcess(flags,inherit,id) CreateEventW(nullptr,0,0,nullptr)
+#define QueryFullProcessImageNameW fake::processName
 #include "../windows/imageclip.cpp"
 
 static const BYTE pixels[]={
@@ -110,6 +134,190 @@ static void check(const BYTE *p,size_t n,const BYTE *want) {
     bool tooLarge=false;
     assert(decodePNG(p,n,image,tooLarge) && !tooLarge && image.w==3 && image.h==2);
     assert(!memcmp(image.pixels.get(),want,sizeof pixels));
+}
+
+static constexpr int all=MI_CLIP_IMAGE|MI_CLIP_TEXT|MI_CLIP_FILES;
+static Bytes readAny(int expectedKind,size_t expectedSize,int mask=all,size_t limit=2*1024*1024) {
+    int kind=-1;
+    size_t n=55;
+    Bytes bytes(ImageClip_ReadAny(fake::sequence,limit,mask,&kind,&n));
+    assert(!fake::opened && bool(bytes)==(expectedKind!=0));
+    assert((!bytes || kind==expectedKind) && expectedSize==n);
+    return bytes;
+}
+
+static void testText() {
+    using namespace fake;
+    constexpr WCHAR original[]=L"\u4f60\u597d\r\nA\rB\n\U0001F600";
+    constexpr char utf[]="\xe4\xbd\xa0\xe5\xa5\xbd\nA\nB\n\xf0\x9f\x98\x80";
+    constexpr size_t size=sizeof utf-1;
+    constexpr WCHAR normalized[]=L"\u4f60\u597d\r\nA\r\nB\r\n\U0001F600";
+    put(CF_UNICODETEXT,original,sizeof original);
+    int before=fake::gets;
+    readAny(0,0,MI_CLIP_FILES|MI_CLIP_IMAGE);
+    assert(fake::gets==before);
+    auto bytes=readAny(MI_CLIP_TEXT,size);
+    assert(!memcmp(bytes.get(),utf,size));
+    readAny(0,size,all,size-1);
+    raceRead=true;readAny(0,0);raceRead=false;
+    assert(!ImageClip_WriteAny(sequence-1,MI_CLIP_TEXT,bytes.get(),size));
+    denyAtCommit=true;assert(!ImageClip_WriteAny(sequence,MI_CLIP_TEXT,bytes.get(),size));denyAtCommit=false;
+    assert(ImageClip_WriteAny(sequence,MI_CLIP_TEXT,bytes.get(),size));
+    assert(firstPublished==CF_UNICODETEXT && content.count(formats[marker]) && content.count(formats[cloud]));
+    assert(!memcmp(GlobalLock(content.at(CF_UNICODETEXT)),normalized,sizeof normalized));
+    GlobalUnlock(content.at(CF_UNICODETEXT));
+    before=fake::gets;
+    readAny(0,0);assert(fake::gets==before);
+    reset();
+    const BYTE invalid[]={0xc0,0x80,0};
+    assert(!ImageClip_WriteAny(sequence,MI_CLIP_TEXT,invalid,2));
+    assert(!ImageClip_WriteAny(sequence,MI_CLIP_TEXT,invalid+1,2));
+    WCHAR broken[]={0xd800,0};
+    put(CF_UNICODETEXT,broken,sizeof broken);
+    readAny(0,SIZE_MAX);
+    reset();
+    std::wstring huge(1024*1024+1,L'A');
+    put(CF_UNICODETEXT,huge.c_str(),(huge.size()+1)*sizeof(WCHAR));
+    readAny(0,2*1024*1024+1);
+    assert(!ImageClip_WriteAny(sequence,MI_CLIP_TEXT,reinterpret_cast<const BYTE *>(huge.c_str()),huge.size()));
+    for(UINT f:{UINT(CF_DIB),UINT(CF_BITMAP),UINT(CF_HDROP),UINT(CF_PRIVATEFIRST),reg(L"PNG"),
+                reg(L"FileNameW"),reg(L"FileContents"),reg(L"Clipboard Viewer Ignore"),
+                reg(L"CanIncludeInClipboardHistory"),reg(L"CanUploadToCloudClipboard")}) {
+        reset();
+        DWORD zero=0;
+        put(f,&zero,4);put(CF_UNICODETEXT,original,sizeof original);
+        readAny(0,0,MI_CLIP_TEXT);
+    }
+    reset();
+    failPublish=formats[marker];
+    assert(!ImageClip_WriteAny(sequence,MI_CLIP_TEXT,bytes.get(),size) && content.empty());
+    failPublish=0;
+}
+
+static void putDrop(const std::vector<std::wstring> &paths) {
+    DROPFILES header={};header.pFiles=sizeof header;header.fWide=TRUE;
+    std::wstring list;
+    for(auto &s:paths){ list+=s;list+=L'\0'; }
+    std::vector<BYTE> raw(sizeof header+(list.size()+1)*sizeof(WCHAR));
+    memcpy(raw.data(),&header,sizeof header);
+    memcpy(raw.data()+sizeof header,list.c_str(),raw.size()-sizeof header);
+    fake::put(CF_HDROP,raw.data(),raw.size());
+}
+static void synthetic(const std::wstring &path,const char *data) {
+    clipitems::Handle f;
+    assert(f.open(path,GENERIC_WRITE,0,CREATE_NEW) && f.write(data,DWORD(strlen(data))));
+}
+static bool exists(const std::wstring &s) { return GetFileAttributesW(s.c_str())!=INVALID_FILE_ATTRIBUTES; }
+static void testFiles() {
+    using namespace fake;
+    using namespace clipitems;
+    GUID id;
+    WCHAR cwd[MAX_PATH];
+    assert(GetCurrentDirectoryW(MAX_PATH,cwd)<MAX_PATH && SUCCEEDED(CoCreateGuid(&id)));
+    sandbox=std::wstring(cwd)+L"\\mock-"+guidName(id);
+    assert(CreateDirectoryW(sandbox.c_str(),nullptr));
+    const std::wstring a=sandbox+L"\\\u62a5\u544a.txt",b=sandbox+L"\\empty.bin";
+    // Cross-platform fixture: two files, a Unicode name and an empty file.
+    const BYTE payload[]={0,0,0,2,0,10,0,0,0,7,0xe6,0x8a,0xa5,0xe5,0x91,0x8a,'.','t','x','t',
+        0xe4,0xbd,0xa0,0xe5,0xa5,0xbd,10,0,9,0,0,0,0,'e','m','p','t','y','.','b','i','n'};
+    synthetic(a,"\xe4\xbd\xa0\xe5\xa5\xbd\n");synthetic(b,"");
+    putDrop({a,b});
+    DWORD one=1,move=2,copyOrLink=5;
+    put(CF_DIB,&one,4);put(CF_UNICODETEXT,&one,4);
+    for(auto shellName:{L"Shell IDList Array",L"Shell Object Offsets",L"FileName",L"FileNameW",
+                        L"DataObject",L"FileAttributesArray",L"Ole Private Data"})
+        put(reg(shellName),&one,4);
+    int before=fake::gets;
+    readAny(0,0,MI_CLIP_IMAGE|MI_CLIP_TEXT);
+    const WCHAR *good=exe;
+    for(auto ownerName:{L"C:\\Tencent\\WeType\\WETYPE_SERVER.exe",L"C:\\Logi\\logioptionsplus_agent.exe",L""}) {
+        exe=*ownerName?ownerName:nullptr;
+        readAny(0,0);
+    }
+    exe=good;
+    assert(fake::gets==before);
+    put(formats[effect],&copyOrLink,sizeof copyOrLink);
+    auto bytes=readAny(MI_CLIP_FILES,sizeof payload);
+    assert(!memcmp(bytes.get(),payload,sizeof payload));
+    readAny(0,sizeof payload,all,sizeof payload-1);
+    reset();putDrop({a});put(formats[effect],&move,sizeof move);readAny(0,0);
+    reset();putDrop({a});put(reg(L"FileContents"),&one,sizeof one);readAny(0,0);
+    reset();putDrop({a});put(reg(L"FileGroupDescriptorW"),&one,sizeof one);readAny(0,0);
+    reset();putDrop({a});put(reg(L"CanUploadToCloudClipboard"),&move,sizeof move);readAny(0,0);
+    reset();putDrop({sandbox+L"\\WeType\\item.png"});readAny(0,0);
+    reset();putDrop({sandbox+L"\\LogiOptionsPlus\\item.png"});readAny(0,0);
+    reset();putDrop({a,a});readAny(0,SIZE_MAX);
+    reset();putDrop(std::vector<wstring>(33,b));readAny(0,SIZE_MAX);
+    reset();putDrop({sandbox});readAny(0,SIZE_MAX);
+    reset();putDrop({a+L":secret"});readAny(0,SIZE_MAX);
+    reset();putDrop({sandbox+L"\\..\\x.txt"});readAny(0,SIZE_MAX);
+    // Validate path syntax in memory, without resolving any network target.
+    assert(!localPath(L"\\\\server\\share\\report.txt") && !localPath(L"\\\\?\\GLOBALROOT\\Device"));
+    auto link=sandbox+L"\\hard.txt";
+    assert(CreateHardLinkW(link.c_str(),a.c_str(),nullptr));
+    reset();putDrop({link});readAny(0,SIZE_MAX);
+    assert(DeleteFileW(link.c_str()));
+    reset();
+    for(auto invalid:{L"CON",L"prn.dat",L"con .txt",L".",L"..",L"COM1.bin",L"NUL",L"LPT\u00b9.out",
+                      L"a.webloc",L"a.inetloc",L"a.desktop",L"tmp.lnk",L"App.url",L"evil.scf",
+                      L"..\\a",L"a.",L"b ",L"zero:ads",L"b\n",L"a/b"})
+        assert(!filename(invalid));
+    const BYTE duplicate[]={0,0,0,2,0,1,0,0,0,0,'a',0,1,0,0,0,0,'A'};
+    assert(!ImageClip_WriteAny(sequence,MI_CLIP_FILES,duplicate,sizeof duplicate));
+    for(size_t n=0;n<sizeof payload;n++)assert(!ImageClip_WriteAny(sequence,MI_CLIP_FILES,payload,n));
+    auto extra=std::vector<BYTE>(payload,payload+sizeof payload);extra.push_back(1);
+    assert(!ImageClip_WriteAny(sequence,MI_CLIP_FILES,extra.data(),extra.size()));
+    assert(!exists(sandbox+L"\\MonitorInput"));
+    auto publish=[&] { return ImageClip_WriteAny(sequence,MI_CLIP_FILES,payload,sizeof payload); };
+    const auto root=sandbox+L"\\MonitorInput\\Clipboard";
+    auto noBatches=[&] {
+        WIN32_FIND_DATAW data;
+        assert(FindFirstFileW((root+L"\\MI-*").c_str(),&data)==INVALID_HANDLE_VALUE &&
+               GetLastError()==ERROR_FILE_NOT_FOUND);
+    };
+    denyAtCommit=true;
+    assert(!publish());denyAtCommit=false;
+    noBatches();
+    raceOpen=true;assert(!publish());raceOpen=false;
+    noBatches();
+    failPublish=formats[cloud];assert(!publish() && content.empty());failPublish=0;
+    noBatches();
+    assert(publish());
+    assert(firstPublished==CF_HDROP && content.count(formats[effect]) &&
+           content.count(formats[marker]) && content.count(formats[cloud]));
+    before=fake::gets;
+    readAny(0,0);assert(fake::gets==before);
+    std::vector<wstring> paths;
+    auto handle=content.at(CF_HDROP);
+    assert(dropPaths(static_cast<const BYTE *>(GlobalLock(handle)),GlobalSize(handle),paths));
+    GlobalUnlock(handle);
+    assert(paths.size()==2 && paths[0].find(root+L"\\MI-{")==0);
+    const auto folder=paths.front().substr(0,paths.front().rfind(L'\\'));
+    {
+        Handle zone,body,emptyFile;
+        char tag[64]={},text[8]={};
+        constexpr char expected[]="[ZoneTransfer]\r\nZoneId=3\r\n";
+        assert(zone.open(paths[0]+L":Zone.Identifier",GENERIC_READ,FILE_SHARE_READ) &&
+               zone.read(tag,sizeof expected-1) && !strcmp(tag,expected));
+        assert(body.open(paths[0],GENERIC_READ,FILE_SHARE_READ) && body.read(text,7) && !memcmp(text,payload+20,7));
+        assert(emptyFile.open(paths[1],GENERIC_READ,FILE_SHARE_READ) && GetFileSize(emptyFile.h,nullptr)==0);
+    }
+    reset();putDrop(paths);readAny(0,0);reset();
+    cleanExpired(root,timestamp()+day/2);
+    assert(exists(paths[0]) && exists(paths[1]));
+    auto other=folder+L"\\keep.txt";
+    synthetic(other,"keep");
+    {
+        Handle edit;
+        assert(edit.open(paths[1],GENERIC_WRITE,0) && edit.write("edit",4));
+    }
+    cleanExpired(root,timestamp()+day+1000);
+    assert(!exists(paths[0]) && exists(paths[1]) && exists(other));
+    assert(DeleteFileW(paths[1].c_str()) && DeleteFileW(other.c_str()));
+    cleanExpired(root,timestamp()+day+1000);
+    noBatches();
+    assert(RemoveDirectoryW(root.c_str()) && RemoveDirectoryW((sandbox+L"\\MonitorInput").c_str()));
+    assert(DeleteFileW(a.c_str()) && DeleteFileW(b.c_str()) && RemoveDirectoryW(sandbox.c_str()));
 }
 int main() {
     using namespace fake;
@@ -187,6 +395,7 @@ int main() {
     reset();png.get()[16]=0x7f;put(reg(L"PNG"),png.get(),n);
     readPNG(false,1024,&over);assert(over==1025);
     assert(!ImageClip_Write(sequence,png.get(),n) && empties==2);
+    reset();testText();testFiles();
     reset();ImageClip_Close();assert(!listening && !opened && !checkReplacement);
-    puts("Synthetic PNG/DIB alpha, clipboard privacy, commit races and limits passed.");
+    puts("Synthetic PNG, DIB, text and files, privacy, commit races, cache cleanup and limits passed.");
 }
