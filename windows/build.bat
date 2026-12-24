@@ -26,6 +26,8 @@ if errorlevel 1 goto fail
 gcc -O2 -c renamebox.c -o renamebox.o
 gcc -O2 -c update.c    -o update.o
 if errorlevel 1 goto fail
+g++ -O2 -c cliphud.cpp -o cliphud.o
+if errorlevel 1 goto fail
 g++ -O2 -c imageclip.cpp -o imageclip.o
 if errorlevel 1 goto fail
 g++ -O2 -c popup.cpp -o popup.o
@@ -35,11 +37,11 @@ if errorlevel 1 goto fail
 
 echo [3/3] 链接...
 g++ -static -O2 -s -mwindows -o MonitorInput.exe ^
-    monocypher.o pair.o wire.o clipboard.o imageclip.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res ^
+    monocypher.o pair.o wire.o clipboard.o imageclip.o cliphud.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res ^
     -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -liphlpapi -luxtheme -lwinhttp -lbcrypt -lwindowscodecs -lole32 -luuid
 if errorlevel 1 goto fail
 
-del /q monocypher.o pair.o wire.o clipboard.o imageclip.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res 2>nul
+del /q monocypher.o pair.o wire.o clipboard.o imageclip.o cliphud.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res 2>nul
 echo.
 echo 编译完成: MonitorInput.exe
 pause

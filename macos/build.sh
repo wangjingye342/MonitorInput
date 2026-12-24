@@ -34,11 +34,12 @@ swiftc -O -import-objc-header ../shared/wire.h "$obj"/*.o \
     Sources/DisplayMemory.swift \
     Sources/ImageClipboard.swift \
     Sources/ClipboardItems.swift \
+    Sources/ClipboardHUD.swift \
     Sources/Glass.swift \
     Sources/main.swift \
     Sources/Settings.swift \
     Sources/Update.swift \
-    -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics
+    -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz
 
 # 本地临时签名，避免 Gatekeeper 直接拒绝运行
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true

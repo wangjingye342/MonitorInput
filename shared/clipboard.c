@@ -8,6 +8,7 @@
 #include <bcrypt.h>
 #else
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -169,6 +170,52 @@ void mi_clip_changed(uint64_t sequence) {
     release();
 }
 
+// Each accepted transfer gets one token on this machine. The two workers
+// can race, so native dispatchers also discard older tokens on the UI thread.
+typedef struct {
+    uint64_t epoch,token;
+    int kind;
+} Activity;
+static MIClipActivity observer;
+static uint64_t last_activity;
+void mi_clip_observe(MIClipActivity callback) {
+    acquire();
+    observer=callback;
+    release();
+}
+uint64_t mi_clip_last_activity(void) {
+    acquire();
+    uint64_t token=last_activity;
+    release();
+    return token;
+}
+static void activity(Activity *a,int phase,int percent,int result) {
+    acquire();
+    MIClipActivity fn=NULL;
+    if (observer && a->epoch==active.epoch && active.sequence &&
+        (a->kind==MI_CLIP_IMAGE || a->kind==MI_CLIP_FILES || a->kind==MI_CLIP_TEXT) &&
+        (active.enabled&a->kind)) {
+        if (!a->token && phase!=MI_CLIP_HIDE) a->token=++last_activity;
+        if (a->token && a->token==last_activity) fn=observer;
+    }
+    release();
+    if (fn) fn(a->token,phase,a->kind,percent,result);
+}
+// The adapter calls this synchronously on the sender, never from the UI.
+// There is exactly one sender. No other worker touches this read context.
+static Activity *preparing;
+static uint64_t preparing_sequence;
+void mi_clip_preparing(uint64_t expected,int kind) {
+    if (!preparing || expected!=preparing_sequence || preparing->token) return;
+    preparing->kind=kind;
+    activity(preparing,MI_CLIP_PREPARING,-1,0);
+}
+static void no_delay(Socket sock) {
+    // The short authentication tag precedes the payload. Sending it must
+    // not make the first bytes wait for a delayed TCP acknowledgement.
+    int one=1;
+    setsockopt(sock,IPPROTO_TCP,TCP_NODELAY,(const char *)&one,sizeof one);
+}
 static int ready(Socket sock,int writing,uint64_t deadline,const Config *c) {
     while (valid(c)) {
         uint64_t now=millis();
@@ -186,7 +233,11 @@ static int ready(Socket sock,int writing,uint64_t deadline,const Config *c) {
     }
     return 0;
 }
-static int transfer(Socket sock,int sending,uint8_t *p,size_t length,uint64_t deadline,const Config *c) {
+static int transfer_bytes(Socket sock,int sending,uint8_t *p,size_t length,uint64_t deadline,
+                          const Config *c,Activity *a) {
+    size_t total=length;
+    uint64_t next=millis()+40;
+    int previous=0;
     while (length && ready(sock,sending,deadline,c)) {
         int size=length>65536 ? 65536 : (int)length;
         int n=sending ? send(sock,(const char *)p,size,0) : recv(sock,(char *)p,size,0);
@@ -194,8 +245,19 @@ static int transfer(Socket sock,int sending,uint8_t *p,size_t length,uint64_t de
         if (n<=0) return 0;
         p+=n;
         length-=n;
+        if (a && length && millis()>=next) {
+            int percent=(int)((total-length)*100ULL/total);
+            if (percent>previous) {
+                activity(a,sending ? MI_CLIP_SENDING : MI_CLIP_RECEIVING,percent,0);
+                previous=percent;
+            }
+            next=millis()+40;
+        }
     }
     return length==0;
+}
+static int transfer(Socket sock,int sending,uint8_t *p,size_t length,uint64_t deadline,const Config *c) {
+    return transfer_bytes(sock,sending,p,length,deadline,c,NULL);
 }
 static int dial(Socket sock,const Config *c) {
     if (connect(sock,(const struct sockaddr *)&c->peer,sizeof c->peer)==0) return 1;
@@ -295,7 +357,9 @@ static int verify_prefix(const Config *c,const uint8_t *wire,int end) {
     crypto_blake2b_keyed(proof,16,c->auth,32,wire,end);
     return !crypto_verify16(wire+end,proof);
 }
-static int upload(Socket sock,const Config *c,uint64_t seq,int kind,uint8_t *payload,size_t n) {
+static int upload(Socket sock,const Config *c,uint64_t seq,int kind,uint8_t *payload,size_t n,Activity *a) {
+    activity(a,MI_CLIP_SENDING,-1,0);
+    no_delay(sock);
     uint8_t wire[TOTAL]="MIC1",tag[16];
     if (kind==MI_CLIP_TEXT) wire[2]='T';
     if (kind==MI_CLIP_FILES) wire[2]='F';
@@ -313,8 +377,10 @@ static int upload(Socket sock,const Config *c,uint64_t seq,int kind,uint8_t *pay
     crypto_aead_lock(payload,tag,c->data,wire+REQUEST,wire,RESPONSE,payload,n);
     if (!valid(c) || c->sequence()!=seq) return MI_CLIP_SKIPPED;
     end=millis()+25000;
-    if (!transfer(sock,1,tag,16,end,c) || !transfer(sock,1,payload,n,end,c) ||
-        !transfer(sock,0,wire+RESPONSE,TOTAL-RESPONSE,millis()+8000,c) ||
+    activity(a,MI_CLIP_SENDING,0,0);
+    if (!transfer(sock,1,tag,16,end,c) || !transfer_bytes(sock,1,payload,n,end,c,a)) return MI_CLIP_UNREACHABLE;
+    activity(a,MI_CLIP_WAITING,-1,0);
+    if (!transfer(sock,0,wire+RESPONSE,TOTAL-RESPONSE,millis()+8000,c) ||
         !verify_prefix(c,wire,RESULT)) return MI_CLIP_UNREACHABLE;
     return wire[RESULT-1]==APPLIED ? result_for(kind,1) : MI_CLIP_SKIPPED;
 }
@@ -354,7 +420,7 @@ static int repair(const Config *c,uint64_t previous,uint64_t current,
            c->replacement(previous,current) && publish(c,current,MI_CLIP_IMAGE,payload,n);
 }
 static void watch_paste(Socket server,const Config *c,uint64_t previous,
-                        const uint8_t *payload,size_t n,const uint8_t digest[16]) {
+                        const uint8_t *payload,size_t n,const uint8_t digest[16],Activity *a) {
     uint64_t deadline=millis()+3000;
     while (valid(c) && millis()<deadline) {
         if (ready(server,0,millis()+70,c) || !valid(c)) return;
@@ -363,16 +429,21 @@ static void watch_paste(Socket server,const Config *c,uint64_t previous,
         if (repair(c,previous,current,payload,n)) {
             suppress_echo(c,MI_CLIP_IMAGE,digest);
             report(c,MI_CLIP_RECOVERED);
+            activity(a,MI_CLIP_DONE,-1,MI_CLIP_RECOVERED);
         } else {
             acquire();
             if (active.epoch==c->epoch && status==MI_CLIP_RECEIVED) status=MI_CLIP_REPLACED;
             release();
+            // Another local copy is normal. Retire "ready to paste" without
+            // raising an error toast for an intentional change.
+            activity(a,MI_CLIP_HIDE,-1,0);
         }
         return;
     }
 }
 
 static void receive_item(Socket server,Socket sock,const Config *c) {
+    no_delay(sock);
     uint8_t wire[TOTAL],tag[16];
     uint64_t expected=c->sequence(),started=millis(),end=started+4000;
     if (!transfer(sock,0,wire,REQUEST,end,c) ||
@@ -387,12 +458,19 @@ static void receive_item(Socket server,Socket sock,const Config *c) {
     wire[ANSWER-1]=!accepted ? NOT_ENABLED : n>item_limit(c,kind) ? OVER_LIMIT : ACCEPT_ITEM;
     sign_prefix(c,wire,ANSWER);
     if (!transfer(sock,1,wire+REQUEST,RESPONSE-REQUEST,end,c) || !accepted) return;
-    if (n>item_limit(c,kind)) { report(c,MI_CLIP_LIMIT); return; }
+    Activity a={c->epoch,0,kind};
+    if (n>item_limit(c,kind)) {
+        report(c,MI_CLIP_LIMIT);
+        activity(&a,MI_CLIP_DONE,-1,MI_CLIP_LIMIT);
+        return;
+    }
     uint8_t *payload=malloc(n);
     if (!payload) return;
+    activity(&a,MI_CLIP_RECEIVING,0,0);
     end=millis()+25000;
-    if (transfer(sock,0,tag,16,end,c) && transfer(sock,0,payload,n,end,c) &&
+    if (transfer(sock,0,tag,16,end,c) && transfer_bytes(sock,0,payload,n,end,c,&a) &&
         !crypto_aead_unlock(payload,tag,c->data,wire+REQUEST,wire,RESPONSE,payload,n)) {
+        activity(&a,MI_CLIP_APPLYING,-1,0);
         int ok=0,repaired=0;
         uint64_t written=0;
         uint8_t digest[16];
@@ -411,12 +489,16 @@ static void receive_item(Socket server,Socket sock,const Config *c) {
                 suppress_echo(c,kind,digest);
             }
         }
-        report(c,repaired ? MI_CLIP_RECOVERED : ok ? result_for(kind,0) : MI_CLIP_SKIPPED);
+        int result=repaired ? MI_CLIP_RECOVERED : ok ? result_for(kind,0) : MI_CLIP_SKIPPED;
+        report(c,result);
+        activity(&a,MI_CLIP_DONE,-1,result);
         wire[RESULT-1]=ok ? APPLIED : SKIPPED;
         sign_prefix(c,wire,RESULT);
         transfer(sock,1,wire+RESPONSE,TOTAL-RESPONSE,millis()+2000,c);
         if (ok && !repaired && watching)
-            watch_paste(server,c,written,payload,n,digest);
+            watch_paste(server,c,written,payload,n,digest,&a);
+    } else {
+        activity(&a,MI_CLIP_DONE,-1,MI_CLIP_UNREACHABLE);
     }
     crypto_wipe(payload,n);
     free(payload);
@@ -432,32 +514,48 @@ static WORKER sender(void *unused) {
         has_work=0;
         release();
         size_t n=0;
-        int kind=0;
+        int kind=0,result=0;
+        Activity a={c.epoch,0,0};
+        preparing=&a;
+        preparing_sequence=seq;
         uint8_t *payload=c.readAny(seq,c.limit,c.enabled,&kind,&n);
+        preparing=NULL;
+        a.kind=kind ? kind : a.kind;
         if (n==SIZE_MAX) {
-            report(&c,MI_CLIP_UNSUPPORTED);
+            result=MI_CLIP_UNSUPPORTED;
         } else if (n>item_limit(&c,kind)) {
-            report(&c,MI_CLIP_LIMIT);
+            result=MI_CLIP_LIMIT;
         } else if (payload && (c.enabled&kind) && valid_item(kind,payload,n) && valid(&c) && c.sequence()==seq) {
-            uint8_t digest[16];
-            crypto_blake2b_keyed(digest,16,c.auth,32,payload,n);
+            // Avoid hashing large outgoing screenshots unless there is a
+            // recent receipt of the same kind that could actually echo.
             acquire();
-            int echo=0;
-            uint64_t now=millis();
-            for (size_t i=0;i<sizeof received/sizeof *received;i++)
-                if (received[i].kind==kind && now<received[i].until &&
-                    !crypto_verify16(received[i].digest,digest)) echo=1;
+            Echo snapshot[sizeof received/sizeof *received];
+            memcpy(snapshot,received,sizeof snapshot);
             release();
+            int echo=0,hashed=0;
+            uint8_t digest[16];
+            uint64_t now=millis();
+            for (size_t i=0;i<sizeof snapshot/sizeof *snapshot;i++) {
+                if (snapshot[i].kind!=kind || now>=snapshot[i].until) continue;
+                if (!hashed) {
+                    crypto_blake2b_keyed(digest,16,c.auth,32,payload,n);
+                    hashed=1;
+                }
+                if (!crypto_verify16(snapshot[i].digest,digest)) { echo=1; break; }
+            }
             if (!echo) {
                 Socket sock=socket(AF_INET,SOCK_STREAM,0);
-                int result=MI_CLIP_UNREACHABLE;
+                result=MI_CLIP_UNREACHABLE;
                 if (sock!=BAD_SOCKET) {
-                    result=upload(sock,&c,seq,kind,payload,n);
+                    result=upload(sock,&c,seq,kind,payload,n,&a);
                     close_socket(sock);
                 }
-                report(&c,result);
             }
         }
+        if (result) {
+            report(&c,result);
+            activity(&a,MI_CLIP_DONE,-1,result);
+        } else if (a.token) activity(&a,MI_CLIP_HIDE,-1,0);
         if (payload) {
             if (n<=c.limit) crypto_wipe(payload,n);
             free(payload);

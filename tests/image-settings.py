@@ -62,6 +62,7 @@ unsigned char *ImageClip_ReadAny(uint64_t s,size_t m,int e,int *kind,size_t *n){
 int ImageClip_WriteAny(uint64_t s,int kind,const unsigned char *p,size_t n){assert(0);return 0;}
 int mi_clip_status(void){return enabled ? MI_CLIP_READY : MI_CLIP_OFF;}
 void mi_clip_disable(void){enabled=0;}
+void ClipHud_Reset(void){assert(!enabled);}
 void mi_clip_changed(uint64_t s){assert(enabled && s==sequence);changed++;}
 void mi_clip_configure_content(const char *code,const char *peer,int port,int mb,int mask,
                                MIClipSequence seq,MIClipReadAny read,MIClipWriteAny write){

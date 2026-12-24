@@ -1,0 +1,298 @@
+// Clipboard activity only. No clipboard contents, path names or focus changes.
+#define _WIN32_WINNT 0x0A00
+#define NOMINMAX
+#include "cliphud.h"
+#include "glass.h"
+#include "../shared/clipboard.h"
+#include <algorithm>
+#include <cwchar>
+
+namespace {
+using namespace Glass;
+using namespace Gdiplus;
+using Tick=ULONGLONG;
+struct Event {
+    uint64_t token;
+    int phase,kind,percent,result;
+    Tick started,updated;
+    bool done() const { return phase==MI_CLIP_DONE; }
+    bool success() const {
+        switch(result) {
+        case MI_CLIP_SENT: case MI_CLIP_RECEIVED: case MI_CLIP_RECOVERED:
+        case MI_CLIP_SENT_TEXT: case MI_CLIP_RECEIVED_TEXT:
+        case MI_CLIP_SENT_FILES: case MI_CLIP_RECEIVED_FILES:return true;
+        default:return false;
+        }
+    }
+    bool silent() const {
+        return phase==MI_CLIP_HIDE ||
+               (kind==MI_CLIP_TEXT && done() && success() && updated-started<350);
+    }
+    Tick due() const { return done()?updated:started+(kind==MI_CLIP_TEXT?350:50); }
+    Tick expires() const { return updated+(done()?(success()?1050:2100):45000); }
+    bool measured() const {
+        return (phase==MI_CLIP_SENDING || phase==MI_CLIP_RECEIVING) && percent>=0 && percent<=100;
+    }
+};
+
+// Coalesce progress while the UI thread is busy. Post a wakeup only, never
+// a pointer in a window message. All window and GDI+ calls stay on the UI thread.
+struct Mailbox {
+    uint64_t discarded;
+    Event latest;
+    bool posted;
+    bool accept(Event event) {
+        if(event.token<=discarded || event.token<latest.token)return false;
+        if(event.phase==MI_CLIP_HIDE && event.token!=latest.token)return false;
+        if(event.token==latest.token) {
+            if(latest.phase==MI_CLIP_HIDE ||
+               (latest.done() && !event.done() && event.phase!=MI_CLIP_HIDE))return false;
+            event.started=latest.started;
+        }
+        latest=event;
+        return true;
+    }
+};
+Mailbox messages{};
+SRWLOCK guard=SRWLOCK_INIT;
+HWND owner;
+void activity(uint64_t token,int phase,int kind,int percent,int result) {
+    const Tick now=GetTickCount64();
+    AcquireSRWLockExclusive(&guard);
+    if(owner && messages.accept({token,phase,kind,percent,result,now,now}) && !messages.posted)
+        messages.posted=PostMessageW(owner,WM_CLIPHUD,0,0)!=FALSE;
+    ReleaseSRWLockExclusive(&guard);
+}
+
+const WCHAR *label(const Event &e) {
+    const bool text=e.kind==MI_CLIP_TEXT,files=e.kind==MI_CLIP_FILES;
+    switch(e.phase) {
+    case MI_CLIP_PREPARING:return files?L"正在处理文件":text?L"正在处理文本":L"正在处理图片";
+    case MI_CLIP_SENDING:return files?L"正在发送文件":text?L"正在发送文本":L"正在发送图片";
+    case MI_CLIP_RECEIVING:return files?L"正在接收文件":text?L"正在接收文本":L"正在接收图片";
+    case MI_CLIP_APPLYING:return L"正在写入剪贴板";
+    case MI_CLIP_WAITING:return L"等待对端接收";
+    }
+    switch(e.result) {
+    case MI_CLIP_SENT: case MI_CLIP_SENT_TEXT: case MI_CLIP_SENT_FILES:
+        return files?L"文件已送达":text?L"文本已送达":L"图片已送达";
+    case MI_CLIP_RECEIVED: case MI_CLIP_RECEIVED_TEXT: case MI_CLIP_RECEIVED_FILES:
+        return files?L"文件可粘贴":text?L"文本可粘贴":L"图片可粘贴";
+    case MI_CLIP_RECOVERED:return L"已恢复为可粘贴的图片";
+    case MI_CLIP_REPLACED:return L"接收后剪贴板已被替换";
+    case MI_CLIP_LIMIT:return L"超出大小上限";
+    case MI_CLIP_UNREACHABLE:return L"请检查对端的同步设置";
+    case MI_CLIP_UNSUPPORTED:return L"不支持此内容";
+    case MI_CLIP_DECLINED:return L"对端未开启此类型";
+    case MI_CLIP_PORT:return L"同步端口不可用";
+    case MI_CLIP_SKIPPED:return L"已跳过本次同步";
+    default:return L"同步未完成";
+    }
+}
+
+constexpr float height=38,margin=12;
+float width(const Event &e) {
+    // All localized titles use full-width glyphs. Reserve the whole number
+    // field, keeping the ring and the title still as percentages advance.
+    return std::max(150.f,58.f+13.f*wcslen(label(e))+(e.measured()?44.f:0.f));
+}
+
+void paint(Graphics &g,const Event &e,float spin) {
+    const float w=width(e),cy=height/2;
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    for(int i=9;i>0;i--)
+        flat(g,RectF(-i*.9f,3-i*.75f,w+i*1.8f,height+i*1.5f),cy+i*.75f,
+             rgb(0x0b1019,(BYTE)(10-i)));
+    flat(g,RectF(.5f,.5f,w-1,height-1),cy,rgb(0x202329,243),rgb(0xffffff,40));
+
+    const float textWidth=wcslen(label(e))*13.f;
+    const float cx=(w-(25+textWidth+(e.measured()?44:0)))/2+8;
+    const Color color=rgb(!e.done()?0x65b2ff:e.success()?0x5fde9c:0xffc05e);
+    Pen line(color,1.7f);
+    line.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+    line.SetLineJoin(LineJoinRound);
+    RectF circle(cx-7.4f,cy-7.4f,14.8f,14.8f);
+    if(!e.done()) {
+        Pen rail(rgb(0x65b2ff,65),1.7f);
+        g.DrawEllipse(&rail,circle);
+        if(e.percent!=0)
+            g.DrawArc(&line,circle,e.measured()?-90.f:spin,e.measured()?e.percent*3.6f:102.f);
+    } else {
+        g.DrawEllipse(&line,circle);
+        if(e.success()) {
+            PointF path[]={{cx-3.3f,cy},{cx-.85f,cy+2.5f},{cx+3.5f,cy-2.3f}};
+            g.DrawLines(&line,path,3);
+        } else {
+            g.DrawLine(&line,cx,cy-3.5f,cx,cy+.6f);
+            SolidBrush dot(color);
+            g.FillEllipse(&dot,cx-1,cy+2.25f,2.f,2.f);
+        }
+    }
+    Font font(L"Microsoft YaHei UI",13.f,FontStyleRegular,UnitPixel);
+    StringFormat fmt(StringFormat::GenericTypographic());
+    fmt.SetFormatFlags(StringFormatFlagsNoWrap|StringFormatFlagsNoClip|StringFormatFlagsNoFitBlackBox);
+    fmt.SetAlignment(StringAlignmentCenter);
+    fmt.SetLineAlignment(StringAlignmentCenter);
+    SolidBrush ink(rgb(0xffffff));
+    g.DrawString(label(e),-1,&font,PointF(cx+17+textWidth/2,cy),&fmt,&ink);
+    if(e.measured()) {
+        WCHAR number[8];
+        swprintf(number,8,L"%d%%",e.percent);
+        Font digits(L"Segoe UI",13.f,FontStyleBold,UnitPixel);
+        fmt.SetAlignment(StringAlignmentFar);
+        g.DrawString(number,-1,&digits,PointF(cx+textWidth+61,cy),&fmt,&ink);
+    }
+}
+
+HWND pill;
+HMONITOR (*chooseMonitor)(void);
+ULONG_PTR gdi;
+Event current{};
+RECT work;
+float scale;
+Tick appeared;
+bool animate;
+
+POINT location(RECT area,SIZE size,int lift) {
+    return {area.left+(area.right-area.left-size.cx)/2,
+            area.bottom-(area.bottom-area.top)/10-size.cy+lift};
+}
+
+bool render(Tick now,float opacity) {
+    SIZE size={(LONG)ceilf((width(current)+2*margin)*scale),(LONG)ceilf((height+2*margin)*scale)};
+    BITMAPINFO info={};
+    info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth=size.cx;info.bmiHeader.biHeight=-size.cy;
+    info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
+    void *bits=nullptr;
+    HBITMAP bitmap=CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+    if(!bitmap)return false;
+    {
+        Bitmap canvas(size.cx,size.cy,size.cx*4,PixelFormat32bppPARGB,(BYTE*)bits);
+        Graphics g(&canvas);
+        g.Clear(Color(0,0,0,0));
+        g.ScaleTransform(scale,scale);
+        g.TranslateTransform(margin,margin);
+        paint(g,current,animate?(now-current.started)%900*.4f-90.f:-90.f);
+    }
+    HDC mem=CreateCompatibleDC(nullptr);
+    HGDIOBJ old=SelectObject(mem,bitmap);
+    POINT src={},pos=location(work,size,(int)roundf((margin+6*(1-opacity))*scale));
+    BLENDFUNCTION blend={AC_SRC_OVER,0,(BYTE)(opacity*255),AC_SRC_ALPHA};
+    BOOL ok=UpdateLayeredWindow(pill,nullptr,&pos,&size,mem,&src,0,&blend,ULW_ALPHA);
+    SelectObject(mem,old);DeleteDC(mem);DeleteObject(bitmap);
+    return ok!=FALSE;
+}
+
+void hide() {
+    if(pill) {
+        KillTimer(pill,1);
+        ShowWindow(pill,SW_HIDE);
+    }
+    appeared=0;
+}
+
+void frame() {
+    Tick now=GetTickCount64(),end=current.expires();
+    if(!current.token || current.silent() || now>=end){hide();return;}
+    if(now<current.due()) {
+        hide();
+        SetTimer(pill,1,(UINT)(current.due()-now),nullptr);
+        return;
+    }
+    if(!appeared)appeared=now;
+    float opacity=animate?std::min(1.f,std::min((now-appeared)/115.f,(end-now)/155.f)):1.f;
+    opacity=1-(1-opacity)*(1-opacity);
+    if(!render(now,opacity)){hide();return;}
+    if(!IsWindowVisible(pill))ShowWindow(pill,SW_SHOWNOACTIVATE);
+    UINT delay=(UINT)(end-now);
+    if(animate) {
+        if(opacity<1 || delay<=155)delay=16;
+        else if(!current.done() && !current.measured())delay=30;
+        else delay-=155;
+    }
+    if(!SetTimer(pill,1,delay,nullptr))hide();
+}
+
+LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    switch(msg) {
+    case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
+    case WM_NCHITTEST:return HTTRANSPARENT;
+    case WM_TIMER:if(wp==1 && hwnd==pill)frame();return 0;
+    case WM_DISPLAYCHANGE:hide();return 0;
+    }
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+
+bool place() {
+    MONITORINFO mi={};
+    mi.cbSize=sizeof mi;
+    if(!GetMonitorInfoW(chooseMonitor(),&mi) &&
+       !GetMonitorInfoW(MonitorFromPoint(POINT{},MONITOR_DEFAULTTOPRIMARY),&mi))return false;
+    if(!gdi) {
+        GdiplusStartupInput input;
+        if(GdiplusStartup(&gdi,&input,nullptr)!=Ok)return false;
+        WNDCLASSW wc={};
+        wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);
+        wc.lpszClassName=L"MonitorInputClipboardHud";
+        RegisterClassW(&wc);
+    }
+    if(!EqualRect(&work,&mi.rcWork))hide();
+    work=mi.rcWork;
+    if(!pill) {
+        DWORD ex=WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_TRANSPARENT;
+        pill=CreateWindowExW(ex,L"MonitorInputClipboardHud",L"",WS_POPUP,work.left,work.top,1,1,
+                             owner,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if(!pill)return false;
+    }
+    if(!appeared)SetWindowPos(pill,HWND_TOPMOST,work.left,work.top,1,1,SWP_NOACTIVATE);
+    scale=GetDpiForWindow(pill)/96.f;
+    if(scale<=0)scale=1.f;
+    animate=motion();
+    return true;
+}
+}
+
+void ClipHud_Init(HWND window,HMONITOR (*monitor)(void)) {
+    owner=window;
+    chooseMonitor=monitor;
+    mi_clip_observe(activity);
+}
+
+void ClipHud_Dispatch() {
+    AcquireSRWLockExclusive(&guard);
+    bool ready=messages.posted;
+    Event next=messages.latest;
+    messages.posted=false;
+    ReleaseSRWLockExclusive(&guard);
+    if(!ready)return;
+    bool fresh=current.token!=next.token;
+    current=next;
+    if(current.silent()){hide();return;}
+    if((fresh || !pill || !appeared) && !place()){hide();return;}
+    frame();
+}
+
+void ClipHud_Reset() {
+    uint64_t watermark=mi_clip_last_activity();
+    AcquireSRWLockExclusive(&guard);
+    messages={};
+    messages.discarded=watermark;
+    ReleaseSRWLockExclusive(&guard);
+    current={};
+    hide();
+}
+
+void ClipHud_Shutdown() {
+    mi_clip_observe(nullptr);
+    AcquireSRWLockExclusive(&guard);
+    owner=nullptr;
+    ReleaseSRWLockExclusive(&guard);
+    ClipHud_Reset();
+    if(pill && IsWindow(pill))DestroyWindow(pill);
+    pill=nullptr;
+    if(gdi)GdiplusShutdown(gdi);
+    gdi=0;
+}

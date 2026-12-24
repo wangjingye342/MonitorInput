@@ -17,6 +17,16 @@ void mi_clip_configure_content(const char *code,const char *ip,int port,int limi
 // image as a file list, either during transfer or shortly after a paste.
 typedef int (*MIClipReplacement)(uint64_t previous,uint64_t current);
 void mi_clip_watch_replacement(MIClipReplacement check);
+// Progress contains no clipboard bytes, filenames or addresses. The observer
+// runs on a worker thread. Dispatch UI work asynchronously and ignore late
+// updates for older tokens. Only DONE carries a result from mi_clip_status.
+enum { MI_CLIP_PREPARING=1, MI_CLIP_SENDING, MI_CLIP_RECEIVING, MI_CLIP_APPLYING,
+       MI_CLIP_WAITING, MI_CLIP_DONE, MI_CLIP_HIDE };
+typedef void (*MIClipActivity)(uint64_t token,int phase,int kind,int percent,int result);
+void mi_clip_observe(MIClipActivity callback);
+uint64_t mi_clip_last_activity(void);
+// A read adapter calls this once it has classified an eligible item.
+void mi_clip_preparing(uint64_t expected,int kind);
 void mi_clip_disable(void);
 void mi_clip_changed(uint64_t sequence);
 // Check at commit time, including on the main thread after dispatch.

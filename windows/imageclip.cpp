@@ -10,6 +10,7 @@
 #include "clipconflict.h"
 #endif
 #include "../shared/clipboard.h"
+#include "../shared/clip_png.h"
 #include <wincodec.h>
 #include <array>
 #include <atomic>
@@ -40,7 +41,9 @@ using Bytes=std::unique_ptr<BYTE,Free>;
 struct Image {
     UINT w=0,h=0;
     Bytes pixels;
-    UINT stride() const { return w*4; }
+    // WIC decodes to BGRA. An opaque DIB can stay packed as 24-bit BGR.
+    UINT channels=4;
+    UINT stride() const { return w*channels; }
     UINT size() const { return stride()*h; }
 };
 bool validSize(UINT w,UINT h) {
@@ -201,15 +204,28 @@ Bytes encodePNG(const Image &image,size_t limit,size_t &length) {
     Com<IStream> stream;
     Com<IWICBitmapEncoder> encoder;
     Com<IWICBitmapFrameEncode> frame;
-    WICPixelFormatGUID format=GUID_WICPixelFormat32bppBGRA;
+    Com<IPropertyBag2> options;
+    const auto input=image.channels==3 ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA;
+    WICPixelFormatGUID format=input;
     STATSTG stat={};
     if(FAILED(CreateStreamOnHGlobal(nullptr,TRUE,&stream.p)) ||
        FAILED(CoCreateInstance(CLSID_WICPngEncoder,nullptr,CLSCTX_INPROC_SERVER,
                                IID_IWICBitmapEncoder,reinterpret_cast<void **>(&encoder.p))) ||
        FAILED(encoder->Initialize(stream.p,WICBitmapEncoderNoCache)) ||
-       FAILED(encoder->CreateNewFrame(&frame.p,nullptr)) || FAILED(frame->Initialize(nullptr)) ||
+       FAILED(encoder->CreateNewFrame(&frame.p,&options.p)))return {};
+    // WIC's adaptive filter tries five predictors for every row. Most desktop
+    // captures have long vertical runs of identical colors and UI elements.
+    if(options.p && image.channels==3) {
+        PROPBAG2 property={};
+        property.pstrName=const_cast<WCHAR *>(L"FilterOption");
+        VARIANT value={};
+        value.vt=VT_UI1;
+        value.bVal=WICPngFilterUp;
+        options->Write(1,&property,&value); // optional, otherwise WIC defaults
+    }
+    if(FAILED(frame->Initialize(options.p)) ||
        FAILED(frame->SetSize(image.w,image.h)) || FAILED(frame->SetPixelFormat(&format)) ||
-       !IsEqualGUID(format,GUID_WICPixelFormat32bppBGRA) ||
+       !IsEqualGUID(format,input) ||
        FAILED(frame->WritePixels(image.h,image.stride(),image.size(),image.pixels.get())) ||
        FAILED(frame->Commit()) || FAILED(encoder->Commit()) ||
        FAILED(stream->Stat(&stat,STATFLAG_NONAME)))return {};
@@ -220,6 +236,10 @@ Bytes encodePNG(const Image &image,size_t limit,size_t &length) {
        FAILED(stream->Read(png.get(),n,&got)) || got!=n)return {};
     length=n;
     return png;
+}
+
+void packBGR(BYTE *dst,const BYTE *bgra,UINT width) {
+    for(UINT x=0;x<width;x++,bgra+=4,dst+=3)memcpy(dst,bgra,3);
 }
 
 bool decodeDIB(const BYTE *p,size_t n,Image &out,bool &tooLarge) {
@@ -251,19 +271,25 @@ bool decodeDIB(const BYTE *p,size_t n,Image &out,bool &tooLarge) {
         memcpy(&v,p,sizeof v);
         if(v.bV5ProfileSize && v.bV5ProfileData<offset+size_t(row)*out.h)return false;
     }
+    // Opaque screenshots need no alpha channel on the wire. With BI_RGB,
+    // a zero-filled reserved channel also denotes opaque BGRX. An explicit
+    // alpha mask must retain zero alpha (including fully transparent images).
+    bool opaque=bpp==3;
+    if(bpp==4) {
+        const BYTE first=p[offset+3];
+        opaque=first==255 || (!alpha && first==0);
+        for(size_t i=offset+7,end=offset+size_t(row)*out.h;opaque && i<end;i+=4)
+            if(p[i]!=first)opaque=false;
+    }
+    out.channels=opaque ? 3 : 4;
     out.pixels.reset(static_cast<BYTE *>(malloc(out.size())));
     if(!out.pixels)return false;
     for(UINT y=0;y<out.h;y++) {
         const BYTE *src=p+offset+(h.biHeight<0?y:out.h-1-y)*row;
         BYTE *dst=out.pixels.get()+y*out.stride();
-        for(UINT x=0;x<out.w;x++,src+=bpp,dst+=4) {
-            memcpy(dst,src,3);
-            dst[3]=bpp==4?src[3]:255;
-            if(dst[3])alpha=true;
-        }
+        if(out.channels==bpp)memcpy(dst,src,out.stride());
+        else packBGR(dst,src,out.w);
     }
-    // A zero-filled reserved channel in a BI_RGB bitmap means opaque BGRX.
-    if(!alpha)for(UINT i=3;i<out.size();i+=4)out.pixels.get()[i]=255;
     return true;
 }
 
@@ -289,6 +315,7 @@ struct Block {
 };
 
 bool makeDIB(const Image &image,Block &dib,Block &v5) {
+    if(image.channels!=4)return false;
     bool transparent=false;
     for(UINT i=3;i<image.size();i+=4)if(image.pixels.get()[i]!=255) { transparent=true;break; }
     UINT row=(image.w*3+3)&~3u;
@@ -300,6 +327,7 @@ bool makeDIB(const Image &image,Block &dib,Block &v5) {
     for(UINT y=0;y<image.h;y++) {
         const BYTE *s=image.pixels.get()+y*image.stride();
         BYTE *d=classic+sizeof *h+(image.h-1-y)*row;
+        if(!transparent) { packBGR(d,s,image.w);continue; }
         for(UINT x=0;x<image.w;x++,s+=4,d+=3)
             for(UINT c=0;c<3;c++)d[c]=BYTE(255-((255-s[c])*s[3]+127)/255);
     }
@@ -384,6 +412,7 @@ unsigned char *ImageClip_ReadAny(uint64_t expected,size_t limit,int enabled,int 
         memcpy(raw.get(),data.data,n);
     }
     if(!owner.load() || expected!=ImageClip_Sequence())return nullptr;
+    mi_clip_preparing(expected,*kind);
     Bytes out;
     if(*kind==MI_CLIP_TEXT)out.reset(clipitems::readText(raw.get(),n,limit,*length));
     else if(*kind==MI_CLIP_FILES)out.reset(clipitems::readFiles(raw.get(),n,limit,*length));
@@ -397,8 +426,16 @@ unsigned char *ImageClip_ReadAny(uint64_t expected,size_t limit,int enabled,int 
             if(large)*length=limit+1;
             return nullptr;
         }
-        raw.reset();
-        out=encodePNG(image,limit,*length);
+        // WIC has verified the complete image and the chunk CRCs were
+        // checked above. Keep compressed pixels in the snapshot when safe.
+        const size_t cleaned=dib?0:mi_clip_clean_png(raw.get(),raw.get(),n);
+        if(cleaned && cleaned<=limit) {
+            *length=cleaned;
+            out=std::move(raw);
+        } else {
+            raw.reset();
+            out=encodePNG(image,limit,*length);
+        }
     }
     if(!owner.load() || expected!=ImageClip_Sequence()) { *length=0;return nullptr; }
     return out.release();
@@ -432,10 +469,17 @@ int ImageClip_WriteAny(uint64_t expected,int kind,const unsigned char *data,size
         Image image;
         bool large=false;
         if(!codec.ready() || !decodePNG(data,length,image,large))return 0;
-        size_t n=0;
-        Bytes clean=encodePNG(image,maxPNG,n);
-        if(!clean || !encoded.copy(clean.get(),n))return 0;
-        clean.reset();
+        size_t n=mi_clip_clean_png(nullptr,data,length);
+        if(n) {
+            BYTE *dest=encoded.allocate(n);
+            if(!dest)return 0;
+            size_t copied=mi_clip_clean_png(dest,data,length);
+            GlobalUnlock(encoded.mem);
+            if(copied!=n)return 0;
+        } else {
+            Bytes clean=encodePNG(image,maxPNG,n);
+            if(!clean || !encoded.copy(clean.get(),n))return 0;
+        }
         if(!makeDIB(image,dib,v5))return 0;
     } else return 0;
     Clipboard clipboard;

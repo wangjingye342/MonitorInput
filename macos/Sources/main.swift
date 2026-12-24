@@ -657,6 +657,8 @@ enum ClipboardSync {
         session = nil
         clipboard = nil
         mi_clip_disable()
+        mi_clip_observe(nil)
+        ClipboardHUD.shared.clear(through: mi_clip_last_activity())
         mi_clip_watch_replacement(nil)
     }
 
@@ -678,6 +680,13 @@ enum ClipboardSync {
             stop()
             session = active
             clipboard = ImageClipboard(.general, enabled: mask)
+            mi_clip_observe { token, phase, kind, percent, result in
+                DispatchQueue.main.async {
+                    guard ClipboardSync.session != nil else { return }
+                    ClipboardHUD.shared.update(token: token, phase: phase, kind: kind,
+                                               percent: percent, result: result)
+                }
+            }
             mi_clip_watch_replacement { previous, current in
                 DispatchQueue.main.sync {
                     ClipboardSync.activeBoard?.mayRepair(previous: previous, current: current) == true ? 1 : 0
@@ -685,12 +694,12 @@ enum ClipboardSync {
             }
             // Only poll when authorized and online. Avoid reloading link
             // settings or rebuilding the panel on each pasteboard check.
-            let timer = Timer(timeInterval: 0.20, repeats: true) { _ in
+            let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
                 guard Link.online, session?.generation == Link.generation,
                       session?.ip == Link.peerIp else { stop(); return }
                 if let next = clipboard?.poll() { mi_clip_changed(next) }
             }
-            timer.tolerance = 0.04
+            timer.tolerance = 0.005
             RunLoop.main.add(timer, forMode: .common)
             watch = timer
         }
@@ -717,9 +726,10 @@ enum ClipboardSync {
                 () -> (ImageClipboard, ClipboardKind, [ImageClipboard.Fingerprint])? in
                 guard let board = activeBoard, board.enabled == mask, let type = board.announcedKind,
                       board.sequence == expected, mask & type.rawValue != 0 else { return nil }
-                return (board, type, board.receivedFingerprints())
+                return (board, type, type == .image ? board.receivedFingerprints() : [])
             }) else { return nil }
             kind.pointee = type.rawValue
+            mi_clip_preparing(expected, type.rawValue)
             func current() -> Bool {
                 DispatchQueue.main.sync { activeBoard === source && source.sequence == expected }
             }
@@ -776,9 +786,9 @@ enum ClipboardSync {
               length <= 50 * 1024 * 1024, mi_clip_can_write() != 0 else { return 0 }
         return autoreleasepool {
             guard let (source, limit) = DispatchQueue.main.sync(execute: { () -> (ImageClipboard, Int)? in
-                guard let board = activeBoard, board.enabled & kind != 0,
-                      board.sequence == expected, length <= limitMB * 1024 * 1024 else { return nil }
-                return (board, limitMB * 1024 * 1024)
+                guard let board = activeBoard, let session, board.enabled & kind != 0,
+                      board.sequence == expected, length <= session.limit * 1024 * 1024 else { return nil }
+                return (board, session.limit * 1024 * 1024)
             }) else { return 0 }
             func authorized() -> Bool { mi_clip_can_write() != 0 }
             func publish(_ commit: () -> Bool) -> Int32 {
@@ -788,15 +798,20 @@ enum ClipboardSync {
                     return 1
                 }
             }
-            let bytes = Data(bytes: data, count: length)
             switch type {
             case .image:
+                let bytes = Data(bytes: data, count: length)
                 guard let image = ImageClipboard.incoming(bytes) else { return 0 }
                 return publish { source.commit(image, expected: expected, authorized: authorized) }
             case .text:
-                guard let text = try? ClipboardContent.text(bytes) else { return 0 }
+                guard let text = try? ClipboardContent.text(Data(bytes: data, count: length)) else { return 0 }
                 return publish { source.commitText(text, expected: expected, authorized: authorized) }
             case .files:
+                // The cache writer finishes synchronously and retains only
+                // file URLs. Borrow the transport buffer for the duration of
+                // this call, avoiding a second copy of the whole batch.
+                let bytes = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: data),
+                                 count: length, deallocator: .none)
                 let cache = ClipboardCache()
                 guard let batch = try? cache.receive(bytes, limit: limit, current: authorized) else { return 0 }
                 let result = publish { source.commitFiles(batch, expected: expected, authorized: authorized) }

@@ -17,12 +17,13 @@
 #include "hdr.h"
 #include "link.h"
 #include "imageclip.h"
+#include "cliphud.h"
 #include "../shared/wire.h"
 #include "update.h"
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "2.5.0"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "2.5.1"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -1847,6 +1848,7 @@ static void pauseClipboard(void) {
     if(!clipActive)return;
     clipActive=0;
     mi_clip_disable();
+    ClipHud_Reset();
     ImageClip_Close();
 }
 
@@ -2202,7 +2204,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.5.0");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.5.1");
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 
@@ -2628,6 +2630,23 @@ static void handleCommand(int id) {
 }
 
 // ---------------- 窗口过程 ----------------
+// Keep feedback on a visible monitor even if the cursor is on a shared
+// display whose input is currently switched away. Never wait for a DDC scan.
+static HMONITOR hudMonitor(void) {
+    POINT pt={0};
+    GetCursorPos(&pt);
+    HMONITOR preferred=MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST),fallback=NULL;
+    if(!TryEnterCriticalSection(&g_cs))return preferred;
+    BOOL remote=peerActive && Link_Online();
+    for(int i=0;i<g_monTotal;i++){
+        HMONITOR mon=g_mons[i].hmon;
+        if(!mon || g_mons[i].isHidden || (remote && sharedAt(i)))continue;
+        if(!fallback || mon==preferred)fallback=mon;
+    }
+    LeaveCriticalSection(&g_cs);
+    return fallback ? fallback : preferred;
+}
+
 static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) {
         // Explorer 重启或任务栏重建后，重新把托盘图标加回去
@@ -2642,6 +2661,9 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     switch (msg) {
+    case WM_CLIPHUD:
+        ClipHud_Dispatch();
+        return 0;
     case WM_CLIPBOARDUPDATE:
         clipChanged();
         return 0;
@@ -2859,6 +2881,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DESTROY: {
         pauseClipboard();
+        ClipHud_Shutdown();
         mi_pair_free(pairSession);pairSession=NULL;
         NOTIFYICONDATAW nid = {0};
         nid.cbSize = sizeof(nid);
@@ -3036,6 +3059,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"MonitorInputSwitcherWnd", APP_TITLE,
                              WS_POPUP, 0, 0, 0, 0, NULL, NULL, hInst, NULL);
     if (!g_hwnd) return 1;
+    ClipHud_Init(g_hwnd,hudMonitor);
 
     g_icon = buildIcon(32);
     if (!addTrayIcon()) {

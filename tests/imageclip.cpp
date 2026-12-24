@@ -92,6 +92,10 @@ static void put(UINT f,const void *bytes,size_t n) {
     GlobalUnlock(mem);content[f]=mem;sequence++;
 }
 }
+extern "C" void mi_clip_preparing(uint64_t seq,int kind) {
+    assert(!fake::opened && seq==fake::sequence);
+    assert(kind==MI_CLIP_IMAGE || kind==MI_CLIP_TEXT || kind==MI_CLIP_FILES);
+}
 extern "C" void mi_clip_watch_replacement(MIClipReplacement check) { fake::checkReplacement=check; }
 extern "C" void mi_clip_committed(uint64_t seq) { assert(!fake::opened && seq==fake::sequence); }
 extern "C" int mi_clip_can_write(void) {
@@ -398,4 +402,5 @@ int main() {
     reset();testText();testFiles();
     reset();ImageClip_Close();assert(!listening && !opened && !checkReplacement);
     puts("Synthetic PNG, DIB, text and files, privacy, commit races, cache cleanup and limits passed.");
+    return 0;
 }

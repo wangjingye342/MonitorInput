@@ -1,6 +1,9 @@
 #pragma once
 #include "pair.h"
 #include "clipboard.h"
+#ifdef __APPLE__
+#include "clip_png.h"
+#endif
 // All strings are UTF-8. Output buffers are MI_CAP bytes (21 for a new code).
 #define MI_CAP 768
 int mi_generate(char *code);

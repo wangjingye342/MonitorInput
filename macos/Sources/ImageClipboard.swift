@@ -375,6 +375,15 @@ final class ImageClipboard {
               let width = info[kCGImagePropertyPixelWidth] as? Int,
               let height = info[kCGImagePropertyPixelHeight] as? Int,
               validSize(width: width, height: height) else { return nil }
+        // Avoid a second full-size thumbnail render for ordinary screen captures.
+        // Force a full decode before allowing any compressed pixels to be reused.
+        if type as String == Kind.png.rawValue, (info[kCGImagePropertyOrientation] as? Int ?? 1) == 1,
+           let image = CGImageSourceCreateImageAtIndex(source, 0,
+               [kCGImageSourceShouldCache: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
+           image.width == width, image.height == height, image.bitsPerComponent == 8,
+           CGImageSourceGetStatusAtIndex(source, 0).rawValue == 0 {
+            return image
+        }
         // Bake orientation into a full-size bitmap and drop source metadata.
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -397,18 +406,61 @@ final class ImageClipboard {
         return result as Data
     }
 
+    // Reuse compressed pixels for a verified, non-interlaced screenshot.
+    // The shared parser excludes metadata. Keep ImageIO's canonical export for
+    // rotated images, special profiles, TIFFs and any unrecognized layout.
+    private static func cleanPNG(_ bytes: Data, image: CGImage, limit: Int) -> Data? {
+        if bytes.count <= wireLimit, bytes.starts(with: signature) {
+            var result = Data(count: bytes.count)
+            let srgb = image.colorSpace?.name == CGColorSpace.sRGB
+            let size = bytes.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+                result.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+                    mi_clip_clean_rgb(dst.bindMemory(to: UInt8.self).baseAddress,
+                                      src.bindMemory(to: UInt8.self).baseAddress,
+                                      src.count, srgb ? 1 : 0)
+                }
+            }
+            if size > 0 && size <= limit {
+                result.count = size
+                return result
+            }
+        }
+        return encode(image, as: .png)
+    }
+
     static func outgoing(_ bytes: Data, limit: Int, received: [Fingerprint] = []) -> Outgoing {
         guard bytes.count <= rawLimit else { return .tooLarge }
         guard let image = decode(bytes, pngOnly: false) else { return .ignore }
         if !received.isEmpty, let id = fingerprint(image), received.contains(id) { return .echo }
-        guard let png = encode(image, as: .png) else { return .ignore }
+        guard let png = cleanPNG(bytes, image: image, limit: min(limit, wireLimit)) else { return .ignore }
         return png.count <= min(limit, wireLimit) ? .send(png) : .tooLarge
     }
 
+    // CGImage is immutable. Compute the echo fingerprint alongside TIFF and
+    // PNG export, on the receiving worker and a bounded background operation.
+    private final class FingerprintJob: @unchecked Sendable {
+        private let image: CGImage
+        private let group = DispatchGroup()
+        private var value: Fingerprint?
+        init(_ image: CGImage) {
+            self.image = image
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                value = ImageClipboard.fingerprint(self.image)
+                group.leave()
+            }
+        }
+        func finish() -> Fingerprint? {
+            group.wait()
+            return value
+        }
+    }
+
     static func incoming(_ png: Data) -> Incoming? {
-        guard png.count <= wireLimit, let image = decode(png, pngOnly: true),
-              let canonical = encode(image, as: .png), canonical.count <= wireLimit,
+        guard png.count <= wireLimit, let image = decode(png, pngOnly: true) else { return nil }
+        let job = image.width * image.height >= 512 * 1024 ? FingerprintJob(image) : nil
+        guard let canonical = cleanPNG(png, image: image, limit: wireLimit), canonical.count <= wireLimit,
               let tiff = encode(image, as: .tiff), tiff.count <= rawLimit else { return nil }
-        return Incoming(png: canonical, tiff: tiff, fingerprint: fingerprint(image))
+        return Incoming(png: canonical, tiff: tiff, fingerprint: job == nil ? fingerprint(image) : job?.finish())
     }
 }
