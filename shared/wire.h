@@ -6,3 +6,6 @@ int mi_generate(char *code);
 int mi_valid(const char *code);
 int mi_pack(const char *code,const char *screen,const char *body,char *output);
 int mi_unpack(const char *code,const char *screen,const char *packet,char *body);
+#if defined(__APPLE__) && defined(__OBJC__)
+#include "../macos/Sources/HDR.h"
+#endif

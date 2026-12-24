@@ -194,9 +194,12 @@ final class DDCDisplay {
     }
 
     func switchInput(_ code: UInt16) -> SwitchResult {
-        guard let before = currentInput else {
-            return .unreachable       // 写之前就读不到，写了也是白写
+        var detected = currentInput
+        for _ in 0..<2 where detected == nil {
+            usleep(250_000)
+            detected = currentInput
         }
+        guard let before = detected else { return .unreachable }
         if before == code { return .done }
         let wrote = write(VCP_INPUT, code)
         usleep(800_000)
@@ -356,6 +359,7 @@ struct InputSource {
 // 只是改东西不再往那儿写了。
 
 enum Store {
+    static let memory = DisplayMemory()
     private static var ud: UserDefaults { UserDefaults.standard }
 
     static var shared: String {
@@ -1206,7 +1210,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     /// 是我们自己把外接屏镜像掉的（仅用户主动切走且开了 collapseDesktop 时）。
     private var manuallyExtended = false
-    private var autoMirrored = false
+    private var autoMirrored: Bool {
+        !Store.shared.isEmpty && Store.memory.temporary(Store.shared)
+    }
     /// 区分程序自己改镜像与用户在系统设置里手动改布局
     private var applyingMirror = false
     private var closingPanel = false
@@ -1276,18 +1282,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let v = self.panelView {
                 v.refresh(model: self.buildModel())
             }
-            guard !self.applyingMirror else { return }
-            if self.autoMirrored {
-                self.autoMirrored = false
-                self.manuallyExtended = true
-                Log.w("检测到用户手动调整了显示布局，停止自动还原/镜像")
-            }
+            // Notifications also fire for HDR, refresh-rate and wake changes.
+            // They are not evidence of a deliberate mirror choice.
+            if !self.applyingMirror { self.refreshCurrentInput() }
         }
 
         Link.onRestored = { [weak self] key, code in
             guard let self, key == Store.shared else { return }
             self.displays = DisplayScanner.scan()
             if let idx = self.sharedIndex, code == Store.effectiveSelfPort(idx) {
+                Store.memory.reset(key)
                 self.refreshCurrentInput()
             }
         }
@@ -1492,7 +1496,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.lastKnownInput = code
                 if let c = code {
                     self.darkTicks = 0
-                    if Config.inputs.contains(where: { $0.code == c }) {
+                    let shared = idx == self.sharedIndex && Store.linkEnabled
+                    let old = Store.effectiveSelfPort(idx)
+                    // An inactive cable may still report the other input.
+                    // Never learn the peer's port as our own.
+                    if Config.inputs.contains(where: { $0.code == c }),
+                       !shared || (c != Link.peerPort && (old == 0 || old == Link.peerPort)) {
                         Store.setDetectedSelfPort(c,idx)
                     }
                     Link.selfPort = Store.effectiveSelfPort(idx)
@@ -1505,11 +1514,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.updateSharedPort()
                     Link.localActive = code != nil && code == Link.sharedPort
                     if Link.localActive { self.manuallyExtended = false }
-                    if !self.manuallyExtended && self.displays.count == 1 && code == nil && self.darkTicks >= 1 && Link.online && Link.peerActive &&
-                        self.pendingTarget == nil && Link.peerPort != 0 && Link.peerPort != Link.sharedPort,
-                        let did = d.displayID {
-                        self.mirrorNow(target: did)
-                    }
                 }
                 self.syncMirror(ddcOK: code != nil, currentCode: code)
                 if let v = self.panelView {
@@ -1525,7 +1529,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let targetOn = !DisplayMirror.isMirrored(target: current?.displayID)
         if setMirror(targetOn) {
             manuallyExtended = !targetOn
-            autoMirrored = false
+            if let model = current?.key, !model.isEmpty {
+                Store.memory.setTemporary(false, for: model)
+                if Link.localActive && currentIndex == sharedIndex {
+                    Store.memory.prefer(.mirror(targetOn), for: model)
+                }
+            }
             Log.w(targetOn ? "手动收拢外接屏到内建屏" : "手动恢复扩展桌面")
             if let v = panelView {
                 v.model.isMirrored = targetOn
@@ -1553,6 +1562,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let idx = target.flatMap { t in displays.firstIndex { $0 === t } }
         let local = idx.map { Store.effectiveSelfPort($0) } ?? 0
         if remote && (local == code || (Link.online && Link.peerPort != 0 && code != Link.peerPort)) { return }
+        if shared && Link.localActive && !applyingMirror, let id = preferenceDisplay {
+            let mirrored = DisplayMirror.builtin == nil ? nil : DisplayMirror.isMirrored(target: id)
+            Store.memory.remember(key, mirrored: mirrored, hdr: readHDR(id))
+        }
         switching = true
         ddcQueue.async { [weak self] in
             let result = target?.switchInput(code) ?? .unreachable
@@ -1562,12 +1575,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 switch result {
                 case .unreachable:
                     if !remote {
-                        if shared && (local == 0 || code == local) && Link.requestSwitch(code: code,key: key) {
+                        if shared && local != 0 && code == local && Link.online && Link.peerActive &&
+                            Link.peerPort != 0 && Link.peerPort != local && Link.requestSwitch(code: code,key: key) {
                             self.pendingTarget = code
                             self.pendingSince = Date()
                             self.status("已请求对端切换")
                         } else {
-                            self.status("无法读取此屏，请检查共享屏和对端状态")
+                            self.status("本机无法读取此屏的 DDC/CI，请检查显示器连接和本机端口")
                         }
                     }
                 case .failed:
@@ -1575,8 +1589,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 case .done:
                     self.lastKnownInput = nil
                     if shared {
+                        Store.memory.reset(key)
                         Link.localActive = false
                         Link.announceRestore(code: code,key: key)
+                        Link.pair()
 
                     }
                 }
@@ -1629,38 +1645,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return ok
     }
 
-    /// 轮询阶段只负责「把之前收拢的屏在画面切回本机时还原回来」，绝不主动触发镜像。
+    // Only address the uniquely identified external panel. In mirror mode it
+    // can be online while absent from the list of active desktops.
+    private var preferenceDisplay: CGDirectDisplayID? {
+        guard let d = current, currentIndex == sharedIndex, !d.key.isEmpty,
+              let id = d.displayID, CGDisplayIsOnline(id) != 0, CGDisplayIsBuiltin(id) == 0 else { return nil }
+        let targets = DisplayMirror.onlineDisplays().filter { CGDisplayIsBuiltin($0) == 0 }
+        guard targets == [id] else { return nil }
+        let model = DisplayScanner.pnpKey(vendor: CGDisplayVendorNumber(id), model: CGDisplayModelNumber(id))
+        return model.isEmpty || model == d.key ? id : nil
+    }
+
+    private func readHDR(_ id: CGDirectDisplayID) -> Bool? {
+        let value = mi_hdr_read(id)
+        return value < 0 ? nil : value != 0
+    }
+
     private func syncMirror(ddcOK: Bool, currentCode: UInt16?) {
-        if ddcOK { darkTicks = 0 } else { darkTicks += 1 }
-        guard autoMirrored, currentIndex == sharedIndex, DisplayMirror.external != nil else { return }
-
-        let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
-        let isOnMac = ddcOK && (selfP == 0 || currentCode == selfP)
-
-        if !Store.collapseDesktop || isOnMac {
-            if setMirror(false, target: current?.displayID) {
-                autoMirrored = false
-                Log.w(Store.collapseDesktop ? "画面已回到本机，自动还原扩展桌面" : "自动收拢已关闭，还原扩展桌面")
+        guard !switching, !applyingMirror, let id = preferenceDisplay else { return }
+        let key = Store.shared
+        let host = DisplayMirror.builtin != nil
+        let mirrored: Bool? = host ? DisplayMirror.isMirrored(target: id) : nil
+        let local = ddcOK && Link.sharedPort != 0 && currentCode == Link.sharedPort
+        if !local {
+            if autoMirrored && (!Store.collapseDesktop || !Store.linkEnabled) {
+                if mirrored == false || (host && setMirror(false, target: id)) {
+                    Store.memory.setTemporary(false, for: key)
+                }
             }
+            let remote = Link.online && Link.peerActive && Link.peerPort != 0 &&
+                Link.peerPort != Link.sharedPort && (currentCode == nil || currentCode == Link.peerPort)
+            guard remote, pendingTarget == nil else { darkTicks = 0; return }
+            Store.memory.reset(key)
+            darkTicks = min(2, darkTicks + 1)
+            if darkTicks >= 2 && !manuallyExtended && Store.collapseDesktop && mirrored == false {
+                if setMirror(true, target: id) {
+                    Store.memory.setTemporary(true, for: key)
+                    settingsWC?.refreshDynamicLabels()
+                }
+            }
+            return
+        }
+
+        darkTicks = 0
+        guard Store.linkEnabled else { return }
+        let action = Store.memory.local(key, mirrored: mirrored, hdr: readHDR(id),
+                                        now: ProcessInfo.processInfo.systemUptime)
+        switch action {
+        case .mirror(let on):
+            if !setMirror(on, target: id) { Log.w("暂时无法恢复外接屏布局") }
+        case .hdr(let on):
+            if mi_hdr_write(id, on ? 1 : 0) == 0 { Log.w("当前显示模式不支持调整 HDR") }
+        case nil: return
+        }
+        // Verify the result after the display reconfigures. Do not issue an
+        // HDR change on the same sample that changed the mirror topology.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.3) { [weak self] in
+            guard let self, key == Store.shared else { return }
+            self.refreshCurrentInput()
+            self.settingsWC?.refreshDynamicLabels()
         }
     }
 
-    /// Called after peer confirmation and repeated local read failures.
-    private func mirrorNow(target: CGDirectDisplayID? = nil) {
-        guard Store.collapseDesktop else { return }
-        let did = target ?? current?.displayID
-        guard (did ?? DisplayMirror.external) != nil, !DisplayMirror.isMirrored(target: did) else { return }
-        if setMirror(true, target: did) {
-            autoMirrored = true
-            darkTicks = 2
-            Log.w("画面已切离本机，外接屏已镜像收拢到内建屏")
-            settingsWC?.refreshDynamicLabels()
-        } else {
-            Log.w("收拢桌面失败（可能未连接外接屏或无内建屏）")
-        }
-    }
-
-    /// Only a uniquely bound display can accept a remote write.
     private func applyRemoteSwitch(_ code: UInt16, key: String) {
         guard !key.isEmpty, key == Store.shared, Store.linkEnabled else { return }
         displays = DisplayScanner.scan()
@@ -1717,7 +1763,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.displays = DisplayScanner.scan()
                 self.updateSharedPort()
                 Link.selfPort = Store.effectiveSelfPort(self.currentIndex)
-                self.syncMirror(ddcOK: self.lastKnownInput != nil, currentCode: self.lastKnownInput)
+                self.refreshCurrentInput()
                 self.panelView?.refresh(model: self.buildModel())
             }
             c.onToggleMirrorNow = { [weak self] in self?.toggleMirrorManual() }

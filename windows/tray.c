@@ -14,13 +14,14 @@
 #include "popup.h"
 #include "renamebox.h"
 #include "display.h"
+#include "hdr.h"
 #include "link.h"
 #include "../shared/wire.h"
 #include "update.h"
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "2.2.1"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "2.3.0"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -163,7 +164,7 @@ static int   g_darkTicks = 0;      // 连续确认对端占用的次数，负值
 
 static WCHAR sharedKey[32];
 static char pairingCode[21], autoIdentity[65], peerPin[65];
-static volatile LONG peerActive, restoreRequest, pauseHide;
+static volatile LONG peerActive, restoreRequest, pauseHide, g_idleReports;
 static volatile LONG awaiting, awaitingAt;
 static WCHAR popupKey[32];
 static DWORD popupCodes[8];
@@ -572,11 +573,131 @@ static void configureLink(void) {
     if(g_linkOn) WideCharToMultiByte(CP_UTF8,0,sharedKey,-1,key,64,NULL,NULL);
     Link_Configure(pairingCode,key);
     InterlockedExchange(&peerActive,0);
+    InterlockedExchange(&g_idleReports,0);
     InterlockedExchange(&awaiting,0);
     g_peerSelfPort=0;
     int i=uniqueMonitor(sharedKey);
     Link_SetSelfPort(i<0?0:selfPortFor(i));
     Link_SendHello();
+}
+
+// A known peer port is not a safe value to learn, even while its owner
+// is starting up and not yet advertising an active input.
+static BOOL peerPortValue(int i,DWORD value) {
+    return value && sharedAt(i) && value==g_peerSelfPort;
+}
+
+static BOOL restoreDesktop(void) {
+    releaseMonitor();
+    if(Disp_Pending() && !Disp_Restore() && (Disp_IsClone() || !Disp_RecoverIfNeeded()))return FALSE;
+    if(*g_hiddenKey) Hdr_Tick(g_hiddenKey,HDR_RETURNING);
+    g_hiddenSelfPort=0;
+    g_hiddenKey[0]=0;
+    g_darkTicks=0;
+    InterlockedExchange(&g_idleReports,0);
+    InterlockedExchange(&g_rescan,0);
+    scanMonitors();
+    return TRUE;
+}
+
+// A fresh read is the first choice. Re-enumerate if the display driver is
+// still waking up. The original index is not a safe identity after a rescan.
+static BOOL readForSwitch(const WCHAR *key,int *idx,DWORD *before) {
+    for(int attempt=0;attempt<3;attempt++) {
+        releaseMonitor();
+        if(attempt) {
+            Sleep(300);
+            InterlockedExchange(&g_rescan,0);
+            scanMonitors();
+        }
+        *idx=uniqueMonitor(key);
+        if(*idx<0 || g_mons[*idx].isHidden)return FALSE;
+        DWORD max=0,type=0;
+        if(openMonitorAt(*idx) && pGetVCP(g_hMon,0x60,&type,before,&max) && *before && !g_rescan)
+            return TRUE;
+    }
+    releaseMonitor();
+    return FALSE;
+}
+
+static void requestInput(const WCHAR *key,DWORD want,BOOL remote,BOOL *didSwitch) {
+    int i=uniqueMonitor(key);
+    if(i<0 || !knownInput(i,want)) {
+        if(!remote)notice(L"目标显示器或输入源无法唯一确定，请重新选择。");
+        return;
+    }
+    BOOL shared=sharedAt(i);
+    DWORD self=selfPortFor(i);
+    if(remote && (!shared || !Link_Online() || want!=g_peerSelfPort || self==want))return;
+    char model[64]="";
+    WideCharToMultiByte(CP_UTF8,0,key,-1,model,64,NULL,NULL);
+    BOOL returning=shared && self && want==self && want!=g_peerSelfPort;
+    BOOL ownedClone=shared && Disp_IsClone() && !_wcsicmp(key,g_hiddenKey);
+    // Two physical outputs share a single handle in clone mode. Recover
+    // only our own snapshot, then locate the exact monitor again.
+    if(ownedClone && !(returning && peerInput(i,g_peerSelfPort))) {
+        if(!restoreDesktop()) {
+            if(!remote)notice(L"无法解除临时复制，请在 Windows 显示设置中恢复扩展。");
+            return;
+        }
+        Sleep(350);
+    }
+    DWORD before=0;
+    BOOL readable=readForSwitch(key,&i,&before);
+    if(i<0 || !knownInput(i,want) || (shared && !sharedAt(i))) {
+        if(!remote)notice(L"显示器连接发生变化，请重新选择。");
+        return;
+    }
+    self=selfPortFor(i);
+    returning=shared && self && want==self && want!=g_peerSelfPort;
+    if(remote && (!Link_Online() || want!=g_peerSelfPort || self==want))return;
+
+    if(readable && before==want) {
+        if(remote) Link_SendRestore(model,want);
+        return;
+    }
+    if(!readable || (returning && peerInput(i,before))) {
+        if(remote)return; // never bounce a request back to its sender
+        if(returning && peerInput(i,g_peerSelfPort)) {
+            if(Link_SendSwitch(model,want)) {
+                Hdr_Tick(key,HDR_RETURNING);
+                InterlockedExchange(&awaitingAt,(LONG)GetTickCount());
+                InterlockedExchange(&awaiting,want);
+                dbglog("Requested return %s to %02lX from active peer",model,want);
+            } else notice(L"对端正在使用共享屏，但切回请求发送失败。");
+        } else if(returning && !Link_Online()) {
+            notice(L"本机无法读取共享屏，且对端当前离线。");
+        } else if(!self && shared) {
+            notice(L"无法读取共享屏，请在显示器设置中指定本机端口。");
+        } else {
+            notice(L"本机无法读取此屏的 DDC/CI，请检查显示器连接或重新扫描。");
+        }
+        return;
+    }
+    if(!self && knownInput(i,before) && !peerPortValue(i,before) &&
+       !(findCfg(key) && findCfg(key)->hasSelf)) {
+        self=before;
+        saveSelfPort(key,self);
+    }
+    if(shared && self && before==self) Hdr_Tick(key,HDR_LEAVING);
+    if(g_rescan || uniqueMonitor(key)!=i || (shared && !sharedAt(i))) {
+        if(!remote)notice(L"显示器连接发生变化，请重新选择。");
+        return;
+    }
+    BOOL wrote=pSetVCP(g_hMon,0x60,want);
+    Sleep(1200);
+    DWORD after=0,maximum=0,type=0;
+    BOOL ok=pGetVCP(g_hMon,0x60,&type,&after,&maximum);
+    *didSwitch=(ok && after==want) || (wrote && !ok);
+    dbglog("DDC %s from=%02lX to=%02lX write=%d read=%d after=%02lX",model,before,want,wrote,ok,after);
+    if(!*didSwitch)notice(L"本机已读取显示器，但未能切换输入源。");
+    if(*didSwitch && shared && sharedAt(i)) {
+        Hdr_Tick(key,want==self ? HDR_RETURNING : HDR_AWAY);
+        Link_SetActive(FALSE);
+        Link_SendRestore(model,want);
+        Link_SendHello();
+    }
+    releaseMonitor();
 }
 
 // Keep the physical handle and desktop operations on this thread.
@@ -586,16 +707,14 @@ static DWORD WINAPI workerProc(LPVOID unused) {
     for (;;) {
         WaitForSingleObject(g_evtWork, 4000);
         BOOL requested=InterlockedExchange(&restoreRequest,0);
-        BOOL releaseClone=Disp_IsClone() && (!g_linkOn || !g_autoHide || _wcsicmp(sharedKey,g_hiddenKey));
+        // Fall back to fresh peer heartbeats if the RESTORE datagram was lost.
+        BOOL idle=Link_Online() && !peerActive && g_idleReports>=3;
+        BOOL releaseClone=Disp_IsClone() && (idle || !g_linkOn || !g_autoHide || _wcsicmp(sharedKey,g_hiddenKey));
         static DWORD failedRestoreAt=0;
         if(requested || (releaseClone && (!failedRestoreAt || GetTickCount()-failedRestoreAt>60000))) {
             g_darkTicks=0;InterlockedExchange(&peerActive,0);
-            releaseMonitor();
-            if(Disp_Restore() || (!Disp_IsClone() && Disp_RecoverIfNeeded())) {
+            if(restoreDesktop()) {
                 failedRestoreAt=0;
-                g_hiddenSelfPort=0;
-                g_hiddenKey[0]=0;
-                InterlockedExchange(&g_rescan,1);
             } else {
                 if(!failedRestoreAt || requested)notice(L"无法恢复原布局，请在 Windows 显示设置中选择扩展。");
                 failedRestoreAt=GetTickCount();
@@ -628,86 +747,34 @@ static DWORD WINAPI workerProc(LPVOID unused) {
         }
         LeaveCriticalSection(&g_cs);
 
-        DWORD want = 0;
-        BOOL didSwitch = FALSE;
-
-        int targetIdx = g_monSel;
-        BOOL targetValid = (targetIdx >= 0 && targetIdx < g_monTotal);
-
-        if (pend >= 0) {
-            want = (DWORD)pend;
-            if (pendKey[0]) {
-                // 定向按型号码查找：找不到就坚决不动其它显示器
-                targetIdx = uniqueMonitor(pendKey);
-                targetValid = (targetIdx >= 0 && targetIdx < g_monTotal);
-                if (!targetValid) {
-                    char kb[64] = "";
-                    WideCharToMultiByte(CP_UTF8, 0, pendKey, -1, kb, 63, NULL, NULL);
-                    dbglog("定向切换目标 %s 不在当前显示器列表中，忽略（不误触其它屏）", kb);
-                    pend = -1;
-                }
-            }
-        }
-
-        if (pend >= 0 && targetValid && pendKey[0]) {
+        BOOL didSwitch=FALSE;
+        if(pend>=0 && *pendKey) {
             EnterCriticalSection(&g_cs);
-            if (g_curOk && targetIdx == g_monSel) {
-                g_prev = g_cur; g_hasPrev = TRUE;
-                g_prevMon = g_curMon;
-                wcsncpy(g_prevDev, g_curDev, 63); g_prevDev[63] = 0;
+            if(g_curOk && uniqueMonitor(pendKey)==g_monSel) {
+                g_prev=g_cur;g_hasPrev=TRUE;
+                g_prevMon=g_curMon;
+                wcsncpy(g_prevDev,g_curDev,63);g_prevDev[63]=0;
             }
             LeaveCriticalSection(&g_cs);
-            char kb[64]="";
-            WideCharToMultiByte(CP_UTF8,0,pendKey,-1,kb,64,NULL,NULL);
-            BOOL shared=sharedAt(targetIdx);
-            DWORD self=selfPortFor(targetIdx);
-            if(!knownInput(targetIdx,want) || (pendRemote && !shared)) continue;
-            releaseMonitor(); // stale handles can survive a physical input change
-            if(openMonitorAt(targetIdx)) {
-                DWORD before=0,maximum=0,type=0;
-                if(pGetVCP(g_hMon,0x60,&type,&before,&maximum) && before && before!=want) {
-                    if(knownInput(targetIdx,before) && !peerInput(targetIdx,before) && !(findCfg(pendKey) && findCfg(pendKey)->hasSelf)) {
-                        self=before;
-                        saveSelfPort(pendKey,self);
-                    }
-                    BOOL wrote=pSetVCP(g_hMon,0x60,want);
-                    Sleep(1200);
-                    DWORD after=0;
-                    BOOL readable=pGetVCP(g_hMon,0x60,&type,&after,&maximum);
-                    didSwitch=(readable && after==want) || (wrote && !readable);
-                    dbglog("DDC %s from=%02lX to=%02lX write=%d read=%d after=%02lX",kb,before,want,wrote,readable,after);
-                    if(!didSwitch)notice(L"切换未成功，已保留当前桌面。");
-                    if(didSwitch && shared) {
-                        Link_SetActive(FALSE);
-                        Link_SendRestore(kb,want);
-                    }
-                }
-            } else if(!pendRemote) {
-                if(shared && (!self || want==self) && Link_SendSwitch(kb,want)) {
-                    InterlockedExchange(&awaitingAt,(LONG)GetTickCount());
-                    InterlockedExchange(&awaiting,want);
-                } else notice(L"无法读取此屏。请检查共享显示器和对端在线状态。");
-            }
+            requestInput(pendKey,(DWORD)pend,pendRemote,&didSwitch);
         }
-
-        if (didSwitch && targetIdx != g_monSel) releaseMonitor();
         DWORD cur = 0;
         int reading=g_monSel;
         BOOL ok = readSelected(&cur);
         if(reading!=g_monSel || g_rescan) {releaseMonitor();continue;}
 
-        if (didSwitch && targetIdx == g_monSel) dbglog("切换后回读 ok=%d 值=0x%02lX", ok, cur);
+        if (didSwitch && uniqueMonitor(pendKey)==g_monSel) dbglog("切换后回读 ok=%d 值=0x%02lX", ok, cur);
 
         // Some panels expose the active input over DDC on both cables.
         // Never learn the remote port as our own while the peer owns it.
-        if (ok && !didSwitch && !peerInput(reading,cur) && knownInput(reading,cur) &&
+        if (ok && !didSwitch && !peerPortValue(reading,cur) && knownInput(reading,cur) &&
             g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0]) {
             MON_CFG *c = findCfg(g_mons[g_monSel].key);
             DWORD known = 0;
             BOOL have = loadSelfPort(g_mons[g_monSel].key, &known);
             // On startup the first peer heartbeat can arrive after a DDC
             // read. Keep a known local port while waiting for that heartbeat.
-            BOOL waitingForPeer=sharedAt(reading) && have && known && !Link_Online();
+            BOOL waitingForPeer=sharedAt(reading) && have && known && !peerPortValue(reading,known);
             if (!waitingForPeer && !(c && c->hasSelf) && (!have || known != cur)) {
                 saveSelfPort(g_mons[g_monSel].key, cur);
                 dbglog("识别本机端口 0x%02lX（显示器 %d，原记录 0x%02lX）",
@@ -727,12 +794,16 @@ static DWORD WINAPI workerProc(LPVOID unused) {
                 releaseMonitor();
             }
             DWORD local=selfPortFor(si);
-            if(accessible && !didSwitch && !peerInput(si,input) && knownInput(si,input) && !local) {
+            if(accessible && !didSwitch && !peerPortValue(si,input) && knownInput(si,input) && !local) {
                 saveSelfPort(g_mons[si].key,input);
                 local=input;
             }
             Link_SetSelfPort(local);
-            Link_SetActive(accessible && local && input==local);
+            BOOL here=accessible && local && input==local;
+            Link_SetActive(here);
+            BOOL away=peerInput(si,g_peerSelfPort) || Disp_IsClone();
+            Hdr_Tick(g_mons[si].key,here && !Disp_IsClone() ? HDR_LOCAL :
+                     (away ? HDR_AWAY : HDR_UNKNOWN));
             if(accessible && input==local)InterlockedExchange(&pauseHide,0);
             if(accessible && input && input==(DWORD)awaiting) {
                 InterlockedExchange(&awaiting,0);
@@ -1520,6 +1591,9 @@ static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey
         g_peerSelfPort=port;
         LONG active=payload && payload[0]=='1';
         LONG old=InterlockedExchange(&peerActive,active);
+        if(active || !port)InterlockedExchange(&g_idleReports,0);
+        else if(g_idleReports<3 && InterlockedIncrement(&g_idleReports)==3 && g_evtWork)
+            SetEvent(g_evtWork);
         if(old!=active && g_evtWork)SetEvent(g_evtWork);
         if(g_hwnd)PostMessageW(g_hwnd,WM_DONE,0,0);
         return;
@@ -1571,7 +1645,9 @@ static void onLinkEvent(const char *verb, const char *fromIp, const char *monKey
         if(((self && port==self) || (!self && awaiting==(LONG)port)) && Disp_Pending() && !_wcsicmp(g_hiddenKey,wkey))doRestore();
         return;
     }
-    if(strcmp(verb,"SWITCH") || (Link_Online() && g_peerSelfPort && port!=g_peerSelfPort) || g_mons[idx].isHidden || (self && port==self))return;
+    if(strcmp(verb,"SWITCH") || !Link_Online() || !g_peerSelfPort || port!=g_peerSelfPort ||
+       (self && port==self))return;
+    if(g_mons[idx].isHidden && (!Disp_IsClone() || _wcsicmp(wkey,g_hiddenKey) || peerActive))return;
     EnterCriticalSection(&g_cs);
     if(g_pending<0) {
         wcscpy(g_pendingKey,wkey);
@@ -1928,7 +2004,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.2.1");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.3.0");
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 

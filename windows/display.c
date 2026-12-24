@@ -314,15 +314,17 @@ void Disp_Reconcile(void) {
             donor=i;
     }
     if(donor<0)return;
-    // Rebind adapter IDs by physical device path. Never reuse an old connector
-    // index when the display moved to another socket.
+    // Cloning can change the driver's numeric target ID without changing
+    // the device path. matchTargets verified every exact connector first.
+    // Update both references to a target, including its mode descriptor.
     for(UINT32 i=0;i<orig.np;i++) {
         DISPLAYCONFIG_PATH_INFO *p=&orig.paths[i],*now=&current.paths[map[i]];
         UINT32 src=p->sourceInfo.modeInfoIdx,dst=p->targetInfo.modeInfoIdx;
-        if(!sourceMode(&orig,i) || dst>=orig.nm || p->targetInfo.id!=now->targetInfo.id ||
+        if(!sourceMode(&orig,i) || dst>=orig.nm || p->targetInfo.id!=orig.modes[dst].id ||
            orig.modes[dst].infoType!=DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)return;
         p->sourceInfo.adapterId=orig.modes[src].adapterId=now->sourceInfo.adapterId;
         p->targetInfo.adapterId=orig.modes[dst].adapterId=now->targetInfo.adapterId;
+        p->targetInfo.id=orig.modes[dst].id=now->targetInfo.id;
     }
     DISPLAYCONFIG_MODE_INFO *m=malloc(orig.nm*sizeof(*m));
     if(!m)return;
@@ -344,6 +346,16 @@ static BOOL restoreClone(void) {
     if(!queryActive(&current) || !matchTargets(&current,g_targets,g_nOrigActive,map))return FALSE;
     if(desktops(&current)==g_nOrigActive) {Disp_Forget();return TRUE;}
     if(desktops(&current)+1!=g_nOrigActive)return FALSE;
+    // The driver can also renumber a target between the last scan and
+    // the restore request, e.g. when the monitor wakes up.
+    for(UINT32 i=0;i<g_nOrigActive;i++) {
+        DISPLAYCONFIG_PATH_INFO *p=&g_origActive[i],*now=&current.paths[map[i]];
+        UINT32 dst=p->targetInfo.modeInfoIdx,src=p->sourceInfo.modeInfoIdx;
+        if(dst>=g_nOrigModes || src>=g_nOrigModes)return FALSE;
+        p->sourceInfo.adapterId=g_origModes[src].adapterId=now->sourceInfo.adapterId;
+        p->targetInfo.adapterId=g_origModes[dst].adapterId=now->targetInfo.adapterId;
+        p->targetInfo.id=g_origModes[dst].id=now->targetInfo.id;
+    }
     WCHAR key[32]=L"";
     Disp_ReadHiddenKey(key);
     int shared=-1,local=-1;

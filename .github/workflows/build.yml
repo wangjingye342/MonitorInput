@@ -25,6 +25,11 @@ jobs:
           clang -O2 tests/pair.c shared/pair.c shared/wire.c shared/monocypher/monocypher.c -o pair-test
           ./pair-test
 
+      - name: Test display preferences
+        run: |
+          swiftc macos/Sources/DisplayMemory.swift tests/display-memory.swift -o memory-test
+          ./memory-test
+
       - name: Build
         run: |
           cd macos
@@ -38,10 +43,11 @@ jobs:
           sed '/^let app = NSApplication.shared/,$d' macos/Sources/main.swift > "$tmp/main.swift"
           cat tests/preview.swift >> "$tmp/main.swift"
           clang -c shared/wire.c -o "$tmp/wire.o"
+          clang -fobjc-arc -c macos/Sources/HDR.m -o "$tmp/HDR.o"
           clang -c shared/pair.c -o "$tmp/pair.o"
           clang -c shared/monocypher/monocypher.c -o "$tmp/monocypher.o"
           swiftc -import-objc-header shared/wire.h "$tmp"/*.o "$tmp/main.swift" \
-            macos/Sources/{Glass,Settings,Update}.swift -framework Cocoa -framework IOKit -o "$tmp/render"
+            macos/Sources/{DisplayMemory,Glass,Settings,Update}.swift -framework Cocoa -framework IOKit -framework CoreGraphics -o "$tmp/render"
           "$tmp/render"
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/heads/release-')
@@ -121,6 +127,8 @@ jobs:
           ./pair-test.exe
           gcc -O2 tests/display.c -o display-test.exe -luser32
           ./display-test.exe
+          gcc -O2 tests/hdr.c -o hdr-test.exe -luser32 -ladvapi32
+          ./hdr-test.exe
           gcc tests/wire.c shared/wire.c -lbcrypt -o wire-test.exe
       - name: Check Windows HMAC compatibility
         shell: pwsh

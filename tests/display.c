@@ -38,6 +38,7 @@ static LONG query(UINT32 flags, UINT32 *np, DISPLAYCONFIG_PATH_INFO *p,
 }
 static LONG fakeDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_HEADER *header) {
     UINT32 id=header->id;
+    if(id==0x0100000b) id=11; // same display path after cloning
     if(header->type==DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME && id<2) {
         wcscpy(((DISPLAYCONFIG_SOURCE_DEVICE_NAME *)header)->viewGdiDeviceName,gdi[id]);
     } else if(header->type==DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME && id>=10 && id<=11) {
@@ -133,6 +134,10 @@ static void roundTrip(BOOL sharedPrimary) {
         assert(MoveFileW(snapshot,saved));
         Disp_Forget();
         assert(MoveFileW(saved,snapshot));
+        // Replay the observed driver behavior: target ID changes in clone
+        // mode while the full device path remains identical.
+        active[1].targetInfo.id=modes[3].id=0x0100000b;
+        original[0].targetInfo.id=originalModes[3].id=0x0100000b;
         // Physical connectors persist even when the adapter LUID changes.
         for(int i=0;i<2;i++) {
             active[i].sourceInfo.adapterId.LowPart=active[i].targetInfo.adapterId.LowPart=43;

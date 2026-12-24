@@ -26,14 +26,16 @@ trap 'rm -f "$obj"/*.o; rmdir "$obj"' EXIT
 xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/wire.c -o "$obj/wire.o"
 xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/pair.c -o "$obj/pair.o"
 xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/monocypher/monocypher.c -o "$obj/monocypher.o"
+xcrun clang -O2 -fobjc-arc -target "$ARCH-apple-macos12.0" -c Sources/HDR.m -o "$obj/HDR.o"
 swiftc -O -import-objc-header ../shared/wire.h "$obj"/*.o \
     -target "${ARCH}-apple-macos12.0" \
     -o "$APP/Contents/MacOS/MonitorInput" \
+    Sources/DisplayMemory.swift \
     Sources/Glass.swift \
     Sources/main.swift \
     Sources/Settings.swift \
     Sources/Update.swift \
-    -framework Cocoa -framework IOKit
+    -framework Cocoa -framework IOKit -framework CoreGraphics
 
 # 本地临时签名，避免 Gatekeeper 直接拒绝运行
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true

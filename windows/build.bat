@@ -15,6 +15,8 @@ gcc -O2 -c ../shared/wire.c -o wire.o
 if errorlevel 1 goto fail
 gcc -O2 -c tray.c      -o tray.o
 if errorlevel 1 goto fail
+gcc -O2 -c hdr.c -o hdr.o
+if errorlevel 1 goto fail
 gcc -O2 -c display.c   -o display.o
 if errorlevel 1 goto fail
 gcc -O2 -c link.c      -o link.o
@@ -29,11 +31,11 @@ if errorlevel 1 goto fail
 
 echo [3/3] 链接...
 g++ -static -O2 -s -mwindows -o MonitorInput.exe ^
-    monocypher.o pair.o wire.o tray.o popup.o settings.o renamebox.o display.o link.o update.o app.res ^
+    monocypher.o pair.o wire.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res ^
     -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -liphlpapi -luxtheme -lwinhttp -lbcrypt
 if errorlevel 1 goto fail
 
-del /q monocypher.o pair.o wire.o tray.o popup.o settings.o renamebox.o display.o link.o update.o app.res 2>nul
+del /q monocypher.o pair.o wire.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res 2>nul
 echo.
 echo 编译完成: MonitorInput.exe
 pause

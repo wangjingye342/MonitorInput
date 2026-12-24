@@ -1,6 +1,7 @@
 // Offscreen AppKit smoke test, appended to the types in main.swift by CI.
 // Uses sample devices and never starts the app delegate or DDC service.
 let app = NSApplication.shared
+precondition(mi_hdr_read(0) == -1 && mi_hdr_write(0, 1) == 0)
 var sample = PanelModel()
 sample.inputs = [InputSource(code: 16, title: "DisplayPort", short: "DP"),
                  InputSource(code: 17, title: "HDMI 1"),
@@ -36,6 +37,7 @@ for dark in [false, true] {
 }
 
 // Capture the display tab on the isolated runner. Keep network settings out of previews.
+UserDefaults.standard.register(defaults:["SharedDisplay":"LHC907D","LinkEnabled":true])
 let settings = SettingsWindowController()
 settings.displayCount = { 1 }
 settings.displayKey = { _ in "LHC907D" }
@@ -49,7 +51,6 @@ let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds)!
 content.cacheDisplay(in: content.bounds, to: bitmap)
 try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "mac-settings.png"))
 // Settings are informational. Opening them does not transmit anything.
-UserDefaults.standard.register(defaults:["SharedDisplay":"LHC907D","LinkEnabled":true])
 settings.localAddress = { "192.0.2.11" }
 settings.show(openLink:true)
 content.layoutSubtreeIfNeeded()

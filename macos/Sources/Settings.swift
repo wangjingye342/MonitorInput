@@ -188,6 +188,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var peerDetailLabel: NSTextField?
     private var mirrorStatusLabel: NSTextField?
     private var mirrorBtn: NSButton?
+    private weak var preferredLayout: ClosurePopUp?
+    private weak var preferredHDR: ClosureToggle?
+    private var preferenceKey = ""
     var localAddress: () -> String = Link.localAddress
     func connectionChanged() {
         if window != nil && selectedTab == 1 { switchTab(1) }
@@ -438,9 +441,28 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             addFullWidth(stack, inputCard)
         }
 
-        addSectionHeader(stack, "桌面与镜像")
+        addSectionHeader(stack, "桌面与 HDR")
         let mirrorCard = CardView()
 
+        preferenceKey = n == 1 ? displayKey(0) : (n == 0 ? Store.shared : "")
+        if !preferenceKey.isEmpty && preferenceKey == Store.shared {
+            let model = preferenceKey
+            let layout = ClosurePopUp(items: ["扩展桌面", "镜像到内建屏"],
+                                      selected: Store.memory.mirror(model) ? 1 : 0)
+            layout.onSelect = { [weak self] row in
+                Store.memory.prefer(.mirror(row == 1), for: model)
+                self?.onChanged()
+            }
+            preferredLayout = layout
+            mirrorCard.addRow(makeSettingRow(title: "切回 Mac 时", subtitle: "记住本机使用时的屏幕布局。", control: layout))
+            let hdr = ClosureToggle(on: Store.memory.hdr(model))
+            hdr.onToggle = { [weak self] on in
+                Store.memory.prefer(.hdr(on), for: model)
+                self?.onChanged()
+            }
+            preferredHDR = hdr
+            mirrorCard.addRow(makeSettingRow(title: "切回时开启 HDR", subtitle: "当前显示模式支持时生效，记住后续更改。", control: hdr))
+        }
         let collapseToggle = ClosureToggle(on: Store.collapseDesktop)
         collapseToggle.onToggle = { [weak self] on in
             Store.collapseDesktop = on
@@ -449,7 +471,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         mirrorCard.addRow(makeSettingRow(
             title: "切走后自动收拢桌面到内建屏",
-            subtitle: "切走后临时镜像到内建屏，切回本机时恢复扩展桌面。",
+            subtitle: "临时镜像不会改变切回 Mac 时的布局。",
             control: collapseToggle
         ))
 
@@ -760,6 +782,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     // MARK: 动态状态更新
 
     private func updateMirrorUI() {
+        if !preferenceKey.isEmpty {
+            preferredLayout?.selectItem(at: Store.memory.mirror(preferenceKey) ? 1 : 0)
+            preferredHDR?.state = Store.memory.hdr(preferenceKey) ? .on : .off
+        }
         let hasPair = (DisplayMirror.external != nil && DisplayMirror.builtin != nil)
         let mirrored = DisplayMirror.isMirrored
         if !hasPair {
