@@ -206,11 +206,12 @@ final class ImageClipboard {
             (legacyPaths?.count ?? board.pasteboardItems?.count ?? 0) > 32
     }
 
-    func fileSnapshot(_ expected: UInt64) -> [URL]? {
+    func fileSnapshot(_ expected: UInt64, nativeAccess: Bool = true) -> [URL]? {
         guard announced == expected, announcedKind == .files, sequence == expected,
               enabled & ClipboardKind.files.rawValue != 0, let types = board.types,
               classify(types) == .files else { return nil }
         var urls = [URL]()
+        var requestNative = nativeAccess && legacyPaths == nil
         if let paths = legacyPaths {
             // The old AppKit list can contain multiple paths in one item.
             guard !types.contains(.fileURL), types.contains(Self.filenames),
@@ -235,12 +236,16 @@ final class ImageClipboard {
                 guard sequence == expected, item.types.contains(.fileURL),
                       let data = item.data(forType: .fileURL),
                       let url = Self.pasteboardFileURL(data) else { return nil }
+                if !data.starts(with: "file:///".utf8) { requestNative = false }
                 urls.append(url)
             }
+            if types.contains(Self.filenames),
+               let names = board.propertyList(forType: Self.filenames) as? [String],
+               names.count > urls.count { return nil }
         }
         // Prefer AppKit's URL (which can carry a security scope) only for
         // exactly the same ordered local selection as the validated bytes.
-        if sequence == expected,
+        if requestNative, sequence == expected,
            let native = board.readObjects(forClasses: [NSURL.self],
                                           options: [.urlReadingFileURLsOnly: true]) as? [URL],
            native.count == urls.count {
@@ -291,7 +296,7 @@ final class ImageClipboard {
             if items.count > 1 {
                 // Multi-selection is all files or nothing. Never send just one preview.
                 preferDocument = true
-            } else if let data = items[0].data(forType: .fileURL), data.count <= 4096 {
+            } else if let data = items[0].data(forType: .fileURL), !data.isEmpty, data.count <= 4096 {
                 if let raw = String(data: data, encoding: .utf8), Self.isWeTypeImageURL(raw) { return nil }
                 if chatCopy && pixels, let url = Self.pasteboardFileURL(data) {
                     // A document can also advertise its thumbnail as a bitmap.
@@ -304,8 +309,13 @@ final class ImageClipboard {
                 return nil
             }
         } else if !types.contains(.fileURL), types.contains(Self.filenames),
-                  filesEnabled || (chatCopy && pixels),
-                  let paths = board.propertyList(forType: Self.filenames) as? [String], !paths.isEmpty {
+                  filesEnabled || (chatCopy && pixels) {
+            // A legacy provider can declare its list before filling it.
+            // Do not fall back to a thumbnail or text during that window.
+            guard let paths = board.propertyList(forType: Self.filenames) as? [String], !paths.isEmpty else {
+                awaitingTypesUntil = deadline
+                return nil
+            }
             legacyPaths = paths
             preferDocument = !chatCopy || !pixels || paths.count != 1 ||
                 Self.filenameURL(paths[0]).map { !Self.imageName($0) } != false
@@ -354,7 +364,7 @@ final class ImageClipboard {
     }
 
     func stillEligible(_ expected: UInt64, kind: ClipboardKind = .image) -> Bool {
-        if kind == .files { return fileSnapshot(expected) != nil }
+        if kind == .files { return fileSnapshot(expected, nativeAccess: false) != nil }
         return currentItems(expected, kind: kind) != nil
     }
 

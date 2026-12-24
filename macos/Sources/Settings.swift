@@ -531,7 +531,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private func buildLinkTab() -> NSView {
         let stack = makePageStack()
 
-        addSectionHeader(stack, "自动连接")
+        let guide = NSButton(title: "权限说明", target: self, action: #selector(showPermissions))
+        guide.bezelStyle = .inline
+        guide.controlSize = .small
+        guide.isBordered = false
+        guide.contentTintColor = .linkColor
+        guide.toolTip = "查看本地网络、剪贴板和文件的访问权限"
+        addSectionHeader(stack, "自动连接", action: guide)
         let card = CardView()
 
         let enableToggle = ClosureToggle(on: Store.linkEnabled)
@@ -643,11 +649,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         clipboardStatus = summary
         clipboard.addRow(makeSettingRow(title: "同步状态", control: summary))
         addFullWidth(stack, clipboard)
-        let guide = NSButton(title: "查看说明", target: self, action: #selector(showPermissions))
-        guide.controlSize = .small
-        let privacy = CardView()
-        privacy.addRow(makeSettingRow(title: "权限说明", subtitle: "本地网络、剪贴板和文件访问。", control: guide))
-        addFullWidth(stack, privacy)
         updateClipboardUI()
         return stack
     }
@@ -773,7 +774,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         return s
     }
 
-    private func addSectionHeader(_ stack: NSStackView, _ title: String) {
+    private func addSectionHeader(_ stack: NSStackView, _ title: String, action: NSButton? = nil) {
         let l = NSTextField(labelWithString: title)
         l.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         l.textColor = .labelColor
@@ -786,9 +787,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         NSLayoutConstraint.activate([
             l.topAnchor.constraint(equalTo: wrap.topAnchor),
             l.bottomAnchor.constraint(equalTo: wrap.bottomAnchor),
-            l.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 4),
-            l.trailingAnchor.constraint(equalTo: wrap.trailingAnchor)
+            l.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 4)
         ])
+        if let action {
+            action.translatesAutoresizingMaskIntoConstraints = false
+            wrap.addSubview(action)
+            NSLayoutConstraint.activate([
+                action.centerYAnchor.constraint(equalTo: l.centerYAnchor),
+                action.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -4),
+                action.leadingAnchor.constraint(greaterThanOrEqualTo: l.trailingAnchor, constant: 8)
+            ])
+        } else {
+            l.trailingAnchor.constraint(equalTo: wrap.trailingAnchor).isActive = true
+        }
         addFullWidth(stack, wrap)
     }
 

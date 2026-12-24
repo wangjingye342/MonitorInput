@@ -13,9 +13,9 @@ permissions:
 jobs:
   macos:
     name: macOS (Apple Silicon)
-    # 候选版本和主分支在 Apple Silicon 上分别覆盖 macOS 15、26。
-    # 发布和手动触发时用 Intel 主机交叉构建，避免 ARM 队列阻塞发布。所有构建显式指定 arm64 并检查 DMG 内的架构。
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 'macos-15-intel' || startsWith(github.ref, 'refs/heads/release-') && 'macos-15' || 'macos-26' }}
+    # 候选版和正式版使用相同的 Apple Silicon 环境，主分支另测 macOS 26。
+    # 手动触发时在 Intel 主机交叉验证。所有构建显式指定 arm64 并检查 DMG 内的架构。
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'macos-15-intel' || (startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/release-')) && 'macos-15' || 'macos-26' }}
     steps:
       - uses: actions/checkout@v4
 

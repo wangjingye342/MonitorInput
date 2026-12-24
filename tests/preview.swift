@@ -159,16 +159,27 @@ func visibleLabels(_ view: NSView) -> [String] {
     return view.subviews.flatMap(visibleLabels)
 }
 let linkLabels = visibleLabels(content)
-precondition(["剪贴板同步", "同步图片", "同步文本", "同步文件", "单张图片上限", "同步状态", "权限说明"]
+precondition(["剪贴板同步", "同步图片", "同步文本", "同步文件", "单张图片上限", "同步状态"]
     .allSatisfy(linkLabels.contains))
 content.cacheDisplay(in:content.bounds,to:bitmap)
 try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-pairing.png"))
+// Verify the visible settings button opens the same window as the guide.
+func permissionButton(_ view: NSView) -> NSButton? {
+    if let button = view as? NSButton, button.title == "权限说明" { return button }
+    for child in view.subviews {
+        if let button = permissionButton(child) { return button }
+    }
+    return nil
+}
+let linkButton = permissionButton(content)!
+precondition(!linkButton.visibleRect.isEmpty)
+linkButton.performClick(nil)
 window.close()
-
-// The manual view uses the same layout as a merged first-use prompt.
-Permissions.showGuide()
 let guide = app.windows.first { $0.title == "MonitorInput · 权限说明" }!
 let privacy = guide.contentView!
+// cacheDisplay omits the standard panel background behind the content view.
+privacy.wantsLayer = true
+privacy.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
 privacy.layoutSubtreeIfNeeded()
 guide.displayIfNeeded()
 let headings = visibleLabels(privacy)
