@@ -23,7 +23,7 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "2.6.0"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "2.6.1"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -2209,7 +2209,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.6.0");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.6.1");
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 

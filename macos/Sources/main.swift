@@ -685,7 +685,9 @@ enum ClipboardSync {
         if session != active {
             stop()
             session = active
-            clipboard = ImageClipboard(.general, enabled: mask)
+            clipboard = ImageClipboard(.general, enabled: mask, isChatActive: {
+                ImageClipboard.isWeChat(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+            })
             mi_clip_observe { token, phase, kind, percent, result in
                 DispatchQueue.main.async {
                     guard ClipboardSync.session != nil else { return }
@@ -757,7 +759,7 @@ enum ClipboardSync {
             do {
                 switch type {
                 case .image:
-                    let outgoing = ImageClipboard.readOutgoing(limit: limit, received: received, snapshot: { index in
+                    let outgoing = ImageClipboard.readOutgoing(limit: limit, received: received, current: current, snapshot: { index in
                         DispatchQueue.main.sync { () -> ImageClipboard.Snapshot in
                             guard activeBoard === source else { return .cancelled }
                             return source.snapshot(expected, from: index)

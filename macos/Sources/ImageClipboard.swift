@@ -63,6 +63,17 @@ final class ImageClipboard {
         .png, .tiff, Kind("public.jpeg"), Kind("public.heic"), Kind("public.heif"),
         Kind("org.webmproject.webp"), Kind("com.microsoft.bmp"), Kind("com.compuserve.gif")
     ]
+    // Additional names used by apps that publish MIME types on the pasteboard.
+    // ImageIO must still identify a supported format from the actual bytes.
+    private static let representations = imageTypes + [
+        Kind("image/png"), Kind("image/jpeg"), Kind("image/tiff"), Kind("public.image")
+    ]
+    private static let chatIDs = ["com.tencent.xinwechat", "com.tencent.wechat", "com.tencent.weixin"]
+    static func isWeChat(_ identifier: String?) -> Bool {
+        guard let name = identifier?.lowercased() else { return false }
+        return chatIDs.contains { name == $0 || name.hasPrefix($0 + ".") }
+    }
+
     private static let excluded: Set<Kind> = [
         marker, Kind("NSFilesPromisePboardType"),
         Kind("com.apple.pasteboard.promised-file-url"), Kind("com.apple.pasteboard.promised-file-content-type"),
@@ -71,6 +82,11 @@ final class ImageClipboard {
         Kind("com.agilebits.onepassword"), Kind("de.petermaurer.TransientPasteboardType")
     ]
     private let board: NSPasteboard
+    private let isChatActive: () -> Bool
+    // Freeze representation choice for this changeCount, even if the user
+    // switches to another app before the sender takes its snapshot.
+    private var chatCopy = false
+    private var chatFile: URL?
     let enabled: Int32
     private(set) var announcedKind: ClipboardKind?
     private var lastChange: Int
@@ -80,7 +96,9 @@ final class ImageClipboard {
     private var awaitingTypesUntil: TimeInterval?
     private(set) var readFailed = false
 
-    init(_ board: NSPasteboard, enabled: Int32 = ClipboardKind.image.rawValue) {
+    init(_ board: NSPasteboard, enabled: Int32 = ClipboardKind.image.rawValue,
+         isChatActive: @escaping () -> Bool = { false }) {
+        self.isChatActive = isChatActive
         self.board = board
         self.enabled = enabled
         // Never replay the contents present at launch, opt-in, or reconnect.
@@ -99,19 +117,43 @@ final class ImageClipboard {
 
     // Classify before checking permissions. A disabled file or picture must
     // never fall back to sending its path or alternate text representation.
-    private static func classify(_ types: [Kind]) -> ClipboardKind? {
-        guard unrestricted(types) else { return nil }
-        if types.contains(.fileURL) { return .files }
+    private func classify(_ types: [Kind]) -> ClipboardKind? {
+        guard Self.unrestricted(types) else { return nil }
+        let pixels = Self.representations.contains { types.contains($0) }
+        if chatCopy && pixels { return .image }
+        if types.contains(.fileURL) { return chatFile == nil ? .files : .image }
         if types.contains(Kind("NSFilenamesPboardType")) { return nil }
-        if imageTypes.contains(where: { types.contains($0) }) { return .image }
+        if pixels { return .image }
         return types.contains(.string) ? .text : nil
+    }
+
+    // A bare chat file reference needs file consent too. Only reinterpret
+    // local image files in temporary or WeChat-owned locations. A Finder
+    // selection stays a file and retains the original name and bytes.
+    private static func localChatImage(_ raw: Data) -> URL? {
+        let localhost = Data("file://localhost/".utf8)
+        let local = raw.starts(with: localhost)
+            ? Data("file:///".utf8) + raw.dropFirst(localhost.count) : raw
+        guard raw.count <= 4096, let url = ClipboardContent.fileURL(local),
+              ["png","jpg","jpeg","webp","bmp","tif","tiff","heic","heif","gif"]
+                .contains(url.pathExtension.lowercased()) else { return nil }
+        let path = ClipboardContent.localPath(url.path)
+        let tmp = ClipboardContent.localPath(NSTemporaryDirectory())
+        if path.hasPrefix("/private/tmp/") || path.hasPrefix(tmp.hasSuffix("/") ? tmp : tmp + "/") {
+            return url
+        }
+        let parts = path.split(separator: "/")
+        guard parts.count >= 6, parts[0] == "Users", parts[2] == "Library",
+              ["Caches", "Containers", "Application Support"].contains(String(parts[3])),
+              isWeChat(String(parts[4])) else { return nil }
+        return url
     }
 
     private func currentItems(_ expected: UInt64, kind: ClipboardKind) -> [NSPasteboardItem]? {
         guard announced == expected, announcedKind == kind, enabled & kind.rawValue != 0,
-              sequence == expected, let types = board.types, Self.classify(types) == kind,
+              sequence == expected, let types = board.types, classify(types) == kind,
               let items = board.pasteboardItems, (1...(kind == .files ? 32 : 1)).contains(items.count),
-              items.allSatisfy({ Self.classify($0.types) == kind }), sequence == expected
+              items.allSatisfy({ classify($0.types) == kind }), sequence == expected
         else { return nil }
         return items
     }
@@ -119,6 +161,9 @@ final class ImageClipboard {
     func textSnapshot(_ expected: UInt64) -> Data? {
         guard let items = currentItems(expected, kind: .text),
               let data = items[0].data(forType: .string), sequence == expected else { return nil }
+        // Empty plain-text placeholders sometimes accompany a rich chat
+        // selection. Never substitute a filename or HTML markup for them.
+        if chatCopy && (data.isEmpty || data == Data([0])) { return nil }
         return data
     }
 
@@ -144,6 +189,8 @@ final class ImageClipboard {
             lastChange = change
             announced = nil
             announcedKind = nil
+            chatCopy = isChatActive()
+            chatFile = nil
             readFailed = false
             // A screenshot tool can clear the pasteboard before declaring
             // representations, without a second ownership change.
@@ -156,7 +203,27 @@ final class ImageClipboard {
         }
         guard let types = board.types, !types.isEmpty else { return nil }
         awaitingTypesUntil = nil
-        guard let kind = Self.classify(types), enabled & kind.rawValue != 0,
+        guard Self.unrestricted(types) else { return nil }
+        chatCopy = chatCopy || types.contains { Self.isWeChat($0.rawValue) }
+        // Prefer the actual image, without requesting the companion URL.
+        // A union of types from separate items isn't one chat image.
+        if chatCopy && types.contains(where: { Self.representations.contains($0) }) {
+            guard let items = board.pasteboardItems, !items.isEmpty else {
+                awaitingTypesUntil = deadline
+                return nil
+            }
+            guard items.count == 1, classify(items[0].types) == .image else { return nil }
+        } else if types.contains(.fileURL), enabled & ClipboardKind.files.rawValue != 0,
+                  let items = board.pasteboardItems, items.count == 1,
+                  Self.unrestricted(items[0].types),
+                  let data = items[0].data(forType: .fileURL), data.count <= 4096 {
+            // An input method may republish a temporary reference right
+            // after a copy. Don't announce it or open its file. Incoming
+            // image repair has a separate, stricter check in mayRepair().
+            if let raw = String(data: data, encoding: .utf8), Self.isWeTypeImageURL(raw) { return nil }
+            if chatCopy { chatFile = Self.localChatImage(data) }
+        }
+        guard let kind = classify(types), enabled & kind.rawValue != 0,
               board.changeCount == change else { return nil }
         announcedKind = kind
         announced = UInt64(bitPattern: Int64(change))
@@ -166,19 +233,26 @@ final class ImageClipboard {
     enum Snapshot {
         case cancelled, pending
         case image(Data, next: Int)
+        case localChatImage(URL)
     }
 
-    // One representation at a time. Never read a second item, a filename,
-    // text, or anything marked as private, transient or already synchronized.
+    // Never combine two items or fall back from broken inline image data
+    // to a file or text. The optional file-only route requires both grants.
     func snapshot(_ expected: UInt64, from start: Int = 0) -> Snapshot {
         guard announced == expected, announcedKind == .image, sequence == expected else { return .cancelled }
         guard let types = board.types, !types.isEmpty else { return .pending }
-        guard Self.classify(types) == .image else { return .cancelled }
+        guard classify(types) == .image else { return .cancelled }
         guard let items = board.pasteboardItems, !items.isEmpty else { return .pending }
-        guard items.count == 1, Self.classify(items[0].types) == .image else { return .cancelled }
+        guard items.count == 1, classify(items[0].types) == .image else { return .cancelled }
         let item = items[0]
-        for index in Self.imageTypes.indices.dropFirst(start) {
-            let type = Self.imageTypes[index]
+        if let url = chatFile {
+            guard start == 0, enabled & ClipboardKind.files.rawValue != 0,
+                  item.types.contains(.fileURL), let data = item.data(forType: .fileURL),
+                  Self.localChatImage(data) == url, sequence == expected else { return .cancelled }
+            return .localChatImage(url)
+        }
+        for index in Self.representations.indices.dropFirst(start) {
+            let type = Self.representations[index]
             guard item.types.contains(type) else { continue }
             guard sequence == expected else { return .cancelled }
             guard let data = item.data(forType: type), !data.isEmpty else { continue }
@@ -338,6 +412,7 @@ final class ImageClipboard {
     // coalesces duplicate notifications for a given pasteboard change.
     static func readOutgoing(limit: Int, received: [Fingerprint] = [],
                              pause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+                             current: () -> Bool = { true },
                              snapshot: (Int) -> Snapshot) -> Outgoing {
         let deadline = ProcessInfo.processInfo.systemUptime + 0.55
         attempts: for delay in [0.0, 0.04, 0.10, 0.20] {
@@ -346,10 +421,31 @@ final class ImageClipboard {
                 pause(delay)
             }
             var index = 0
-            while index < imageTypes.count {
+            while index < representations.count {
                 switch snapshot(index) {
                 case .cancelled: return .ignore
                 case .pending: continue attempts
+                case .localChatImage(let url):
+                    // This runs on the worker. Reuse the file adapter's local
+                    // volume, placeholder, symlink and file-identity checks.
+                    do {
+                        let file = try ClipboardContent.Outgoing([url], current: current)
+                        guard file.size <= ClipboardContent.automaticLimit else { return .tooLarge }
+                        guard file.size > 0, current() else { return .unreadable }
+                        var bytes = Data(count: file.size)
+                        try bytes.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
+                            for offset in stride(from: 0, to: buffer.count, by: 1024 * 1024) {
+                                guard current() else { throw ClipboardContent.Failure.unavailable }
+                                let end = min(buffer.count, offset + 1024 * 1024)
+                                let slice = UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<end])
+                                try file.read(index: 0, offset: offset, into: slice)
+                            }
+                        }
+                        guard current() else { return .ignore }
+                        let result = outgoing(bytes, limit: limit, received: received)
+                        if case .ignore = result { return .unreadable }
+                        return result
+                    } catch { return current() ? .unreadable : .ignore }
                 case .image(let data, let next):
                     let result = autoreleasepool { outgoing(data, limit: limit, received: received) }
                     // A bad PNG needn't discard a good TIFF on the same item.

@@ -223,8 +223,153 @@ struct ClipboardTests {
         precondition(echo.commit(decoded, expected: echo.sequence, authorized: { true }))
         precondition(board.data(forType: .png) == decoded.png && board.data(forType: .tiff) == decoded.tiff)
         precondition(board.data(forType: ImageClipboard.marker) == Data([1]) && echo.poll() == nil)
+        try testChatImages(png: png, tiff: tiff, limit: limit)
         try testContent(board, png: png)
         print("Private pasteboard, images, text, files, consent, cache and replacement checks passed.")
+    }
+
+    private static func testChatImages(png: Data, tiff: Data, limit: Int) throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let chat = ImageClipboard(board, enabled: 7, isChatActive: { true })
+        let images = ImageClipboard(board, enabled: 1, isChatActive: { true })
+        let noImages = ImageClipboard(board, enabled: 6, isChatActive: { true })
+        let finder = ImageClipboard(board, enabled: 7)
+        let path = "/tmp/MI-chat-\(UUID().uuidString).png"
+        let url = "file://" + path
+        func publish(_ items: NSPasteboardItem...) {
+            board.clearContents()
+            precondition(board.writeObjects(items))
+        }
+        func reference(_ value: String) -> NSPasteboardItem {
+            let item = NSPasteboardItem()
+            precondition(item.setString(value, forType: .fileURL))
+            return item
+        }
+        func mixed(_ value: String, bytes: Data) -> NSPasteboardItem {
+            let item = reference(value)
+            precondition(item.setData(bytes, forType: .png))
+            precondition(item.setString("never send a path", forType: .string))
+            return item
+        }
+        func verifyImage(_ source: ImageClipboard, bytes: Data, afterPoll: () -> Void = {}) {
+            guard let seq = source.poll(), source.announcedKind == .image
+            else { fatalError("Chat image was not identified as an image") }
+            afterPoll()
+            guard case .image(let data, _) = source.snapshot(seq), data == bytes,
+                  source.fileSnapshot(seq) == nil, source.textSnapshot(seq) == nil,
+                  case .send(let converted) = ImageClipboard.readOutgoing(limit: limit,
+                      pause: { _ in fatalError("Unexpected image retry") },
+                      snapshot: { source.snapshot(seq, from: $0) }),
+                  ImageClipboard.incoming(converted) != nil, source.stillEligible(seq),
+                  source.poll() == nil else { fatalError("Chat image was not delivered as pixels") }
+        }
+
+        // The advertised file does not exist. Both the file and text
+        // representations must be ignored when copying the chat image.
+        var chatActive = true
+        let switching = ImageClipboard(board, enabled: 7, isChatActive: { chatActive })
+        publish(mixed(url, bytes: png))
+        verifyImage(chat, bytes: png)
+        verifyImage(images, bytes: png)
+        verifyImage(switching, bytes: png) { chatActive = false }
+        precondition(noImages.poll() == nil)
+        let selected = finder.poll()!
+        precondition(finder.announcedKind == .files && finder.fileSnapshot(selected)?.first?.path == path)
+        publish(mixed(url, bytes: png))
+        let fileCopy = switching.poll()!
+        chatActive = true
+        precondition(switching.announcedKind == .files && switching.fileSnapshot(fileCopy)?.first?.path == path)
+        let tagged = mixed(url, bytes: png)
+        precondition(tagged.setData(Data([1]), forType: .init("com.tencent.xinWeChat.message")))
+        publish(tagged)
+        verifyImage(finder, bytes: png)
+        publish(mixed("invalid reference", bytes: png))
+        verifyImage(chat, bytes: png)
+
+        let legacy = NSPasteboardItem()
+        precondition(legacy.setPropertyList([path], forType: .init("NSFilenamesPboardType")))
+        precondition(legacy.setData(tiff, forType: .tiff))
+        publish(legacy)
+        verifyImage(chat, bytes: tiff)
+        precondition(noImages.poll() == nil)
+
+        publish(mixed(url, bytes: Data("bad".utf8)))
+        let broken = chat.poll()!
+        let result = ImageClipboard.readOutgoing(limit: limit, pause: { _ in }) {
+            chat.snapshot(broken, from: $0)
+        }
+        guard case .unreadable = result, chat.textSnapshot(broken) == nil, chat.fileSnapshot(broken) == nil
+        else { fatalError("Invalid chat image fell back to another representation") }
+
+        for type in [ImageClipboard.marker, .init("org.nspasteboard.ConcealedType"),
+                     .init("org.nspasteboard.TransientType"), .init("com.apple.is-remote-clipboard"),
+                     .init("com.apple.pasteboard.promised-file-url"), .init("com.logitech.flow")] {
+            let item = mixed(url, bytes: png)
+            precondition(item.setData(Data([1]), forType: type))
+            publish(item)
+            precondition(chat.poll() == nil)
+        }
+        publish(reference(url + ".txt"))
+        let file = chat.poll()!
+        precondition(chat.announcedKind == .files && chat.fileSnapshot(file)?.first?.path == path + ".txt")
+
+        // Multiple items cannot be flattened to a single chat preview.
+        let text = NSPasteboardItem()
+        precondition(text.setString("second item", forType: .string))
+        for second in [text, mixed(url + ".png", bytes: png)] {
+            publish(mixed(url, bytes: png), second)
+            if let seq = chat.poll() {
+                guard case .cancelled = chat.snapshot(seq), !chat.stillEligible(seq)
+                else { fatalError("Exported part of a multiple selection as an image") }
+                if let urls = chat.fileSnapshot(seq) { precondition(urls.count == 2) }
+            }
+        }
+
+        let mime = reference("invalid reference")
+        precondition(mime.setData(png, forType: .init("image/png")))
+        publish(mime)
+        verifyImage(chat, bytes: png)
+
+        // A single temporary chat image without inline data needs both
+        // grants. It is decoded as pixels and never sent as a path.
+        let fm = FileManager.default
+        let temp = fm.temporaryDirectory.appendingPathComponent("MI-chat-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: temp) }
+        let photo = temp.appendingPathComponent("图片.png")
+        try png.write(to: photo)
+        for value in [photo.absoluteString, photo.absoluteString.replacingOccurrences(of: "file:///", with: "file://localhost/")] {
+            publish(reference(value))
+            guard let seq = chat.poll(), chat.announcedKind == .image,
+                  images.poll() == nil, noImages.poll() == nil,
+                  case .send(let converted) = ImageClipboard.readOutgoing(limit: limit,
+                      snapshot: { chat.snapshot(seq, from: $0) }),
+                  ImageClipboard.incoming(converted) != nil, chat.stillEligible(seq)
+            else { fatalError("Chat image URL was not decoded under both grants") }
+        }
+        let alias = temp.appendingPathComponent("link.png")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: photo)
+        publish(reference(alias.absoluteString))
+        let unsafe = chat.poll()!
+        guard case .unreadable = ImageClipboard.readOutgoing(limit: limit,
+            snapshot: { chat.snapshot(unsafe, from: $0) })
+        else { fatalError("Followed a chat symlink") }
+        let garbage = temp.appendingPathComponent("invalid.png")
+        try Data("not a picture".utf8).write(to: garbage)
+        publish(reference(garbage.absoluteString))
+        let bad = chat.poll()!
+        guard case .unreadable = ImageClipboard.readOutgoing(limit: limit,
+            snapshot: { chat.snapshot(bad, from: $0) })
+        else { fatalError("Sent invalid local picture") }
+        print("WeChat inline images, URL-only pictures, Finder preservation, opt-outs, stale copies and WeType filtering passed.")
+
+        // With file sync enabled, a competing WeType reference must not
+        // queue an unsupported-file notification or disable image repair.
+        publish(reference("file:///tmp/WeType/cache/photo.png"))
+        let replacement = chat.sequence
+        precondition(chat.poll() == nil && finder.poll() == nil)
+        precondition(chat.mayRepair(previous: replacement - 1, current: replacement))
     }
 
     static func testContent(_ board: NSPasteboard, png: Data) throws {
