@@ -192,7 +192,7 @@ uint64_t mi_clip_last_activity(void) {
 static void activity(Activity *a,int phase,int percent,int result) {
     acquire();
     MIClipActivity fn=NULL;
-    if (observer && a->epoch==active.epoch && active.sequence &&
+    if (a->epoch==active.epoch && active.sequence &&
         (a->kind==MI_CLIP_IMAGE || a->kind==MI_CLIP_FILES || a->kind==MI_CLIP_TEXT) &&
         (active.enabled&a->kind)) {
         if (!a->token && phase!=MI_CLIP_HIDE) a->token=++last_activity;
@@ -204,7 +204,19 @@ static void activity(Activity *a,int phase,int percent,int result) {
 // The adapter calls this synchronously on the sender, never from the UI.
 // There is exactly one sender. No other worker touches this read context.
 static Activity *preparing;
+static const Config *source_config;
+static int offer_result;
 static uint64_t preparing_sequence;
+void mi_clip_rendered(uint64_t expected,uint64_t current) {
+    if (!source_config || expected!=preparing_sequence || !current || current==expected) return;
+    acquire();
+    if (active.epoch==source_config->epoch && seen && latest==expected) {
+        latest=current;
+        has_work=1;
+        notify();
+    }
+    release();
+}
 void mi_clip_preparing(uint64_t expected,int kind) {
     if (!preparing || expected!=preparing_sequence || preparing->token) return;
     preparing->kind=kind;
@@ -323,6 +335,7 @@ static int valid_files(const uint8_t *p,size_t n) {
 }
 
 static size_t item_limit(const Config *c,int kind) {
+    if (kind==MI_CLIP_FILES) return MI_CLIP_AUTO_FILES;
     return kind==MI_CLIP_TEXT ? 1024*1024 : c->limit;
 }
 static int valid_item(int kind,const uint8_t *data,size_t n) {
@@ -348,7 +361,7 @@ static int result_for(int kind,int sending) {
 // Each MAC covers its own, distinct transcript length. No content leaves the
 // client until the peer has authenticated the fresh challenge.
 enum { HELLO=32, REQUEST=48, ANSWER=73, RESPONSE=89, RESULT=90, TOTAL=106,
-       ACCEPT_ITEM=1, OVER_LIMIT=2, APPLIED=3, SKIPPED=4, NOT_ENABLED=5 };
+       ACCEPT_ITEM=1, OVER_LIMIT=2, APPLIED=3, SKIPPED=4, NOT_ENABLED=5, STAGED=6, NO_SPACE=7 };
 static void sign_prefix(const Config *c,uint8_t *wire,int end) {
     crypto_blake2b_keyed(wire+end,16,c->auth,32,wire,end);
 }
@@ -357,32 +370,47 @@ static int verify_prefix(const Config *c,const uint8_t *wire,int end) {
     crypto_blake2b_keyed(proof,16,c->auth,32,wire,end);
     return !crypto_verify16(wire+end,proof);
 }
+static int handshake(Socket sock,const Config *c,uint8_t wire[TOTAL],size_t n) {
+    uint32_t size=htonl((uint32_t)n);
+    if (!prepare(sock) || !random_nonce(wire+4) || !dial(sock,c)) return MI_CLIP_UNREACHABLE;
+    memcpy(wire+28,&size,4);
+    sign_prefix(c,wire,HELLO);
+    uint64_t end=millis()+4000;
+    if (!transfer(sock,1,wire,REQUEST,end,c)) return MI_CLIP_UNREACHABLE;
+    if (!transfer(sock,0,wire+REQUEST,RESPONSE-REQUEST,end,c))
+        return wire[3]=='2' ? MI_CLIP_UPDATE_REQUIRED : MI_CLIP_UNREACHABLE;
+    if (!verify_prefix(c,wire,ANSWER)) return MI_CLIP_UNREACHABLE;
+    if (wire[ANSWER-1]==OVER_LIMIT) return MI_CLIP_LIMIT;
+    if (wire[ANSWER-1]==NOT_ENABLED) return MI_CLIP_DECLINED;
+    if (wire[ANSWER-1]!=ACCEPT_ITEM) return MI_CLIP_UNREACHABLE;
+    return 0;
+}
+static int get_reply(Socket sock,const Config *c,uint8_t wire[TOTAL],int expected,int success) {
+    if (!transfer(sock,0,wire+RESPONSE,TOTAL-RESPONSE,millis()+8000,c) ||
+        !verify_prefix(c,wire,RESULT)) return MI_CLIP_UNREACHABLE;
+    if (wire[RESULT-1]==NO_SPACE) return MI_CLIP_NO_SPACE;
+    return wire[RESULT-1]==expected ? success : MI_CLIP_SKIPPED;
+}
+static int send_reply(Socket sock,const Config *c,uint8_t wire[TOTAL],int result) {
+    wire[RESULT-1]=(uint8_t)result;
+    sign_prefix(c,wire,RESULT);
+    return transfer(sock,1,wire+RESPONSE,TOTAL-RESPONSE,millis()+2000,c);
+}
 static int upload(Socket sock,const Config *c,uint64_t seq,int kind,uint8_t *payload,size_t n,Activity *a) {
     activity(a,MI_CLIP_SENDING,-1,0);
     no_delay(sock);
     uint8_t wire[TOTAL]="MIC1",tag[16];
     if (kind==MI_CLIP_TEXT) wire[2]='T';
     if (kind==MI_CLIP_FILES) wire[2]='F';
-    uint32_t size=htonl((uint32_t)n);
-    if (!prepare(sock) || !random_nonce(wire+4) || !dial(sock,c)) return MI_CLIP_UNREACHABLE;
-    memcpy(wire+28,&size,4);
-    sign_prefix(c,wire,HELLO);
-    uint64_t end=millis()+4000;
-    if (!transfer(sock,1,wire,REQUEST,end,c) ||
-        !transfer(sock,0,wire+REQUEST,RESPONSE-REQUEST,end,c) ||
-        !verify_prefix(c,wire,ANSWER)) return MI_CLIP_UNREACHABLE;
-    if (wire[ANSWER-1]==OVER_LIMIT) return MI_CLIP_LIMIT;
-    if (wire[ANSWER-1]==NOT_ENABLED) return MI_CLIP_DECLINED;
-    if (wire[ANSWER-1]!=ACCEPT_ITEM) return MI_CLIP_UNREACHABLE;
+    int result=handshake(sock,c,wire,n);
+    if (result) return result;
     crypto_aead_lock(payload,tag,c->data,wire+REQUEST,wire,RESPONSE,payload,n);
     if (!valid(c) || c->sequence()!=seq) return MI_CLIP_SKIPPED;
-    end=millis()+25000;
+    uint64_t end=millis()+25000;
     activity(a,MI_CLIP_SENDING,0,0);
     if (!transfer(sock,1,tag,16,end,c) || !transfer_bytes(sock,1,payload,n,end,c,a)) return MI_CLIP_UNREACHABLE;
     activity(a,MI_CLIP_WAITING,-1,0);
-    if (!transfer(sock,0,wire+RESPONSE,TOTAL-RESPONSE,millis()+8000,c) ||
-        !verify_prefix(c,wire,RESULT)) return MI_CLIP_UNREACHABLE;
-    return wire[RESULT-1]==APPLIED ? result_for(kind,1) : MI_CLIP_SKIPPED;
+    return get_reply(sock,c,wire,APPLIED,result_for(kind,1));
 }
 // Only the receiver thread can publish authenticated content. The native
 // adapter rechecks the sequence while it holds the clipboard open.
@@ -392,7 +420,7 @@ static int publish(const Config *c,uint64_t expected,int kind,const uint8_t *pay
     committed_sequence=0;
     write_epoch=c->epoch;
     release();
-    int ok=mi_clip_can_write() && c->writeAny(expected,kind,payload,n);
+    int ok=mi_clip_can_write() ? c->writeAny(expected,kind,payload,n) : 0;
     acquire();
     write_epoch=0;
     release();
@@ -442,26 +470,261 @@ static void watch_paste(Socket server,const Config *c,uint64_t previous,
     }
 }
 
+// MIF2 carries an authenticated manifest, an authenticated staging reply,
+// then a sequence of authenticated chunks. No advertised length is ever
+// used to allocate a file-sized buffer. The two adapters only need to hold
+// a handle to the file currently being copied.
+enum { MANIFEST_MAX=4+32*(6+240), FILE_CHUNK=1024*1024 };
+typedef struct {
+    unsigned count;
+    uint32_t sizes[32];
+    uint64_t total;
+} FileList;
+typedef struct {
+    MIClipFileBegin begin;
+    MIClipFileWrite write;
+    MIClipFileEnd end;
+} FileSink;
+static FileSink file_sink;
+static MIClipConfirmPrompt prompt;
+static uint64_t pending_token;
+static int response;
+void mi_clip_file_sink(MIClipFileBegin begin,MIClipFileWrite write,MIClipFileEnd end) {
+    acquire();
+    file_sink=(FileSink){begin,write,end};
+    release();
+}
+void mi_clip_confirm_handler(MIClipConfirmPrompt handler) {
+    acquire();
+    prompt=handler;
+    release();
+}
+void mi_clip_confirm(uint64_t token,int allow) {
+    acquire();
+    if (token && pending_token==token && token==last_activity && !response)
+        response=allow ? 1 : -1;
+    release();
+}
+
+static int file_list(FileList *list,const uint8_t *p,size_t n) {
+    if (!p || n<4 || n>MANIFEST_MAX) return 0;
+    list->count=number(p);
+    list->total=0;
+    if (!list->count || list->count>32) return 0;
+    p+=4;
+    n-=4;
+    for (unsigned i=0;i<list->count;i++) {
+        if (n<6) return 0;
+        size_t len=(size_t)p[0]*256+p[1];
+        list->sizes[i]=number(p+2);
+        list->total+=list->sizes[i];
+        if (len>n-6 || !allowed_name(p+6,len)) return 0;
+        p+=6+len;
+        n-=6+len;
+    }
+    return n==0;
+}
+
+// A choice expires with this particular copy, token and link session. The
+// native UI is asynchronous. Never block its thread or hold a clipboard lock.
+#ifndef MI_CLIP_CONFIRM_MS
+#define MI_CLIP_CONFIRM_MS 30000
+#endif
+static int approved(const Config *c,uint64_t expected,const FileList *files,Activity *a) {
+    acquire();
+    MIClipConfirmPrompt handler=prompt;
+    int show=handler && a->token && a->token==last_activity &&
+             active.epoch==c->epoch && expected==latest;
+    if (show) {
+        pending_token=a->token;
+        response=0;
+    }
+    release();
+    if (!show) return 0;
+    uint64_t until=millis()+MI_CLIP_CONFIRM_MS;
+    handler(a->token,files->count,files->total);
+    for (;;) {
+        int current=valid(c) && c->sequence()==expected;
+        acquire();
+        int stale=!current || millis()>=until || active.epoch!=c->epoch || latest!=expected ||
+                  last_activity!=a->token || pending_token!=a->token || handler!=prompt;
+        int choice=response;
+        if (stale || choice) pending_token=0;
+        release();
+        if (stale || choice) return !stale && choice>0;
+#ifdef _WIN32
+        Sleep(50);
+#else
+        usleep(50000);
+#endif
+    }
+}
+
+// Monocypher incremental AEAD advances the stream on every record. Both
+// ends derive the same record ordering and final length from the manifest.
+// The handshake is associated data for every record, including the first.
+typedef struct {
+    const Config *config;
+    Socket sock;
+    uint64_t seq;
+    uint8_t wire[TOTAL];
+    crypto_aead_ctx cipher;
+    Activity *activity;
+} Stream;
+static int record_io(Stream *s,int sending,uint8_t *buf,size_t n) {
+    uint8_t tag[16];
+    uint64_t end=millis()+25000;
+    if (sending) crypto_aead_write(&s->cipher,buf,tag,s->wire,RESPONSE,buf,n);
+    return transfer(s->sock,sending,tag,sizeof tag,end,s->config) &&
+           transfer(s->sock,sending,buf,n,end,s->config) &&
+           (sending || !crypto_aead_read(&s->cipher,buf,tag,s->wire,RESPONSE,buf,n));
+}
+static int still_current(const Stream *s) {
+    return valid(s->config) && s->config->sequence()==s->seq;
+}
+static int stream_body(Stream *s,const FileList *list,void *ctx,MIClipFileRead read_file,
+                       MIClipFileWrite write_file) {
+    uint8_t *buf=malloc(FILE_CHUNK);
+    if (!buf) return MI_CLIP_NO_SPACE;
+    uint64_t done=0;
+    int sending=read_file!=NULL,previous=0,result=0;
+    for (unsigned i=0;i<list->count && !result;i++) {
+        for (uint64_t offset=0;offset<list->sizes[i];) {
+            size_t n=(size_t)(list->sizes[i]-offset);
+            if (n>FILE_CHUNK) n=FILE_CHUNK;
+            if (!still_current(s)) { result=MI_CLIP_SKIPPED; break; }
+            if (sending && read_file(ctx,i,offset,buf,n)!=1) { result=MI_CLIP_FILE_UNAVAILABLE; break; }
+            if (!record_io(s,sending,buf,n)) { result=MI_CLIP_UNREACHABLE; break; }
+            if (!sending && write_file(ctx,i,offset,buf,n)!=1) { result=MI_CLIP_NO_SPACE; break; }
+            offset+=n;
+            done+=n;
+            int percent=(int)(done*100/list->total);
+            if (percent>previous) {
+                activity(s->activity,sending ? MI_CLIP_SENDING : MI_CLIP_RECEIVING,percent,0);
+                previous=percent;
+            }
+        }
+    }
+    crypto_wipe(buf,FILE_CHUNK);
+    free(buf);
+    return result;
+}
+static int send_stream(Stream *s,const FileList *list,const uint8_t *manifest,size_t n,
+                       void *ctx,MIClipFileRead reader) {
+    const Config *c=s->config;
+    activity(s->activity,MI_CLIP_SENDING,-1,0);
+    no_delay(s->sock);
+    memcpy(s->wire,"MIF2",4);
+    int result=handshake(s->sock,c,s->wire,n);
+    if (result) return result;
+    if (!still_current(s)) return MI_CLIP_SKIPPED;
+    uint8_t names[MANIFEST_MAX];
+    memcpy(names,manifest,n);
+    crypto_aead_init_x(&s->cipher,c->data,s->wire+REQUEST);
+    int sent=record_io(s,1,names,n);
+    crypto_wipe(names,n);
+    if (!sent) return MI_CLIP_UNREACHABLE;
+    result=get_reply(s->sock,c,s->wire,STAGED,0);
+    if (result) return result;
+    activity(s->activity,MI_CLIP_SENDING,0,0);
+    result=stream_body(s,list,ctx,reader,NULL);
+    if (result) return result;
+    activity(s->activity,MI_CLIP_WAITING,-1,0);
+    return get_reply(s->sock,c,s->wire,APPLIED,MI_CLIP_SENT_FILES);
+}
+int mi_clip_offer_files(uint64_t expected,const uint8_t *manifest,size_t n,void *ctx,MIClipFileRead reader) {
+    const Config *c=source_config;
+    if (!c || !preparing || offer_result || expected!=preparing_sequence ||
+        !(c->enabled&MI_CLIP_FILES)) return 1;
+    mi_clip_preparing(expected,MI_CLIP_FILES);
+    FileList list;
+    if (!file_list(&list,manifest,n)) { offer_result=MI_CLIP_UNSUPPORTED; return 1; }
+    if (list.total>MI_CLIP_MAX_BATCH) { offer_result=MI_CLIP_BATCH_LIMIT; return 1; }
+    if (n+list.total<=MI_CLIP_AUTO_FILES) return 0;
+    offer_result=MI_CLIP_CANCELLED;
+    if (!reader || !valid(c) || c->sequence()!=expected) return 1;
+    if (list.total>MI_CLIP_AUTO_FILES && !approved(c,expected,&list,preparing)) return 1;
+    Stream stream={.config=c,.seq=expected,.activity=preparing};
+    if (!still_current(&stream)) return 1;
+    stream.sock=socket(AF_INET,SOCK_STREAM,0);
+    offer_result=MI_CLIP_UNREACHABLE;
+    if (stream.sock!=BAD_SOCKET) {
+        offer_result=send_stream(&stream,&list,manifest,n,ctx,reader);
+        close_socket(stream.sock);
+        crypto_wipe(&stream,sizeof stream);
+    }
+    return 1;
+}
+
+static int receive_stream(Stream *s,size_t n,FileSink sink) {
+    const Config *c=s->config;
+    uint8_t names[MANIFEST_MAX];
+    FileList list;
+    crypto_aead_init_x(&s->cipher,c->data,s->wire+REQUEST);
+    int ok=record_io(s,0,names,n) && file_list(&list,names,n) &&
+           list.total<=MI_CLIP_MAX_BATCH && list.total+n>MI_CLIP_AUTO_FILES && still_current(s);
+    void *ctx=NULL;
+    if (ok) {
+        acquire();
+        committed_sequence=0;
+        write_epoch=c->epoch;
+        release();
+        if (mi_clip_can_write()) ctx=sink.begin(s->seq,names,n);
+    }
+    crypto_wipe(names,n);
+    int result=ok ? MI_CLIP_NO_SPACE : MI_CLIP_SKIPPED;
+    if (ctx) {
+        result=MI_CLIP_UNREACHABLE;
+        if (send_reply(s->sock,c,s->wire,STAGED))
+            result=stream_body(s,&list,ctx,NULL,sink.write);
+        if (!result && !still_current(s)) result=MI_CLIP_SKIPPED;
+        if (!result) activity(s->activity,MI_CLIP_APPLYING,-1,0);
+        int committed=sink.end(ctx,!result);
+        if (!result) result=committed==1 ? MI_CLIP_RECEIVED_FILES : MI_CLIP_SKIPPED;
+    }
+    acquire();
+    write_epoch=0;
+    release();
+    report(c,result);
+    activity(s->activity,MI_CLIP_DONE,-1,result);
+    send_reply(s->sock,c,s->wire,result==MI_CLIP_RECEIVED_FILES ? APPLIED :
+                                  result==MI_CLIP_NO_SPACE ? NO_SPACE : SKIPPED);
+    return result;
+}
+
 static void receive_item(Socket server,Socket sock,const Config *c) {
     no_delay(sock);
     uint8_t wire[TOTAL],tag[16];
     uint64_t expected=c->sequence(),started=millis(),end=started+4000;
     if (!transfer(sock,0,wire,REQUEST,end,c) ||
         !verify_prefix(c,wire,HELLO) || !random_nonce(wire+REQUEST)) return;
+    int streaming=!memcmp(wire,"MIF2",4);
     int kind=!memcmp(wire,"MIC1",4) ? MI_CLIP_IMAGE : !memcmp(wire,"MIT1",4) ? MI_CLIP_TEXT :
-             !memcmp(wire,"MIF1",4) ? MI_CLIP_FILES : 0;
+             (streaming || !memcmp(wire,"MIF1",4)) ? MI_CLIP_FILES : 0;
     size_t n=number(wire+28);
     if (!kind || !n) return;
     // Refuse unsupported types and oversized items before allocation or upload.
-    int accepted=(c->enabled&kind)!=0;
+    acquire();
+    FileSink sink=file_sink;
+    release();
+    int accepted=(c->enabled&kind) && (!streaming || (sink.begin && sink.write && sink.end));
+    size_t limit=streaming ? MANIFEST_MAX : item_limit(c,kind);
     int watching=kind==MI_CLIP_IMAGE && c->replacement;
-    wire[ANSWER-1]=!accepted ? NOT_ENABLED : n>item_limit(c,kind) ? OVER_LIMIT : ACCEPT_ITEM;
+    wire[ANSWER-1]=!accepted ? NOT_ENABLED : n>limit ? OVER_LIMIT : ACCEPT_ITEM;
     sign_prefix(c,wire,ANSWER);
     if (!transfer(sock,1,wire+REQUEST,RESPONSE-REQUEST,end,c) || !accepted) return;
     Activity a={c->epoch,0,kind};
-    if (n>item_limit(c,kind)) {
+    if (n>limit) {
         report(c,MI_CLIP_LIMIT);
         activity(&a,MI_CLIP_DONE,-1,MI_CLIP_LIMIT);
+        return;
+    }
+    if (streaming) {
+        Stream stream={.config=c,.sock=sock,.seq=expected,.activity=&a};
+        memcpy(stream.wire,wire,RESPONSE);
+        activity(&a,MI_CLIP_RECEIVING,0,0);
+        receive_stream(&stream,n,sink);
+        crypto_wipe(&stream,sizeof stream);
         return;
     }
     uint8_t *payload=malloc(n);
@@ -471,7 +734,7 @@ static void receive_item(Socket server,Socket sock,const Config *c) {
     if (transfer(sock,0,tag,16,end,c) && transfer_bytes(sock,0,payload,n,end,c,&a) &&
         !crypto_aead_unlock(payload,tag,c->data,wire+REQUEST,wire,RESPONSE,payload,n)) {
         activity(&a,MI_CLIP_APPLYING,-1,0);
-        int ok=0,repaired=0;
+        int ok=0,repaired=0,no_space=0;
         uint64_t written=0;
         uint8_t digest[16];
         if (valid_item(kind,payload,n) && valid(c)) {
@@ -479,6 +742,7 @@ static void receive_item(Socket server,Socket sock,const Config *c) {
             ok=publish(c,expected,kind,payload,n);
             if (!ok && watching && millis()-started<3000)
                 ok=repaired=repair(c,expected,c->sequence(),payload,n);
+            if (ok<0) { no_space=1; ok=0; }
             if (ok) {
                 if (watching) {
                     acquire();
@@ -489,12 +753,11 @@ static void receive_item(Socket server,Socket sock,const Config *c) {
                 suppress_echo(c,kind,digest);
             }
         }
-        int result=repaired ? MI_CLIP_RECOVERED : ok ? result_for(kind,0) : MI_CLIP_SKIPPED;
+        int result=repaired ? MI_CLIP_RECOVERED : ok ? result_for(kind,0) :
+                   no_space ? MI_CLIP_NO_SPACE : MI_CLIP_SKIPPED;
         report(c,result);
         activity(&a,MI_CLIP_DONE,-1,result);
-        wire[RESULT-1]=ok ? APPLIED : SKIPPED;
-        sign_prefix(c,wire,RESULT);
-        transfer(sock,1,wire+RESPONSE,TOTAL-RESPONSE,millis()+2000,c);
+        send_reply(sock,c,wire,ok ? APPLIED : no_space ? NO_SPACE : SKIPPED);
         if (ok && !repaired && watching)
             watch_paste(server,c,written,payload,n,digest,&a);
     } else {
@@ -516,12 +779,21 @@ static WORKER sender(void *unused) {
         size_t n=0;
         int kind=0,result=0;
         Activity a={c.epoch,0,0};
+        source_config=&c;
+        offer_result=0;
         preparing=&a;
         preparing_sequence=seq;
         uint8_t *payload=c.readAny(seq,c.limit,c.enabled,&kind,&n);
         preparing=NULL;
+        source_config=NULL;
         a.kind=kind ? kind : a.kind;
-        if (n==SIZE_MAX) {
+        if (offer_result) {
+            result=offer_result;
+        } else if (n==SIZE_MAX-1) {
+            result=MI_CLIP_BATCH_LIMIT;
+        } else if (n==SIZE_MAX-2) {
+            result=MI_CLIP_FILE_UNAVAILABLE;
+        } else if (n==SIZE_MAX) {
             result=MI_CLIP_UNSUPPORTED;
         } else if (n>item_limit(&c,kind)) {
             result=MI_CLIP_LIMIT;
@@ -557,7 +829,7 @@ static WORKER sender(void *unused) {
             activity(&a,MI_CLIP_DONE,-1,result);
         } else if (a.token) activity(&a,MI_CLIP_HIDE,-1,0);
         if (payload) {
-            if (n<=c.limit) crypto_wipe(payload,n);
+            if (n<=item_limit(&c,kind)) crypto_wipe(payload,n);
             free(payload);
         }
         crypto_wipe(&c,sizeof c);
@@ -645,6 +917,7 @@ static void reset(void) {
     uint64_t next=active.epoch+1;
     crypto_wipe(&active,sizeof active);
     active.epoch=next;
+    pending_token=0;
     has_work=seen=bind_failed=0;
     next_echo=write_epoch=committed_sequence=0;
     crypto_wipe(received,sizeof received);

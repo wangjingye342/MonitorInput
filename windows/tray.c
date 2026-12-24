@@ -23,7 +23,7 @@
 #include "settings.h"
 
 #define APP_TITLE       L"MonitorInput"
-#define APP_VERSION     "2.5.2"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "2.6.0"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -1819,7 +1819,7 @@ typedef struct {
 static ClipOption clipOptions[]={
     {SID_IMAGE_SYNC,MI_CLIP_IMAGE,"ImageBinding",L"同步图片",L"仅同步开启后新复制的图片",""},
     {SID_TEXT_SYNC,MI_CLIP_TEXT,"TextBinding",L"同步文本",L"仅纯文本，最多 1 MB，可能包含密码和验证码",""},
-    {SID_FILES_SYNC,MI_CLIP_FILES,"FilesBinding",L"同步文件",L"仅普通文件，接收后在本机暂存 24 小时",""}
+    {SID_FILES_SYNC,MI_CLIP_FILES,"FilesBinding",L"同步文件",L"合计 50 MB 以内自动发送，超出需确认。暂存 24 小时。",""}
 };
 #define CLIP_OPTION_COUNT (sizeof clipOptions / sizeof clipOptions[0])
 static DWORD clipLimitMB=30;
@@ -1931,6 +1931,11 @@ static const WCHAR *clipStatus(BOOL ready,int enabled) {
     case MI_CLIP_DECLINED:       return L"对端未开启此类型";
     case MI_CLIP_PORT:           return L"同步端口不可用";
     case MI_CLIP_SKIPPED:        return L"已跳过本次同步";
+    case MI_CLIP_CANCELLED:      return L"已取消文件发送";
+    case MI_CLIP_NO_SPACE:       return L"接收端暂存空间不足";
+    case MI_CLIP_UPDATE_REQUIRED:return L"请更新对端软件";
+    case MI_CLIP_FILE_UNAVAILABLE:return L"请确认文件已下载且可读";
+    case MI_CLIP_BATCH_LIMIT:    return L"单次最多 32 个文件、2 GB";
     default:                     return L"正在连接";
     }
 }
@@ -2105,8 +2110,8 @@ static int buildClipboardRows(SetRow *rows) {
         n++;
     }
     WCHAR limit[32];
-    swprintf(limit,32,L"图片与文件 · %lu MB",clipLimitMB);
-    setRow(&rows[n++],STAB_LINK,SR_ROW,SID_CLIP_LIMIT,0,L"单次大小上限",limit);
+    swprintf(limit,32,L"%lu MB",clipLimitMB);
+    setRow(&rows[n++],STAB_LINK,SR_ROW,SID_CLIP_LIMIT,0,L"单张图片上限",limit);
     setRow(&rows[n],STAB_LINK,SR_ROW,0,0,L"同步状态",clipStatus(ready,enabled));
     rows[n++].enabled=FALSE;
     return n;
@@ -2204,7 +2209,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.5.2");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于", L"v2.6.0");
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"诊断", NULL);
 
@@ -2397,7 +2402,7 @@ static void onSettingsAction(int id, int index) {
         const WCHAR *choices[]={L"10 MB",L"30 MB",L"50 MB"};
         const DWORD limits[]={10,30,50};
         int selected=clipLimitMB==10?0:clipLimitMB==50?2:1;
-        int choice=PickBox(g_hwnd,L"单次大小上限（图片与文件）",choices,3,selected);
+        int choice=PickBox(g_hwnd,L"单张图片上限",choices,3,selected);
         if(choice<0 || choice>=3 || choice==selected)return;
         // A new limit cancels the transport. Retire its pending UI events too.
         pauseClipboard();

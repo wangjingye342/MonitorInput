@@ -18,8 +18,8 @@ int main() {
         {1,SR_GROUP,0,0,L"剪贴板同步",L"两台电脑都需开启对应类型"},
         {1,SR_SWITCH,415,0,L"同步图片",L"仅同步开启后新复制的图片",TRUE,TRUE},
         {1,SR_SWITCH,417,0,L"同步文本",L"仅纯文本，最多 1 MB，可能包含密码和验证码",FALSE,TRUE},
-        {1,SR_SWITCH,418,0,L"同步文件",L"仅普通文件，接收后在本机暂存 24 小时",FALSE,TRUE},
-        {1,SR_ROW,416,0,L"单次大小上限",L"图片与文件 · 30 MB",FALSE,TRUE},
+        {1,SR_SWITCH,418,0,L"同步文件",L"合计 50 MB 以内自动发送，超出需确认。暂存 24 小时。",FALSE,TRUE},
+        {1,SR_ROW,416,0,L"单张图片上限",L"30 MB",FALSE,TRUE},
         {1,SR_ROW,0,0,L"同步状态",L"等待复制内容"}
     };
     g_set.n=sizeof rows/sizeof rows[0];

@@ -10,6 +10,7 @@
 static bool ImageClip_WeTypeReplacement(uint64_t,uint64_t){ return false; }
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -22,7 +23,15 @@ namespace fake {
 static std::map<std::wstring,UINT> registered;
 static std::map<UINT,HGLOBAL> content;
 static bool listening,opened,raceRead,raceOpen,denyAtCommit;
-static int gets,empties,permissions;
+static int gets,empties,permissions,renders;
+static MIClipFileBegin beginFiles;
+static MIClipFileWrite writeFiles;
+static MIClipFileEnd endFiles;
+static std::function<int(const BYTE *,size_t,void *,MIClipFileRead)> offer;
+static uint64_t diskFree=8ull*1024*1024*1024;
+static BOOL space(const WCHAR *,ULARGE_INTEGER *available,ULARGE_INTEGER *,ULARGE_INTEGER *) {
+    available->QuadPart=diskFree;return TRUE;
+}
 static DWORD sequence=10;
 static UINT firstPublished;
 static UINT failPublish;
@@ -69,6 +78,7 @@ static void reset() {
 static BOOL empty() { assert(opened);reset();empties++;return TRUE; }
 static HANDLE get(UINT f) {
     assert(opened && f!=CF_TEXT);
+    assert(f!=reg(L"FileContents") && f!=reg(L"FileGroupDescriptorW"));
     if(raceRead)sequence++;
     gets++;
     return content.at(f);
@@ -97,6 +107,17 @@ extern "C" void mi_clip_preparing(uint64_t seq,int kind) {
     assert(fake::opened && seq==fake::sequence);
     assert(kind==MI_CLIP_IMAGE || kind==MI_CLIP_TEXT || kind==MI_CLIP_FILES);
 }
+extern "C" void mi_clip_rendered(uint64_t expected,uint64_t current) {
+    assert(fake::opened && current!=expected && current==fake::sequence);
+    fake::renders++;
+}
+extern "C" int mi_clip_offer_files(uint64_t seq,const BYTE *data,size_t n,void *context,MIClipFileRead read) {
+    assert(!fake::opened && seq==fake::sequence);
+    return fake::offer ? fake::offer(data,n,context,read) : 0;
+}
+extern "C" void mi_clip_file_sink(MIClipFileBegin begin,MIClipFileWrite write,MIClipFileEnd end) {
+    fake::beginFiles=begin;fake::writeFiles=write;fake::endFiles=end;
+}
 extern "C" void mi_clip_watch_replacement(MIClipReplacement check) { fake::checkReplacement=check; }
 extern "C" void mi_clip_committed(uint64_t seq) { assert(!fake::opened && seq==fake::sequence); }
 extern "C" int mi_clip_can_write(void) {
@@ -116,6 +137,7 @@ extern "C" int mi_clip_can_write(void) {
 #define GetClipboardSequenceNumber() fake::sequence
 #define IsClipboardFormatAvailable(f) fake::content.count(f)
 #define SHGetKnownFolderPath fake::local
+#define GetDiskFreeSpaceExW fake::space
 #define GetWindowThreadProcessId(hwnd,pid) ((hwnd)?(*(pid)=42):0)
 #define OpenProcess(flags,inherit,id) CreateEventW(nullptr,0,0,nullptr)
 #define QueryFullProcessImageNameW fake::processName
@@ -297,7 +319,57 @@ static void testFiles() {
     put(formats[effect],&copyOrLink,sizeof copyOrLink);
     auto bytes=readAny(MI_CLIP_FILES,sizeof payload);
     assert(!memcmp(bytes.get(),payload,sizeof payload));
-    readAny(0,sizeof payload,all,sizeof payload-1);
+    readAny(MI_CLIP_FILES,sizeof payload,all,1); // Image limit doesn't apply to files.
+    // Actual Explorer format combination on a OneDrive-backed desktop.
+    put(reg(L"FileContents"),&one,4);
+    put(reg(L"FileGroupDescriptorW"),&one,4);
+    auto mixed=readAny(MI_CLIP_FILES,sizeof payload);
+    assert(!memcmp(mixed.get(),payload,sizeof payload));
+    exe=L"C:\\elsewhere\\explorer.exe";readAny(0,0);exe=good;
+    raceRead=true;
+    for(int i=0;i<6;i++)readAny(0,0);
+    assert(renders==3);
+    raceRead=false;
+    readAny(MI_CLIP_FILES,sizeof payload);
+    auto manifest=std::vector<BYTE>(payload,payload+20);
+    manifest.insert(manifest.end(),payload+27,payload+sizeof payload);
+    bool called=false;
+    offer=[&](const BYTE *names,size_t n,void *ctx,MIClipFileRead read) {
+        assert(n==manifest.size() && !memcmp(names,manifest.data(),n));
+        BYTE out[7];
+        assert(!read(ctx,0,1,out,3) && read(ctx,0,0,out,4) && !read(ctx,0,4,out,4) &&
+               read(ctx,0,4,out+4,3) && !memcmp(out,payload+20,7));
+        called=true;return 1;
+    };
+    readAny(0,0);assert(called);
+    offer={};
+    const auto otherText=sandbox+L"\\two.txt";
+    synthetic(otherText,"abc");
+    reset();putDrop({a,otherText});
+    for(auto f:{L"Shell IDList Array",L"FileContents",L"FileGroupDescriptorW",L"ZoneIdentifier"})
+        put(reg(f),&one,4);
+    raceRead=true;readAny(0,0);raceRead=false;
+    assert(renders==4);
+    auto txt=readAny(MI_CLIP_FILES,43);
+    assert(!memcmp(txt.get(),payload,27) && !memcmp(txt.get()+33,"two.txtabc",10));
+    offer=[&](const BYTE *,size_t,void *ctx,MIClipFileRead read) {
+        // Approval doesn't keep local files locked or authorize a replacement.
+        assert(DeleteFileW(otherText.c_str()));
+        synthetic(otherText,"replacement");
+        BYTE out[3];
+        assert(!read(ctx,1,0,out,3));
+        return 1;
+    };
+    readAny(0,0);offer={};
+    assert(DeleteFileW(otherText.c_str()));
+    reset();putDrop({otherText});readAny(0,SIZE_MAX-2);
+    constexpr DWORD point=FILE_ATTRIBUTE_REPARSE_POINT, cloudTag=0x9000601a;
+    assert(localAttributes(point,cloudTag,true) && localAttributes(point,0x9000001a,true));
+    assert(!localAttributes(point,cloudTag,false) && !localAttributes(point,IO_REPARSE_TAG_SYMLINK,true) &&
+           !localAttributes(point,IO_REPARSE_TAG_MOUNT_POINT,true) &&
+           !localAttributes(point|FILE_ATTRIBUTE_OFFLINE,cloudTag,true) &&
+           !localAttributes(point|0x00040000u,cloudTag,true) &&
+           !localAttributes(point|0x00400000u,cloudTag,true));
     reset();putDrop({a});put(formats[effect],&move,sizeof move);readAny(0,0);
     reset();putDrop({a});put(reg(L"FileContents"),&one,sizeof one);readAny(0,0);
     reset();putDrop({a});put(reg(L"FileGroupDescriptorW"),&one,sizeof one);readAny(0,0);
@@ -333,6 +405,31 @@ static void testFiles() {
         assert(FindFirstFileW((root+L"\\MI-*").c_str(),&data)==INVALID_HANDLE_VALUE &&
                GetLastError()==ERROR_FILE_NOT_FOUND);
     };
+    assert(beginFiles && writeFiles && endFiles);
+    auto begin=[&] { return beginFiles(sequence,manifest.data(),manifest.size()); };
+    diskFree=freeReserve+6;
+    assert(publish()==-1 && !begin());noBatches();
+    diskFree=cacheBudget*2;
+    assert(!beginFiles(sequence,manifest.data(),manifest.size()-1));
+    void *transfer=begin();
+    assert(transfer && !writeFiles(transfer,0,1,payload+20,3));
+    assert(writeFiles(transfer,0,0,payload+20,3) && !endFiles(transfer,0));
+    noBatches();
+    transfer=begin();
+    assert(transfer && !endFiles(transfer,1)); // Truncation
+    noBatches();
+    transfer=begin();
+    assert(transfer && writeFiles(transfer,0,0,payload+20,7));
+    sequence++;
+    assert(!endFiles(transfer,1)); // A new local copy takes precedence
+    noBatches();
+    transfer=begin();
+    assert(transfer && writeFiles(transfer,0,0,payload+20,4) &&
+           writeFiles(transfer,0,4,payload+24,3) && endFiles(transfer,1));
+    assert(content.count(CF_HDROP) && cacheRoom(root,cacheBudget-7) && !cacheRoom(root,cacheBudget-6));
+    reset();
+    cleanExpired(root,timestamp()+day+1000);
+    noBatches();
     denyAtCommit=true;
     assert(!publish());denyAtCommit=false;
     noBatches();
@@ -454,7 +551,7 @@ int main() {
     readPNG(false,1024,&over);assert(over==1025);
     assert(!ImageClip_Write(sequence,png.get(),n) && empties==3);
     reset();testText();testFiles();
-    reset();ImageClip_Close();assert(!listening && !opened && !checkReplacement);
+    reset();ImageClip_Close();assert(!listening && !opened && !checkReplacement && !beginFiles && !writeFiles && !endFiles);
     puts("Synthetic PNG, DIB, text and files, privacy, commit races, cache cleanup and limits passed.");
     return 0;
 }

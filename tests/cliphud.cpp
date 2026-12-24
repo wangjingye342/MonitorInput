@@ -4,7 +4,15 @@
 #include <cstdio>
 
 static MIClipActivity observer;
+static MIClipConfirmPrompt prompt;
+static uint64_t answeredToken;
+static int approvals,denials;
 extern "C" void mi_clip_observe(MIClipActivity fn){observer=fn;}
+extern "C" void mi_clip_confirm_handler(MIClipConfirmPrompt fn){prompt=fn;}
+extern "C" void mi_clip_confirm(uint64_t id,int allowed){
+    answeredToken=id;
+    if(allowed)approvals++;else denials++;
+}
 extern "C" uint64_t mi_clip_last_activity(){return 7;}
 
 int main(){
@@ -27,7 +35,9 @@ int main(){
     updateDensity(96);
     assert(scale==1 && metrics.minWidth==150);
     ClipHud_Init(nullptr,nullptr);
-    assert(observer);
+    assert(observer && prompt);
+    prompt(5,2,MI_CLIP_AUTO_FILES+1);
+    assert(answeredToken==5 && !approvals && denials==1); // No window. Fail closed.
     Event text{1,MI_CLIP_SENDING,MI_CLIP_TEXT,42,0,123,150};
     assert(!text.silent() && text.due()==473 && text.measured());
     Event sent{1,MI_CLIP_DONE,MI_CLIP_TEXT,-1,MI_CLIP_SENT_TEXT,123,472};
@@ -67,8 +77,62 @@ int main(){
     appeared=230;
     proc(nullptr,WM_DISPLAYCHANGE,0,0);
     assert(!current.token && !appeared);
+
+    Event preparing{9,MI_CLIP_PREPARING,MI_CLIP_FILES,-1,0,230,230};
+    assert(messages.accept(preparing));
+    Event ask{9,MI_CLIP_PREPARING,MI_CLIP_FILES,-1,0,234,234,2,MI_CLIP_AUTO_FILES+1u};
+    assert(ask.asking() && ask.due()==234 && ask.expires()==30234);
+    assert(messages.accept(ask) && !messages.accept(preparing));
+    assert(messages.latest.bytes==ask.bytes && messages.latest.count==2);
+    Event sending{9,MI_CLIP_SENDING,MI_CLIP_FILES,1,0,240,240};
+    assert(messages.accept(sending) && !messages.accept(ask));
+    WCHAR summary[48];
+    fileSummary(ask,summary);
+    assert(!wcscmp(summary,L"2 个文件 · 50.1 MB"));
+    Event largest=ask;
+    largest.count=32;largest.bytes=MI_CLIP_MAX_BATCH;
+    fileSummary(largest,summary);
+    assert(!wcscmp(summary,L"32 个文件 · 2048 MB"));
+    for(UINT dpi:{96u,120u,144u,192u}) {
+        screenBounds=ultrawide;
+        updateDensity(dpi);
+        current=ask;
+        assert(hitButton({0,0})==Button::none);
+        assert(hitButton({(int)(80*scale),(int)(32*scale)})==Button::none);
+        for(Button b:{Button::cancel,Button::send}) {
+            auto r=metrics.button(b);
+            assert(hitButton({(int)((margin+r.X+1)*scale),(int)((margin+r.Y+1)*scale)})==Button::none);
+            POINT p={(LONG)((margin+r.X+r.Width/2)*scale),(LONG)((margin+r.Y+r.Height/2)*scale)};
+            assert(hitButton(p)==b);
+            current=sending;
+            assert(hitButton(p)==Button::none);
+            current=ask;
+        }
+    }
+    updateDensity(96);
+    const auto up=[&](Button button) {
+        RectF r=metrics.button(button);
+        proc(nullptr,WM_LBUTTONUP,0,MAKELPARAM((int)(margin+r.X+10),(int)(margin+r.Y+10)));
+    };
+    current.updated=GetTickCount64();
+    up(Button::send);
+    assert(!approvals && current.asking()); // Never respond to a stray release.
+    pressed=Button::send;
+    proc(nullptr,WM_DISPLAYCHANGE,0,0);
+    assert(answeredToken==9 && denials==2 && !approvals && !current.asking());
+    current=ask;current.token=10;current.updated=GetTickCount64();
+    up(Button::send);
+    assert(!approvals && current.asking()); // Another batch replaced the old press.
+    pressed=Button::cancel;up(Button::cancel);
+    assert(answeredToken==10 && denials==3 && !approvals && !current.asking());
+    current=ask;current.token=11;current.updated=GetTickCount64();
+    pressed=Button::send;up(Button::send);up(Button::send);
+    assert(answeredToken==11 && approvals==1 && denials==3 && !current.asking());
+    current=ask;current.token=12;current.updated=GetTickCount64()-30000;
+    pressed=Button::send;up(Button::send);
+    assert(answeredToken==12 && approvals==1 && denials==4 && !current.asking());
     ClipHud_Shutdown();
-    assert(!observer);
+    assert(!observer && !prompt);
 
     const RECT area={-1920,-100,0,900};
     POINT center=location(area,SIZE{150,38},0);
@@ -93,6 +157,23 @@ int main(){
     ULONG_PTR token;
     GdiplusStartupInput input;
     assert(GdiplusStartup(&token,&input,nullptr)==Ok);
+    // Offscreen confirmation pills at 1x, including max text width and hover.
+    {
+        Bitmap canvas(400,152,PixelFormat32bppPARGB);
+        {
+            Graphics g(&canvas);
+            g.Clear(rgb(0xe9edf2));
+            ask.bytes=63*1024*1024+512*1024;
+            largest.bytes=2047ull*1024*1024+900*1024;
+            g.TranslateTransform((400-standard.width(ask))/2,17);
+            paint(g,ask,-90,standard);
+            g.ResetTransform();
+            g.TranslateTransform((400-wide.width(largest))/2,91);
+            paint(g,largest,-90,wide,Button::send);
+            assert(g.GetLastStatus()==Ok);
+        }
+        assert(canvas.Save(L"cliphud-confirm.png",&png,nullptr)==Ok);
+    }
     for(float dpi:{1.f,1.25f,1.5f,2.f}){
         Bitmap canvas((int)(460*dpi),(int)(210*dpi),PixelFormat32bppPARGB);
         {
@@ -136,5 +217,5 @@ int main(){
         assert(canvas.Save(L"cliphud-1x.png",&png,nullptr)==Ok);
     }
     GdiplusShutdown(token);
-    puts("Clipboard HUD progress, timing, cancellation, placement, DPI and 1x ultrawide checks passed.");
+    puts("Clipboard HUD progress, timing, file confirmation, placement, DPI and 1x ultrawide checks passed.");
 }

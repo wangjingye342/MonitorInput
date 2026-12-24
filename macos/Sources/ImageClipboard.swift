@@ -122,6 +122,11 @@ final class ImageClipboard {
         return data
     }
 
+    func tooManyFiles(_ expected: UInt64) -> Bool {
+        announced == expected && announcedKind == .files && sequence == expected &&
+            (board.pasteboardItems?.count ?? 0) > 32
+    }
+
     func fileSnapshot(_ expected: UInt64) -> [URL]? {
         guard let items = currentItems(expected, kind: .files) else { return nil }
         var urls = [URL]()

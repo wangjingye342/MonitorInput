@@ -37,6 +37,7 @@ struct ClipboardCache {
     private struct Manifest: Codable {
         let id: String
         let files: [Record]
+        let staging: Bool? // absent in older completed batches
     }
 
     private func directory(_ path: String, relativeTo parent: Int32 = AT_FDCWD) throws -> Int32 {
@@ -51,58 +52,199 @@ struct ClipboardCache {
         return fd
     }
 
-    private func setAttribute(_ fd: Int32, _ name: String, _ data: Data) throws {
+    private func setAttribute(_ fd: Int32, _ name: String, _ data: Data, replacing: Bool = false) throws {
         let ok = data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
-            fsetxattr(fd, name, buffer.baseAddress, buffer.count, 0, XATTR_CREATE)
+            fsetxattr(fd, name, buffer.baseAddress, buffer.count, 0, replacing ? XATTR_REPLACE : XATTR_CREATE)
         }
         guard ok == 0 else { throw Failure.invalid() }
     }
 
+    // Enumerate through the verified directory descriptor, never through a
+    // URL which could have been replaced with a symlink during a scan.
+    private func children(_ fd: Int32) throws -> [String] {
+        let copy = dup(fd)
+        guard copy >= 0 else { throw Failure.invalid() }
+        guard let stream = fdopendir(copy) else {
+            close(copy)
+            throw Failure.invalid()
+        }
+        defer { closedir(stream) }
+        var result = [String]()
+        while true {
+            errno = 0
+            guard let item = readdir(stream) else {
+                if errno != 0 { throw Failure.invalid() }
+                return result
+            }
+            let name = withUnsafeBytes(of: &item.pointee.d_name) {
+                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            if name != "." && name != ".." { result.append(name) }
+        }
+    }
+
+    static let budget = 4 * 1024 * 1024 * 1024
+    static let reserve = 512 * 1024 * 1024
+    private func checkSpace(_ fd: Int32, required: Int) throws {
+        var volume = statfs()
+        guard fstatfs(fd, &volume) == 0,
+              volume.f_bsize > 0,
+              UInt64(clamping: volume.f_bavail) >= UInt64(Self.reserve + required + Int(volume.f_bsize) - 1) / UInt64(volume.f_bsize)
+        else { throw Failure.noSpace }
+        // One serial receive worker. Include unfinished batches, even if
+        // the app exited before the periodic cleanup could remove them.
+        var remaining = Self.budget - required
+        for id in try children(fd) where UUID(uuidString: id)?.uuidString == id {
+            guard let folder = try? directory(id, relativeTo: fd) else { continue }
+            defer { close(folder) }
+            for name in try children(folder) {
+                var file = stat()
+                guard fstatat(folder, name, &file, AT_SYMLINK_NOFOLLOW) == 0,
+                      file.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { continue }
+                guard file.st_size <= remaining else { throw Failure.noSpace }
+                remaining -= Int(file.st_size)
+            }
+        }
+    }
+
+    // The same transaction handles ordinary batches and streaming writes.
+    // Receivers never expose file URLs until every file is complete.
+    final class Writer {
+        private struct Target {
+            let name: String
+            let size: Int
+            let fd: Int32
+            var position = 0
+        }
+        private let cache: ClipboardCache
+        private let parent: Int32
+        private let id: String
+        private let dir: Int32
+        private var files = [Target]()
+        private var done = false
+
+        fileprivate init(_ cache: ClipboardCache, parent: Int32, id: String, dir: Int32) {
+            self.cache = cache
+            self.parent = parent
+            self.id = id
+            self.dir = dir
+        }
+
+        deinit {
+            for file in files {
+                if !done {
+                    var original = stat(), candidate = stat()
+                    if fstat(file.fd, &original) == 0,
+                       fstatat(dir, file.name, &candidate, AT_SYMLINK_NOFOLLOW) == 0,
+                       original.st_dev == candidate.st_dev, original.st_ino == candidate.st_ino {
+                        _ = unlinkat(dir, file.name, 0)
+                    }
+                }
+                close(file.fd)
+            }
+            close(dir)
+            if !done { _ = unlinkat(parent, id, AT_REMOVEDIR) }
+            close(parent)
+        }
+
+        fileprivate func prepare(_ entries: [ClipboardContent.Entry]) throws {
+            let stamp = String(Int(Date().timeIntervalSince1970), radix: 16)
+            for entry in entries {
+                let fd = openat(dir, entry.name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+                guard fd >= 0 else { throw Failure.invalid() }
+                files.append(Target(name: entry.name, size: entry.range.count, fd: fd))
+                // Preserve Gatekeeper checks when pasted elsewhere. Never
+                // inherit execute bits or open the received file in an app.
+                try cache.setAttribute(fd, "com.apple.quarantine", Data("0081;\(stamp);MonitorInput;\(id)".utf8))
+            }
+            // Persist ownership before the first payload byte. A power loss
+            // during a transfer cannot strand an unmarked multi-GB file.
+            try record(staging: true)
+        }
+
+        private func record(staging: Bool) throws {
+            var records = [Record]()
+            for file in files {
+                var info = stat(), path = stat()
+                guard fstat(file.fd, &info) == 0, info.st_nlink == 1,
+                      fstatat(dir, file.name, &path, AT_SYMLINK_NOFOLLOW) == 0,
+                      info.st_dev == path.st_dev, info.st_ino == path.st_ino,
+                      info.st_size == file.position, staging || file.position == file.size else { throw Failure.invalid() }
+                if staging { info.st_size = Int64(file.size) }
+                records.append(Record(file.name, info))
+            }
+            let manifest = Manifest(id: id, files: records, staging: staging)
+            try cache.setAttribute(dir, ClipboardCache.marker, JSONEncoder().encode(manifest), replacing: !staging)
+        }
+
+        func append(index: Int, offset: Int, bytes: UnsafeRawBufferPointer) throws {
+            guard !done, files.indices.contains(index), offset == files[index].position,
+                  bytes.count <= files[index].size - offset, let start = bytes.baseAddress else { throw Failure.invalid() }
+            var pos = 0
+            while pos < bytes.count {
+                let n = Darwin.write(files[index].fd, start.advanced(by: pos), bytes.count - pos)
+                if n < 0 && errno == EINTR { continue }
+                if n < 0 && errno == ENOSPC { throw Failure.noSpace }
+                guard n > 0 else { throw Failure.invalid() }
+                pos += n
+            }
+            files[index].position += pos
+        }
+
+        func finish() throws -> Batch {
+            guard !done else { throw Failure.invalid() }
+            try record(staging: false)
+            let folder = cache.root.appendingPathComponent(id, isDirectory: true)
+            done = true
+            return Batch(id: id, urls: files.map { folder.appendingPathComponent($0.name, isDirectory: false) })
+        }
+    }
+
+    private func begin(_ entries: [ClipboardContent.Entry]) throws -> Writer {
+        guard mkdir(ClipboardContent.localPath(root.path), 0o700) == 0 || errno == EEXIST else { throw Failure.invalid() }
+        let parent = try directory(root.path)
+        let id = UUID().uuidString
+        let dir: Int32
+        do {
+            try checkSpace(parent, required: entries.reduce(0) { $0 + $1.range.count })
+            guard mkdirat(parent, id, 0o700) == 0 else { throw Failure.invalid() }
+            do { dir = try directory(id, relativeTo: parent) }
+            catch {
+                _ = unlinkat(parent, id, AT_REMOVEDIR)
+                throw error
+            }
+        } catch {
+            close(parent)
+            throw error
+        }
+        let writer = Writer(self, parent: parent, id: id, dir: dir)
+        try writer.prepare(entries)
+        return writer
+    }
+
+    func begin(manifest: Data) throws -> Writer {
+        try begin(ClipboardContent.parse(manifest, limit: 4 + 32 * 246, manifestOnly: true))
+    }
+
     func receive(_ data: Data, limit: Int, current: () -> Bool = { true }) throws -> Batch {
         let entries = try ClipboardContent.parse(data, limit: limit)
-        guard current(), mkdir(ClipboardContent.localPath(root.path), 0o700) == 0 || errno == EEXIST else { throw Failure.invalid() }
-        let parent = try directory(root.path)
-        defer { close(parent) }
-        let id = UUID().uuidString
-        guard mkdirat(parent, id, 0o700) == 0 else { throw Failure.invalid() }
-        var done = false
-        defer { if !done { _ = unlinkat(parent, id, AT_REMOVEDIR) } }
-        let dir = try directory(id, relativeTo: parent)
-        var names = [String](), files = [Record]()
-        defer {
-            if !done { for name in names { _ = unlinkat(dir, name, 0) } }
-            close(dir)
-        }
-        for entry in entries {
-            guard current() else { throw Failure.invalid() }
-            let fd = openat(dir, entry.name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
-            guard fd >= 0 else { throw Failure.invalid() }
-            defer { close(fd) }
-            names.append(entry.name)
-            // Preserve Gatekeeper's downloaded-file checks even when pasted
-            // elsewhere. Never inherit execute bits or open the received file.
-            let stamp = String(Int(Date().timeIntervalSince1970), radix: 16)
-            try setAttribute(fd, "com.apple.quarantine", Data("0081;\(stamp);MonitorInput;\(id)".utf8))
-            try data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
-                var pos = entry.range.lowerBound - data.startIndex
-                let end = pos + entry.range.count
-                while pos < end {
+        guard current() else { throw Failure.invalid() }
+        let writer = try begin(entries)
+        try data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+            for (index, entry) in entries.enumerated() {
+                var pos = 0
+                let start = entry.range.lowerBound - data.startIndex
+                while pos < entry.range.count {
                     guard current() else { throw Failure.invalid() }
-                    let n = Darwin.write(fd, buffer.baseAddress!.advanced(by: pos), min(1024 * 1024, end - pos))
-                    if n < 0 && errno == EINTR { continue }
-                    guard n > 0 else { throw Failure.invalid() }
-                    pos += n
+                    let end = min(entry.range.count, pos + 1024 * 1024)
+                    let bytes = UnsafeRawBufferPointer(rebasing: buffer[(start + pos)..<(start + end)])
+                    try writer.append(index: index, offset: pos, bytes: bytes)
+                    pos = end
                 }
             }
-            var info = stat()
-            guard fstat(fd, &info) == 0, info.st_size == entry.range.count else { throw Failure.invalid() }
-            files.append(Record(entry.name, info))
         }
-        try setAttribute(dir, Self.marker, JSONEncoder().encode(Manifest(id: id, files: files)))
         guard current() else { throw Failure.invalid() }
-        let folder = root.appendingPathComponent(id, isDirectory: true)
-        done = true
-        return Batch(id: id, urls: names.map { folder.appendingPathComponent($0, isDirectory: false) })
+        return try writer.finish()
     }
 
     func discard(_ batch: Batch) { remove(batch.id, before: .distantFuture) }
@@ -111,7 +253,7 @@ struct ClipboardCache {
         guard let fd = try? directory(root.path) else { return }
         defer { close(fd) }
         let cutoff = now.addingTimeInterval(-24 * 3600)
-        for id in (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [] {
+        for id in (try? children(fd)) ?? [] {
             remove(id, before: cutoff)
         }
     }
@@ -136,9 +278,16 @@ struct ClipboardCache {
             guard ClipboardContent.validName(entry.name),
                   fstatat(dir, entry.name, &info, AT_SYMLINK_NOFOLLOW) == 0,
                   info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_uid == geteuid(),
-                  info.st_nlink == 1, info.st_ino == entry.inode, info.st_size == entry.size,
-                  info.st_mtimespec.tv_sec == entry.seconds, info.st_mtimespec.tv_nsec == entry.nanos
-            else { continue }
+                  info.st_nlink == 1, info.st_ino == entry.inode else { continue }
+            if manifest.staging == true {
+                // Unpublished partials have no final mtime. Require the same
+                // inode, planned length bound and an expired write timestamp.
+                guard info.st_size <= entry.size,
+                      Double(info.st_mtimespec.tv_sec) < cutoff.timeIntervalSince1970 else { continue }
+            } else {
+                guard info.st_size == entry.size, info.st_mtimespec.tv_sec == entry.seconds,
+                      info.st_mtimespec.tv_nsec == entry.nanos else { continue }
+            }
             _ = unlinkat(dir, entry.name, 0)
         }
         // Non-empty directories are deliberately left alone.
@@ -148,7 +297,7 @@ struct ClipboardCache {
 
 enum ClipboardContent {
     enum Failure: Error {
-        case rejected(line: Int, code: Int32), tooLarge
+        case rejected(line: Int, code: Int32), tooLarge, batchLimit, unavailable, noSpace
         static func invalid(line: Int = #line) -> Failure { .rejected(line: line, code: errno) }
     }
 
@@ -228,45 +377,123 @@ enum ClipboardContent {
         return (fd, after)
     }
 
-    static func pack(_ urls: [URL], limit: Int, current: () -> Bool = { true }) throws -> Data {
-        guard (1...32).contains(urls.count), limit <= 50 * 1024 * 1024 else { throw Failure.invalid() }
-        var result = Data(), names = Set<String>()
-        func append(_ value: Int, bytes: Int) {
-            for shift in (0..<bytes).reversed() {
-                result.append(UInt8(truncatingIfNeeded: value >> (8 * shift)))
+    static let automaticLimit = 50 * 1024 * 1024
+    static let maximumBatch = 2 * 1024 * 1024 * 1024
+
+    // Inspect the whole selection first. No file content is read, buffered
+    // or sent while waiting for the user to answer a large-batch prompt.
+    final class Outgoing {
+        private struct File {
+            let url: URL
+            let info: stat
+            let header: Range<Int>
+
+            func matches(_ other: stat) -> Bool {
+                ClipboardContent.regular(other) && info.st_dev == other.st_dev &&
+                    info.st_ino == other.st_ino && info.st_size == other.st_size &&
+                    info.st_mtimespec.tv_sec == other.st_mtimespec.tv_sec &&
+                    info.st_mtimespec.tv_nsec == other.st_mtimespec.tv_nsec &&
+                    info.st_ctimespec.tv_sec == other.st_ctimespec.tv_sec &&
+                    info.st_ctimespec.tv_nsec == other.st_ctimespec.tv_nsec
             }
         }
-        append(urls.count, bytes: 4)
-        for url in urls {
-            let name = url.lastPathComponent.precomposedStringWithCanonicalMapping
-            guard current(), fileURL(Data(url.absoluteString.utf8)) != nil,
-                  validName(name), names.insert(name.uppercased()).inserted else { throw Failure.invalid() }
-            let (fd, file) = try openLocal(url)
-            defer { close(fd) }
-            let length = Int(file.st_size)
-            guard length <= limit - result.count - 6 - name.utf8.count else { throw Failure.tooLarge }
-            append(name.utf8.count, bytes: 2)
-            append(length, bytes: 4)
-            result.append(contentsOf: name.utf8)
-            let offset = result.count
-            result.count += length
-            try result.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
-                var pos = 0
-                while pos < length {
-                    guard current() else { throw Failure.invalid() }
-                    let n = Darwin.read(fd, buffer.baseAddress!.advanced(by: offset + pos),
-                                        min(1024 * 1024, length - pos))
-                    if n < 0 && errno == EINTR { continue }
-                    guard n > 0 else { throw Failure.invalid() }
-                    pos += n
+        let manifest: Data
+        let size: Int
+        private let files: [File]
+        private var fd: Int32 = -1
+        private var activeIndex = -1
+        private var position = 0
+
+        init(_ urls: [URL], current: () -> Bool = { true }) throws {
+            guard (1...32).contains(urls.count) else { throw Failure.batchLimit }
+            var entries = [File](), header = Data(), names = Set<String>()
+            var total = 0
+            func append(_ value: Int, bytes: Int) {
+                for shift in (0..<bytes).reversed() {
+                    header.append(UInt8(truncatingIfNeeded: value >> (8 * shift)))
                 }
             }
-            var final = stat()
-            guard fstat(fd, &final) == 0, regular(final), final.st_size == file.st_size,
-                  final.st_mtimespec.tv_sec == file.st_mtimespec.tv_sec,
-                  final.st_mtimespec.tv_nsec == file.st_mtimespec.tv_nsec else { throw Failure.invalid() }
+            append(urls.count, bytes: 4)
+            for url in urls {
+                let name = url.lastPathComponent.precomposedStringWithCanonicalMapping
+                guard current(), ClipboardContent.fileURL(Data(url.absoluteString.utf8)) != nil,
+                      ClipboardContent.validName(name), names.insert(name.uppercased()).inserted
+                else { throw Failure.invalid() }
+                guard let (handle, file) = try? ClipboardContent.openLocal(url) else { throw Failure.unavailable }
+                close(handle)
+                let length = Int(file.st_size)
+                guard length <= ClipboardContent.maximumBatch - total else { throw Failure.batchLimit }
+                total += length
+                let start = header.count
+                append(name.utf8.count, bytes: 2)
+                append(length, bytes: 4)
+                header.append(contentsOf: name.utf8)
+                entries.append(File(url: url, info: file, header: start..<header.count))
+            }
+            files = entries
+            manifest = header
+            size = total
         }
-        return result
+
+        deinit { if fd >= 0 { close(fd) } }
+
+        // Reopen after confirmation. Refuse replacements, truncation or
+        // modifications between the initial metadata snapshot and each read.
+        func read(index: Int, offset: Int, into buffer: UnsafeMutableRawBufferPointer) throws {
+            guard files.indices.contains(index), offset >= 0, !buffer.isEmpty,
+                  let start = buffer.baseAddress else { throw Failure.invalid() }
+            let file = files[index]
+            if fd < 0 {
+                guard offset == 0, index > activeIndex,
+                      let (handle, opened) = try? ClipboardContent.openLocal(file.url) else { throw Failure.unavailable }
+                fd = handle
+                activeIndex = index
+                position = 0
+                guard file.matches(opened) else { throw Failure.unavailable }
+            }
+            var stamp = stat()
+            guard activeIndex == index, position == offset, buffer.count <= Int(file.info.st_size) - offset,
+                  fstat(fd, &stamp) == 0, file.matches(stamp) else { throw Failure.unavailable }
+            var pos = 0
+            while pos < buffer.count {
+                let n = Darwin.read(fd, start.advanced(by: pos), buffer.count - pos)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { throw Failure.unavailable }
+                pos += n
+            }
+            guard fstat(fd, &stamp) == 0, file.matches(stamp) else { throw Failure.unavailable }
+            position += pos
+            if position == file.info.st_size {
+                close(fd)
+                fd = -1
+            }
+        }
+
+        // Retain MIF1 compatibility for bounded small batches.
+        func pack(limit: Int, current: () -> Bool = { true }) throws -> Data {
+            let length = manifest.count + size
+            guard length <= min(limit, ClipboardContent.automaticLimit) else { throw Failure.tooLarge }
+            var result = Data(capacity: length)
+            result.append(manifest.prefix(4))
+            for (index, file) in files.enumerated() {
+                guard current() else { throw Failure.invalid() }
+                result.append(manifest[file.header])
+                let start = result.count
+                let size = Int(file.info.st_size)
+                result.count += size
+                try result.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
+                    var pos = 0
+                    while pos < size {
+                        guard current() else { throw Failure.invalid() }
+                        let end = min(size, pos + 1024 * 1024)
+                        let slice = UnsafeMutableRawBufferPointer(rebasing: buffer[(start + pos)..<(start + end)])
+                        try read(index: index, offset: pos, into: slice)
+                        pos = end
+                    }
+                }
+            }
+            return result
+        }
     }
 
     struct Entry {
@@ -274,7 +501,7 @@ enum ClipboardContent {
         let range: Range<Int>
     }
 
-    static func parse(_ bytes: Data, limit: Int) throws -> [Entry] {
+    static func parse(_ bytes: Data, limit: Int, manifestOnly: Bool = false) throws -> [Entry] {
         guard bytes.count <= min(limit, 50 * 1024 * 1024) else { throw Failure.tooLarge }
         var index = bytes.startIndex
         func take(_ count: Int) throws -> Range<Int> {
@@ -288,13 +515,17 @@ enum ClipboardContent {
         }
         let count = try number(4)
         guard (1...32).contains(count) else { throw Failure.invalid() }
-        var entries = [Entry](), names = Set<String>()
+        var entries = [Entry](), names = Set<String>(), remaining = maximumBatch
         for _ in 0..<count {
             let nameSize = try number(2), size = try number(4)
             guard (1...240).contains(nameSize),
                   let name = String(data: bytes[try take(nameSize)], encoding: .utf8),
                   validName(name), names.insert(name.uppercased()).inserted else { throw Failure.invalid() }
-            entries.append(Entry(name: name, range: try take(size)))
+            guard size <= remaining else { throw Failure.batchLimit }
+            remaining -= size
+            // A manifest specifies lengths only, without interleaved data.
+            let range = manifestOnly ? (0..<size) : try take(size)
+            entries.append(Entry(name: name, range: range))
         }
         guard index == bytes.endIndex else { throw Failure.invalid() }
         return entries

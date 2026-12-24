@@ -118,7 +118,7 @@ func visibleLabels(_ view: NSView) -> [String] {
     return view.subviews.flatMap(visibleLabels)
 }
 let linkLabels = visibleLabels(content)
-precondition(["剪贴板同步", "同步图片", "同步文本", "同步文件", "单次大小上限", "同步状态"]
+precondition(["剪贴板同步", "同步图片", "同步文本", "同步文件", "单张图片上限", "同步状态"]
     .allSatisfy(linkLabels.contains))
 content.cacheDisplay(in:content.bounds,to:bitmap)
 try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-pairing.png"))
@@ -148,6 +148,34 @@ precondition(pill.notice?.icon == .warning)
 hud.clear(through: 3)
 notifyHUD(3, Int32(MI_CLIP_DONE), .text, Int32(MI_CLIP_UNREACHABLE))
 precondition(pill.notice == nil && !hudWindow.isVisible)
+
+let threshold = UInt64(ClipboardContent.automaticLimit)
+var answers = [Bool]()
+notifyHUD(4, Int32(MI_CLIP_PREPARING), .files)
+hud.confirm(token: 4, count: 2, bytes: threshold + 1) { answers.append($0) }
+precondition(pill.notice?.message == "2 个文件 · 50.1 MB")
+precondition(!hudWindow.ignoresMouseEvents && !hudWindow.canBecomeMain && !hudWindow.canBecomeKey)
+let stale = pill.subviews.compactMap { $0 as? NSButton }.first { $0.title == "发送" }!
+hud.confirm(token: 5, count: 2, bytes: 63 * 1024 * 1024 + 512 * 1024) { answers.append($0) }
+precondition(pill.notice?.message == "2 个文件 · 63.5 MB")
+stale.performClick(nil)
+precondition(answers.isEmpty && !hudWindow.ignoresMouseEvents)
+let buttons = pill.subviews.compactMap { $0 as? NSButton }
+precondition(buttons.map { $0.title } == ["取消", "发送"])
+let promptBitmap = pill.bitmapImageRepForCachingDisplay(in: pill.bounds)!
+pill.cacheDisplay(in: pill.bounds, to: promptBitmap)
+try promptBitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath:"mac-file-confirm.png"))
+buttons[0].performClick(nil)
+precondition(answers == [false] && hudWindow.ignoresMouseEvents && pill.subviews.isEmpty)
+hud.confirm(token: 6, count: 32, bytes: 2 * 1024 * 1024 * 1024) { answers.append($0) }
+precondition(pill.notice?.message == "32 个文件 · 2048 MB")
+let send = pill.subviews.compactMap { $0 as? NSButton }.first { $0.title == "发送" }!
+send.performClick(nil)
+precondition(answers == [false, true] && hudWindow.ignoresMouseEvents)
+hud.confirm(token: 7, count: 1, bytes: threshold + 1) { answers.append($0) }
+notifyHUD(7, Int32(MI_CLIP_DONE), .files, Int32(MI_CLIP_CANCELLED))
+precondition(answers == [false, true] && hudWindow.ignoresMouseEvents && pill.notice?.message == "已取消文件发送")
+hud.clear(through: 7)
 
 let examples: [(Int32, ClipboardKind, Int32, Int32, String)] = [
     (Int32(MI_CLIP_PREPARING), .image, -1, 0, "正在处理图片"),

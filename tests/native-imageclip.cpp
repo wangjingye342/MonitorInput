@@ -13,6 +13,9 @@
 #include "../shared/clipboard.h"
 static uint64_t published=0;
 extern "C" void mi_clip_preparing(uint64_t,int) {}
+extern "C" void mi_clip_rendered(uint64_t,uint64_t) {}
+extern "C" int mi_clip_offer_files(uint64_t,const BYTE *,size_t,void *,MIClipFileRead) { return 0; }
+extern "C" void mi_clip_file_sink(MIClipFileBegin,MIClipFileWrite,MIClipFileEnd) {}
 extern "C" void mi_clip_watch_replacement(MIClipReplacement) {}
 extern "C" int mi_clip_can_write() { return 1; }
 extern "C" void mi_clip_committed(uint64_t seq) { published=seq; }

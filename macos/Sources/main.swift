@@ -646,6 +646,11 @@ enum ClipboardSync {
         case Int(MI_CLIP_UNREACHABLE): return "请检查对端的同步设置"
         case Int(MI_CLIP_PORT): return "同步端口不可用"
         case Int(MI_CLIP_SKIPPED): return "已跳过本次同步"
+        case Int(MI_CLIP_CANCELLED): return "已取消文件发送"
+        case Int(MI_CLIP_NO_SPACE): return "接收端暂存空间不足"
+        case Int(MI_CLIP_UPDATE_REQUIRED): return "请更新对端软件"
+        case Int(MI_CLIP_FILE_UNAVAILABLE): return "请确认文件已下载且可读"
+        case Int(MI_CLIP_BATCH_LIMIT): return "单次最多 32 个文件、2 GB"
         default: return "等待复制内容"
         }
     }
@@ -658,6 +663,7 @@ enum ClipboardSync {
         clipboard = nil
         mi_clip_disable()
         mi_clip_observe(nil)
+        mi_clip_confirm_handler(nil)
         ClipboardHUD.shared.clear(through: mi_clip_last_activity())
         mi_clip_watch_replacement(nil)
     }
@@ -687,6 +693,20 @@ enum ClipboardSync {
                                                percent: percent, result: result)
                 }
             }
+            mi_clip_confirm_handler { token, count, bytes in
+                DispatchQueue.main.async {
+                    guard ClipboardSync.activeBoard != nil else { mi_clip_confirm(token, 0); return }
+                    ClipboardHUD.shared.confirm(token: token, count: count, bytes: bytes) {
+                        mi_clip_confirm(token, $0 ? 1 : 0)
+                    }
+                }
+            }
+            mi_clip_file_sink(
+                { expected, data, length in ClipboardSync.beginFiles(expected, data, length) },
+                { context, index, offset, data, length in
+                    ClipboardSync.appendFiles(context, index, offset, data, length)
+                },
+                { context, commit in ClipboardSync.endFiles(context, commit) })
             mi_clip_watch_replacement { previous, current in
                 DispatchQueue.main.sync {
                     ClipboardSync.activeBoard?.mayRepair(previous: previous, current: current) == true ? 1 : 0
@@ -759,11 +779,39 @@ enum ClipboardSync {
                     }) else { return nil }
                     payload = try ClipboardContent.text(bytes)
                 case .files:
-                    guard let urls = DispatchQueue.main.sync(execute: {
-                        activeBoard === source ? source.fileSnapshot(expected) : nil
+                    guard let urls = try DispatchQueue.main.sync(execute: { () throws -> [URL]? in
+                        guard activeBoard === source else { return nil }
+                        if source.tooManyFiles(expected) { throw ClipboardContent.Failure.batchLimit }
+                        return source.fileSnapshot(expected)
                     }) else { throw ClipboardContent.Failure.invalid() }
-                    payload = try ClipboardContent.pack(urls, limit: limit, current: current)
+                    let files = try ClipboardContent.Outgoing(urls, current: current)
+                    guard current() else { return nil }
+                    // Synchronous worker call. The context stays alive through
+                    // consent and all chunk reads, without retaining the board.
+                    let handled = withExtendedLifetime(files) {
+                        files.manifest.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                            mi_clip_offer_files(expected, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count,
+                                                Unmanaged.passUnretained(files).toOpaque()) {
+                                context, index, offset, out, count in
+                                guard let context, let out else { return 0 }
+                                let source = Unmanaged<ClipboardContent.Outgoing>.fromOpaque(context).takeUnretainedValue()
+                                do {
+                                    let buffer = UnsafeMutableRawBufferPointer(start: out, count: count)
+                                    try source.read(index: Int(index), offset: Int(offset), into: buffer)
+                                    return 1
+                                } catch { return 0 }
+                            }
+                        }
+                    }
+                    if handled != 0 { return nil }
+                    payload = try files.pack(limit: ClipboardContent.automaticLimit, current: current)
                 }
+            } catch ClipboardContent.Failure.batchLimit {
+                if current() { length.pointee = -2 }
+                return nil
+            } catch ClipboardContent.Failure.unavailable {
+                if current() { length.pointee = -3 }
+                return nil
             } catch ClipboardContent.Failure.tooLarge {
                 if current() { length.pointee = limit + 1 }
                 return nil
@@ -780,6 +828,68 @@ enum ClipboardSync {
         }
     }
 
+    // One retained receiver per accepted stream. The transport always
+    // balances a successful begin with end, including a disconnected peer.
+    private final class FileTransfer {
+        let board: ImageClipboard
+        let expected: UInt64
+        let writer: ClipboardCache.Writer
+        init(_ board: ImageClipboard, _ expected: UInt64, _ writer: ClipboardCache.Writer) {
+            self.board = board
+            self.expected = expected
+            self.writer = writer
+        }
+    }
+
+    private static func beginFiles(_ expected: UInt64, _ data: UnsafePointer<UInt8>?,
+                                   _ length: Int) -> UnsafeMutableRawPointer? {
+        autoreleasepool {
+            guard let data, (1...(4 + 32 * 246)).contains(length), mi_clip_can_write() != 0,
+                  let source = DispatchQueue.main.sync(execute: { () -> ImageClipboard? in
+                      guard let board = activeBoard, board.enabled & ClipboardKind.files.rawValue != 0,
+                            board.sequence == expected else { return nil }
+                      return board
+                  }) else { return nil }
+            let manifest = Data(bytes: data, count: length)
+            guard let writer = try? ClipboardCache().begin(manifest: manifest), mi_clip_can_write() != 0
+            else { return nil }
+            return Unmanaged.passRetained(FileTransfer(source, expected, writer)).toOpaque()
+        }
+    }
+
+    private static func appendFiles(_ context: UnsafeMutableRawPointer?, _ index: UInt32, _ offset: UInt64,
+                                    _ data: UnsafePointer<UInt8>?, _ length: Int) -> Int32 {
+        guard let context, let data, mi_clip_can_write() != 0 else { return 0 }
+        let transfer = Unmanaged<FileTransfer>.fromOpaque(context).takeUnretainedValue()
+        do {
+            try transfer.writer.append(index: Int(index), offset: Int(offset),
+                                       bytes: UnsafeRawBufferPointer(start: data, count: length))
+            return 1
+        } catch { return 0 }
+    }
+
+    private static func endFiles(_ context: UnsafeMutableRawPointer?, _ commit: Int32) -> Int32 {
+        guard let context else { return 0 }
+        return autoreleasepool {
+            let transfer = Unmanaged<FileTransfer>.fromOpaque(context).takeRetainedValue()
+            guard commit != 0, mi_clip_can_write() != 0, let batch = try? transfer.writer.finish() else { return 0 }
+            return publishFiles(batch, source: transfer.board, expected: transfer.expected)
+        }
+    }
+
+    private static func publishFiles(_ batch: ClipboardCache.Batch, source: ImageClipboard,
+                                     expected: UInt64) -> Int32 {
+        let applied = DispatchQueue.main.sync {
+            guard activeBoard === source, mi_clip_can_write() != 0,
+                  source.commitFiles(batch, expected: expected, authorized: { mi_clip_can_write() != 0 })
+            else { return false }
+            mi_clip_committed(source.sequence)
+            return true
+        }
+        if !applied { ClipboardCache().discard(batch) }
+        return applied ? 1 : 0
+    }
+
     private static func write(_ expected: UInt64, _ kind: Int32, _ data: UnsafePointer<UInt8>?,
                               _ length: Int) -> Int32 {
         guard let type = ClipboardKind(rawValue: kind), let data, length > 0,
@@ -787,8 +897,9 @@ enum ClipboardSync {
         return autoreleasepool {
             guard let (source, limit) = DispatchQueue.main.sync(execute: { () -> (ImageClipboard, Int)? in
                 guard let board = activeBoard, let session, board.enabled & kind != 0,
-                      board.sequence == expected, length <= session.limit * 1024 * 1024 else { return nil }
-                return (board, session.limit * 1024 * 1024)
+                      board.sequence == expected else { return nil }
+                let limit = type == .files ? ClipboardContent.automaticLimit : session.limit * 1024 * 1024
+                return length <= limit ? (board, limit) : nil
             }) else { return 0 }
             func authorized() -> Bool { mi_clip_can_write() != 0 }
             func publish(_ commit: () -> Bool) -> Int32 {
@@ -812,11 +923,11 @@ enum ClipboardSync {
                 // this call, avoiding a second copy of the whole batch.
                 let bytes = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: data),
                                  count: length, deallocator: .none)
-                let cache = ClipboardCache()
-                guard let batch = try? cache.receive(bytes, limit: limit, current: authorized) else { return 0 }
-                let result = publish { source.commitFiles(batch, expected: expected, authorized: authorized) }
-                if result == 0 { cache.discard(batch) }
-                return result
+                do {
+                    let batch = try ClipboardCache().receive(bytes, limit: limit, current: authorized)
+                    return publishFiles(batch, source: source, expected: expected)
+                } catch ClipboardContent.Failure.noSpace { return -1 }
+                catch { return 0 }
             }
         }
     }

@@ -3,10 +3,20 @@ import Cocoa
 // The only text shown by the overlay comes from these fixed labels. No
 // clipboard data, file names or peer addresses cross the UI callback.
 struct ClipboardNotice {
-    enum Icon { case progress, success, warning }
+    enum Icon { case progress, success, warning, confirmation }
     let message: String
     let icon: Icon
     let percent: Int
+
+    init(count: UInt32, bytes: UInt64) {
+        // Round up so a single extra byte never appears as "50 MB".
+        let mb: UInt64 = 1024 * 1024
+        let tenths = (bytes * 10 + mb - 1) / mb
+        let fraction = tenths % 10 == 0 ? "" : ".\(tenths % 10)"
+        message = "\(count) 个文件 · \(tenths / 10)\(fraction) MB"
+        icon = .confirmation
+        percent = -1
+    }
 
     init?(phase: Int32, kind: Int32, percent: Int32, result: Int32) {
         guard let type = ClipboardKind(rawValue: kind) else { return nil }
@@ -40,6 +50,11 @@ struct ClipboardNotice {
             case Int(MI_CLIP_UNSUPPORTED): message = "不支持此内容"
             case Int(MI_CLIP_PORT): message = "同步端口不可用"
             case Int(MI_CLIP_SKIPPED): message = "已跳过本次同步"
+            case Int(MI_CLIP_CANCELLED): message = "已取消文件发送"
+            case Int(MI_CLIP_NO_SPACE): message = "接收端暂存空间不足"
+            case Int(MI_CLIP_UPDATE_REQUIRED): message = "请更新对端软件"
+            case Int(MI_CLIP_FILE_UNAVAILABLE): message = "请确认文件已下载且可读"
+            case Int(MI_CLIP_BATCH_LIMIT): message = "单次最多 32 个文件、2 GB"
             default: return nil
             }
             icon = .warning
@@ -50,11 +65,53 @@ struct ClipboardNotice {
     }
 }
 
+// These controls exist only during consent. Use standard NSButton tracking
+// to require a complete click on one button without activating the app.
+private final class ClipboardChoice: NSButton {
+    var answer: (() -> Void)?
+    private var tracking: NSTrackingArea?
+    private var hovered = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+
+    @objc func choose() { answer?() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let glass = Glass(dark: true)
+        let color = tag == 1 ? glass.color(isHighlighted ? 0x195cb6 : hovered ? 0x3080eb : 0x246fd4)
+                             : glass.color(0xffffff, isHighlighted ? 0.06 : hovered ? 0.17 : 0.10)
+        color.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.midY, yRadius: bounds.midY).fill()
+        let attrs: [NSAttributedString.Key:Any] = [
+            .font: NSFont.systemFont(ofSize: bounds.height > 30 ? 15 : 13, weight: .medium),
+            .foregroundColor: NSColor.white
+        ]
+        let label = title as NSString
+        let size = label.size(withAttributes: attrs)
+        label.draw(at: NSPoint(x: (bounds.midX - size.width / 2).rounded(),
+                               y: (bounds.midY - size.height / 2).rounded()), withAttributes: attrs)
+    }
+}
+
 // The progress ring is drawn in the existing panel. Width changes never
 // move the panel's center, and only an indeterminate ring needs animation.
 final class ClipboardPill: NSView {
-    static func canvasSize(enlarged: Bool) -> NSSize {
+    static func canvasSize(enlarged: Bool, confirming: Bool = false) -> NSSize {
         let padding = 2 * PopupSizing.gutter
+        if confirming {
+            return NSSize(width: (enlarged ? 340 : 304) + padding,
+                          height: (enlarged ? 46 : 42) + padding)
+        }
         return NSSize(width: (enlarged ? 238 : 214) + padding,
                       height: (enlarged ? 42 : 38) + padding)
     }
@@ -63,28 +120,54 @@ final class ClipboardPill: NSView {
     var notice: ClipboardNotice? { didSet { needsDisplay = true } }
     var angle: CGFloat = 0 { didSet { needsDisplay = true } }
 
+    func choices(_ answer: ((Bool) -> Void)?) {
+        for case let button as ClipboardChoice in subviews {
+            button.answer = nil
+            button.removeFromSuperview()
+        }
+        guard let answer else { return }
+        let body = bounds.insetBy(dx: PopupSizing.gutter, dy: PopupSizing.gutter)
+        let width: CGFloat = body.height > 42 ? 60 : 54
+        for (index, title) in ["取消", "发送"].enumerated() {
+            let button = ClipboardChoice(title: title, target: nil, action: #selector(ClipboardChoice.choose))
+            button.target = button
+            button.isBordered = false
+            button.tag = index
+            button.setAccessibilityLabel(title)
+            button.answer = { answer(index == 1) }
+            button.frame = NSRect(x: body.maxX - (width + 6) * CGFloat(2 - index), y: body.minY + 6,
+                                  width: width, height: body.height - 12)
+            addSubview(button)
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         NSGraphicsContext.current?.cgContext.clear(bounds)
         guard let item = notice else { return }
         let body = bounds.insetBy(dx: PopupSizing.gutter, dy: PopupSizing.gutter)
-        let enlarged = body.height > 38
+        let confirming = item.icon == .confirmation
+        let enlarged = body.height > (confirming ? 42 : 38)
         let glass = Glass(dark: true)
-        let attrs: [NSAttributedString.Key:Any] = [
+        var attrs: [NSAttributedString.Key:Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: enlarged ? 15 : 13, weight: .medium),
             .foregroundColor: NSColor.white
         ]
         let title = item.message as NSString
+        if confirming && title.size(withAttributes: attrs).width > (enlarged ? 156 : 135) {
+            attrs[.font] = NSFont.monospacedDigitSystemFont(ofSize: enlarged ? 14 : 12, weight: .medium)
+        }
         let label = title.size(withAttributes: attrs)
         // Reserve the same digit field for 0%, 10% and 100% so neither
         // the icon nor the left side of the label jumps during a transfer.
         let reserved = ("正在发送图片 100%" as NSString).size(withAttributes: attrs).width
         let group = ceil(item.percent < 0 ? label.width : reserved) + (enlarged ? 28 : 25)
-        let width = min(body.width, max(enlarged ? 166 : 150, ceil((group + 34) / 2) * 2))
+        let width = confirming ? body.width : min(body.width, max(enlarged ? 166 : 150, ceil((group + 34) / 2) * 2))
         let frame = NSRect(x: body.midX - width / 2, y: body.minY, width: width, height: body.height)
         let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.95
         glass.floatingSurface(frame, radius: frame.height / 2, fill: glass.color(0x202329, alpha),
                               edge: glass.color(0xffffff, 0.16))
-        let center = NSPoint(x: (body.midX - group / 2).rounded() + (enlarged ? 9 : 8), y: body.midY)
+        let left = confirming ? body.minX + 16 : (body.midX - group / 2).rounded()
+        let center = NSPoint(x: left + (enlarged ? 9 : 8), y: body.midY)
         let radius: CGFloat = enlarged ? 8 : 7.2
         let circle = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
                                                  width: 2 * radius, height: 2 * radius))
@@ -94,6 +177,14 @@ final class ClipboardPill: NSView {
         mark.lineCapStyle = .round
         mark.lineJoinStyle = .round
         switch item.icon {
+        case .confirmation:
+            glass.color(0x65b2ff).setStroke()
+            circle.stroke()
+            mark.move(to: NSPoint(x: center.x - 3, y: center.y))
+            mark.line(to: NSPoint(x: center.x, y: center.y + 3.2))
+            mark.line(to: NSPoint(x: center.x + 3, y: center.y))
+            mark.move(to: NSPoint(x: center.x, y: center.y + 3.2))
+            mark.line(to: NSPoint(x: center.x, y: center.y - 3.2))
         case .progress:
             glass.color(0x65b2ff, 0.28).setStroke()
             circle.stroke()
@@ -144,7 +235,8 @@ final class ClipboardHUD {
         view.contentView = pill
         return view
     }()
-    private var latest: UInt64 = 0, retired: UInt64 = 0
+    private var latest: UInt64 = 0, retired: UInt64 = 0, answered: UInt64 = 0
+    private var prompt: UInt64?
     private var firstEvent: TimeInterval = 0, shown: TimeInterval = 0, hideAt: TimeInterval = 0
     private var destination = NSPoint.zero
     private var animate = true
@@ -162,12 +254,40 @@ final class ClipboardHUD {
         animation?.invalidate()
         animation = nil
         if pill.window?.isVisible == true { panel.orderOut(nil) }
+        if prompt != nil {
+            prompt = nil
+            pill.choices(nil)
+            panel.ignoresMouseEvents = true
+        }
         pill.notice = nil
+    }
+
+    func confirm(token: UInt64, count: UInt32, bytes: UInt64,
+                 answer: @escaping (Bool) -> Void) {
+        guard token > retired, token >= latest, token > answered, prompt != token else { return }
+        guard (1...32).contains(count), bytes > UInt64(ClipboardContent.automaticLimit),
+              bytes <= UInt64(ClipboardContent.maximumBatch) else { answer(false); return }
+        delay?.invalidate()
+        delay = nil
+        latest = token
+        firstEvent = ProcessInfo.processInfo.systemUptime
+        prompt = token
+        let notice = ClipboardNotice(count: count, bytes: bytes)
+        present(notice) { [weak self] allow in
+            guard let self, self.prompt == token, self.latest == token else { return }
+            self.answered = token
+            self.dismiss()
+            answer(allow)
+        }
     }
 
     func update(token: UInt64, phase: Int32, kind: Int32, percent: Int32, result: Int32) {
         guard token > retired, token >= latest else { return }
         if phase == Int32(MI_CLIP_HIDE) { clear(through: token); return }
+        if phase == Int32(MI_CLIP_PREPARING) {
+            guard prompt != token, token > answered else { return }
+        } else { answered = max(answered, token) }
+        if prompt != nil { dismiss() }
         guard let notice = ClipboardNotice(phase: phase, kind: kind, percent: percent, result: result) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if token != latest { latest = token; firstEvent = now }
@@ -192,7 +312,7 @@ final class ClipboardHUD {
         present(notice)
     }
 
-    private func present(_ item: ClipboardNotice) {
+    private func present(_ item: ClipboardNotice, answer: ((Bool) -> Void)? = nil) {
         let now = ProcessInfo.processInfo.systemUptime
         // The shared display can remain in the extended desktop while its
         // input is on the other computer. Prefer a screen we can still see.
@@ -205,10 +325,13 @@ final class ClipboardHUD {
         }
         let mouse = NSEvent.mouseLocation
         guard let screen = usable.first(where: { $0.frame.contains(mouse) }) ?? usable.first ?? NSScreen.main
-        else { return }
+        else { answer?(false); return }
         let frame = screen.visibleFrame
-        let size = ClipboardPill.canvasSize(enlarged: PopupSizing.compactUltrawide(screen))
+        let size = ClipboardPill.canvasSize(enlarged: PopupSizing.compactUltrawide(screen),
+                                           confirming: answer != nil)
         if pill.frame.size != size { panel.setContentSize(size) }
+        if let answer { pill.choices(answer) }
+        panel.ignoresMouseEvents = answer == nil
         destination = NSPoint(x: (frame.midX - pill.bounds.width / 2).rounded(),
                               y: (frame.minY + frame.height * 0.10 - PopupSizing.gutter).rounded())
         if !panel.isVisible {
@@ -220,7 +343,7 @@ final class ClipboardHUD {
         }
         pill.notice = item
         // Also retire a missing terminal event after the transport timeout.
-        hideAt = now + (item.icon == .progress ? 45 : item.icon == .success ? 1.05 : 2.1)
+        hideAt = now + (answer != nil ? 30 : item.icon == .progress ? 45 : item.icon == .success ? 1.05 : 2.1)
         refresh()
         if animation == nil {
             let timer = Timer(timeInterval: 1 / 30.0, repeats: true) { [weak self] _ in self?.refresh() }

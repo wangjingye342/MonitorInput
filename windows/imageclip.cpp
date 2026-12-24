@@ -89,7 +89,7 @@ bool policyAllows(int index,bool copy=false) {
 // never be exported through a lower-priority preview or text representation.
 UINT itemFormat(int enabled,int &kind) {
     if(IsClipboardFormatAvailable(CF_OWNERDISPLAY) || IsClipboardFormatAvailable(formats[marker]))return 0;
-    for(size_t i=exclude;i<firstShell;i++)
+    for(size_t i=exclude;i<descriptor;i++)
         if(IsClipboardFormatAvailable(formats[i]))return 0;
     if(!policyAllows(history) || !policyAllows(cloud))return 0;
     // Windows enumerates an original DIB before synthesized alternatives.
@@ -100,12 +100,17 @@ UINT itemFormat(int enabled,int &kind) {
         if(!dib && (f==CF_DIB || f==CF_DIBV5))dib=f;
     }
     if(GetLastError()!=ERROR_SUCCESS)return 0;
+    // Explorer on a OneDrive desktop advertises virtual descriptors even
+    // for resident files. Accept only its real path list, never FileContents.
+    bool virtualFiles=IsClipboardFormatAvailable(formats[descriptor]) ||
+        IsClipboardFormatAvailable(formats[descriptorW]) || IsClipboardFormatAvailable(formats[fileContents]);
     if(IsClipboardFormatAvailable(CF_HDROP)) {
-        if(!(enabled&MI_CLIP_FILES) || !clipitems::fileOwner(GetClipboardOwner()) ||
-           !policyAllows(effect,true))return 0;
+        if(!(enabled&MI_CLIP_FILES) || (virtualFiles && !IsClipboardFormatAvailable(formats[shellList])) ||
+           !clipitems::fileOwner(GetClipboardOwner(),virtualFiles) || !policyAllows(effect,true))return 0;
         kind=MI_CLIP_FILES;
         return CF_HDROP;
     }
+    if(virtualFiles)return 0;
     for(size_t i=firstShell;i<firstImage;i++)
         if(IsClipboardFormatAvailable(formats[i]))return 0;
     UINT image=IsClipboardFormatAvailable(formats[pngFormat])?formats[pngFormat]:
@@ -360,6 +365,79 @@ bool makeDIB(const Image &image,Block &dib,Block &v5) {
     GlobalUnlock(v5.mem);
     return true;
 }
+
+int publishClipboard(uint64_t expected,int kind,Block &encoded,Block &dib,Block &v5,
+                     clipitems::Batch *files=nullptr) {
+    Block mark,noCloud,copy;
+    const DWORD version=1,zero=0,copyOnly=1;
+    if(!mark.copy(&version,sizeof version) || !noCloud.copy(&zero,sizeof zero) ||
+       (files && !copy.copy(&copyOnly,sizeof copyOnly)))return 0;
+    Clipboard clipboard;
+    if(!clipboard.open(expected) || !mi_clip_can_write() || !owner.load() ||
+       expected!=ImageClip_Sequence() || !EmptyClipboard())return 0;
+    bool ok=false;
+    if(kind==MI_CLIP_TEXT)ok=encoded.publish(CF_UNICODETEXT);
+    else if(kind==MI_CLIP_FILES)ok=encoded.publish(CF_HDROP) && copy.publish(formats[effect]);
+    else {
+        // Some paste targets inspect only the first format. Prefer DIB for
+        // screenshots and lossless PNG when the source has alpha.
+        bool bitmap=false,transparent=v5.mem!=nullptr;
+        if(!transparent)bitmap=dib.publish(CF_DIB);
+        ok=encoded.publish(formats[pngFormat]);
+        if(transparent) {
+            v5.publish(CF_DIBV5);
+            bitmap=dib.publish(CF_DIB);
+        }
+        ok=ok && bitmap;
+    }
+    if(!ok || !noCloud.publish(formats[cloud]) || !mark.publish(formats[marker])) {
+        EmptyClipboard();
+        return 0;
+    }
+    uint64_t published=ImageClip_Sequence();
+    if(!CloseClipboard())return 0;
+    clipboard.opened=false;
+    if(files)files->commit();
+    // Closing may synthesize additional native formats. Count them as part
+    // of our write only while the same owner and marker are still present.
+    uint64_t closed=ImageClip_Sequence();
+    if(closed!=published && GetClipboardOwner()==owner.load() &&
+       IsClipboardFormatAvailable(formats[marker]) && closed==ImageClip_Sequence())published=closed;
+    mi_clip_committed(published);
+    return 1;
+}
+
+struct IncomingFiles {
+    uint64_t expected;
+    clipitems::Batch batch;
+    std::vector<BYTE> drop;
+    explicit IncomingFiles(uint64_t seq):expected(seq) {}
+    bool current() const {
+        return expected && owner.load() && expected==ImageClip_Sequence() && mi_clip_can_write();
+    }
+    int prepare(const BYTE *data,size_t length,bool manifest) {
+        Codec com;
+        if(!com.ready() || !current())return 0;
+        return batch.prepare(data,length,drop,manifest);
+    }
+    int publish() {
+        Block encoded,dib,v5;
+        return current() && batch.finish() && encoded.copy(drop.data(),drop.size()) &&
+               publishClipboard(expected,MI_CLIP_FILES,encoded,dib,v5,&batch);
+    }
+    static void *begin(uint64_t seq,const BYTE *manifest,size_t n) try {
+        std::unique_ptr<IncomingFiles> incoming(new IncomingFiles(seq));
+        return incoming->prepare(manifest,n,true)==1 ? incoming.release() : nullptr;
+    } catch(...) { return nullptr; }
+    static int write(void *ctx,unsigned i,uint64_t offset,const BYTE *data,size_t n) {
+        auto *incoming=static_cast<IncomingFiles *>(ctx);
+        return incoming->current() && incoming->batch.append(i,offset,data,n);
+    }
+    static int end(void *ctx,int commit) try {
+        std::unique_ptr<IncomingFiles> incoming(static_cast<IncomingFiles *>(ctx));
+        return commit && incoming->publish();
+    } catch(...) { return 0; }
+};
 }
 
 BOOL ImageClip_Init(HWND hwnd) {
@@ -372,6 +450,7 @@ BOOL ImageClip_Init(HWND hwnd) {
     }
     if(!AddClipboardFormatListener(hwnd))return FALSE;
     owner.store(hwnd);
+    mi_clip_file_sink(IncomingFiles::begin,IncomingFiles::write,IncomingFiles::end);
     mi_clip_watch_replacement([](uint64_t previous,uint64_t current)->int {
         return ImageClip_WeTypeReplacement(previous,current) ? 1 : 0;
     });
@@ -395,6 +474,7 @@ void ImageClip_Cleanup(void) {
 }
 
 void ImageClip_Close(void) {
+    mi_clip_file_sink(nullptr,nullptr,nullptr);
     mi_clip_watch_replacement(nullptr);
     HWND hwnd=owner.exchange(nullptr);
     if(hwnd)RemoveClipboardFormatListener(hwnd);
@@ -411,12 +491,31 @@ unsigned char *ImageClip_ReadAny(uint64_t expected,size_t limit,int enabled,int 
     Bytes raw;
     {
         Clipboard clipboard;
-        if(!clipboard.open(expected) || !(format=itemFormat(enabled,*kind)))return nullptr;
+        if(!clipboard.open(expected))return nullptr;
+        HWND original=GetClipboardOwner();
+        // OLE may increment the sequence while rendering Preferred DropEffect
+        // or CF_HDROP without delivering another notification. Resample from
+        // scratch, never reuse a payload obtained under a different sequence.
+        static thread_local uint64_t retrySequence=0;
+        static thread_local int attempts=0;
+        if(expected!=retrySequence)attempts=0;
+        retrySequence=0;
+        auto changed=[&] {
+            uint64_t current=ImageClip_Sequence();
+            if(current==expected)return false;
+            if(*kind==MI_CLIP_FILES && current && original==GetClipboardOwner() &&
+               clipitems::fileOwner(original,true)) {
+                retrySequence=current;
+                if(attempts<3) { ++attempts;mi_clip_rendered(expected,current); }
+            }
+            return true;
+        };
+        if(!(format=itemFormat(enabled,*kind)) || changed())return nullptr;
         // A delayed-render clipboard owner may spend most of the time in
         // GetClipboardData. Notify via PostMessage before making that call.
         mi_clip_preparing(expected,*kind);
         Locked data(format);
-        if(!data.data || expected!=ImageClip_Sequence())return nullptr;
+        if(changed() || !data.data)return nullptr;
         n=GlobalSize(data.handle);
         if(!n)return nullptr;
         if(*kind==MI_CLIP_FILES && n>clipitems::maxDrop) { *length=SIZE_MAX;return nullptr; }
@@ -431,7 +530,7 @@ unsigned char *ImageClip_ReadAny(uint64_t expected,size_t limit,int enabled,int 
     if(!owner.load() || expected!=ImageClip_Sequence())return nullptr;
     Bytes out;
     if(*kind==MI_CLIP_TEXT)out.reset(clipitems::readText(raw.get(),n,limit,*length));
-    else if(*kind==MI_CLIP_FILES)out.reset(clipitems::readFiles(raw.get(),n,limit,*length));
+    else if(*kind==MI_CLIP_FILES)out.reset(clipitems::readFiles(raw.get(),n,expected,*length));
     else {
         Codec codec;
         if(!codec.ready())return nullptr;
@@ -468,18 +567,14 @@ unsigned char *ImageClip_Read(uint64_t expected,size_t limit,size_t *length) {
 int ImageClip_WriteAny(uint64_t expected,int kind,const unsigned char *data,size_t length) try {
     if(!expected || !owner.load() || !data || !length || length>maxPNG ||
        expected!=ImageClip_Sequence() || !mi_clip_can_write())return 0;
-    Block mark,encoded,dib,v5,noCloud,copy;
-    clipitems::Batch batch;
-    const DWORD version=1,zero=0,copyOnly=1;
-    if(!mark.copy(&version,sizeof version) || !noCloud.copy(&zero,sizeof zero))return 0;
+    Block encoded,dib,v5;
     if(kind==MI_CLIP_TEXT) {
         auto text=clipitems::writeText(data,length);
         if(text.empty() || !encoded.copy(text.c_str(),(text.size()+1)*sizeof(WCHAR)))return 0;
     } else if(kind==MI_CLIP_FILES) {
-        Codec com;
-        std::vector<BYTE> drop;
-        if(!com.ready() || !copy.copy(&copyOnly,sizeof copyOnly) || !batch.prepare(data,length,drop) ||
-           !encoded.copy(drop.data(),drop.size()))return 0;
+        IncomingFiles incoming(expected);
+        int result=incoming.prepare(data,length,false);
+        return result==1 ? incoming.publish() : result;
     } else if(kind==MI_CLIP_IMAGE) {
         Codec codec;
         Image image;
@@ -498,39 +593,7 @@ int ImageClip_WriteAny(uint64_t expected,int kind,const unsigned char *data,size
         }
         if(!makeDIB(image,dib,v5))return 0;
     } else return 0;
-    Clipboard clipboard;
-    if(!clipboard.open(expected) || !mi_clip_can_write() || !owner.load() ||
-       expected!=ImageClip_Sequence() || !EmptyClipboard())return 0;
-    bool ok=false;
-    if(kind==MI_CLIP_TEXT)ok=encoded.publish(CF_UNICODETEXT);
-    else if(kind==MI_CLIP_FILES)ok=encoded.publish(CF_HDROP) && copy.publish(formats[effect]);
-    else {
-        // Some paste targets inspect only the first format. Prefer DIB for
-        // screenshots and lossless PNG when the source has alpha.
-        bool bitmap=false,transparent=v5.mem!=nullptr;
-        if(!transparent)bitmap=dib.publish(CF_DIB);
-        ok=encoded.publish(formats[pngFormat]);
-        if(transparent) {
-            v5.publish(CF_DIBV5);
-            bitmap=dib.publish(CF_DIB);
-        }
-        ok=ok && bitmap;
-    }
-    if(!ok || !noCloud.publish(formats[cloud]) || !mark.publish(formats[marker])) {
-        EmptyClipboard();
-        return 0;
-    }
-    uint64_t published=ImageClip_Sequence();
-    if(!CloseClipboard())return 0;
-    clipboard.opened=false;
-    if(kind==MI_CLIP_FILES)batch.commit();
-    // Closing may synthesize additional native formats. Count them as part
-    // of our write only while the same owner and marker are still present.
-    uint64_t closed=ImageClip_Sequence();
-    if(closed!=published && GetClipboardOwner()==owner.load() &&
-       IsClipboardFormatAvailable(formats[marker]) && closed==ImageClip_Sequence())published=closed;
-    mi_clip_committed(published);
-    return 1;
+    return publishClipboard(expected,kind,encoded,dib,v5);
 } catch(...) {
     return 0;
 }

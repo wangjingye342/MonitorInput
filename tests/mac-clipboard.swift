@@ -14,10 +14,10 @@ struct ClipboardTests {
         prefs.setEnabled(true, binding: "peer", online: false)
         precondition(!prefs.authorized("peer"))
         prefs.setEnabled(true, binding: "peer", online: true)
-        prefs.limitMB = 50
+        prefs.limitMB = 10
         prefs.limitMB = 100
         let restart = ClipboardPreferences(defaults: defaults)
-        precondition(restart.authorized("peer") && restart.limitMB == 50)
+        precondition(restart.authorized("peer") && restart.limitMB == 10)
         precondition(!restart.authorized("replacement") && !restart.authorized("peer"))
         restart.setEnabled(true, binding: "peer", online: true)
         restart.setEnabled(false, binding: "peer", online: false)
@@ -280,7 +280,7 @@ struct ClipboardTests {
         precondition(ClipboardContent.localPath("/var/folders/test") == "/private/var/folders/test")
         precondition(ClipboardContent.localPath("/tmp/test") == "/private/tmp/test")
         precondition(ClipboardContent.localPath("/Users/test/link") == "/Users/test/link")
-        let wire = verify("pack") { try ClipboardContent.pack(urls, limit: limit) }
+        let wire = verify("pack") { try ClipboardContent.Outgoing(urls).pack(limit: limit) }
         var expected = Data([0,0,0,2, 0,10, 0,0,0,7])
         expected.append(contentsOf: "报告.txt".utf8)
         expected.append(content)
@@ -302,11 +302,11 @@ struct ClipboardTests {
         }
         let alias = root.appendingPathComponent("alias")
         try fm.createSymbolicLink(at: alias, withDestinationURL: report)
-        precondition((try? ClipboardContent.pack([alias], limit: limit)) == nil)
-        precondition((try? ClipboardContent.pack([root], limit: limit)) == nil)
-        precondition((try? ClipboardContent.pack([report, report], limit: limit)) == nil)
-        precondition((try? ClipboardContent.pack(urls, limit: wire.count - 1)) == nil)
-        precondition((try? ClipboardContent.pack(urls, limit: limit, current: { false })) == nil)
+        precondition((try? ClipboardContent.Outgoing([alias]).pack(limit: limit)) == nil)
+        precondition((try? ClipboardContent.Outgoing([root]).pack(limit: limit)) == nil)
+        precondition((try? ClipboardContent.Outgoing([report, report]).pack(limit: limit)) == nil)
+        precondition((try? ClipboardContent.Outgoing(urls).pack(limit: wire.count - 1)) == nil)
+        precondition((try? ClipboardContent.Outgoing(urls, current: { false })) == nil)
 
         let cache = ClipboardCache(parent: root)
         let batch = verify("receive") { try cache.receive(wire, limit: limit) }
@@ -332,7 +332,75 @@ struct ClipboardTests {
         precondition(fm.fileExists(atPath: batch.urls[0].path))
         let unrelated = batch.urls[0].deletingLastPathComponent().appendingPathComponent("keep.txt")
         try content.write(to: unrelated)
+        try content.write(to: batch.urls[1])
         cache.cleanup(now: Date().addingTimeInterval(25 * 3600))
         precondition(!fm.fileExists(atPath: batch.urls[0].path) && fm.fileExists(atPath: unrelated.path))
+        precondition(fm.fileExists(atPath: batch.urls[1].path))
+        try testStreaming(root: root, report: report, empty: empty, content: content)
+    }
+
+    private static func testStreaming(root: URL, report: URL, empty: URL, content: Data) throws {
+        let cache = ClipboardCache(parent: root)
+        let source = try ClipboardContent.Outgoing([report, empty])
+        var expected = Data([0,0,0,2, 0,10, 0,0,0,7])
+        expected.append(contentsOf: "报告.txt".utf8)
+        expected.append(contentsOf: [0,9, 0,0,0,0])
+        expected.append(contentsOf: "empty.bin".utf8)
+        precondition(source.manifest == expected && source.size == content.count)
+        let tooLarge = Data([0,0,0,1, 0,1, 128,0,0,1, 97])
+        for bad in [Data(), expected + Data([0]), tooLarge] {
+            precondition((try? cache.begin(manifest: bad)) == nil)
+        }
+
+        let writer = try cache.begin(manifest: source.manifest)
+        for pos in stride(from: 0, to: content.count, by: 3) {
+            var block = Data(count: min(3, content.count - pos))
+            try block.withUnsafeMutableBytes { (out: UnsafeMutableRawBufferPointer) in
+                try source.read(index: 0, offset: pos, into: out)
+            }
+            try block.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                try writer.append(index: 0, offset: pos, bytes: bytes)
+            }
+        }
+        let delivered = try writer.finish()
+        precondition((try? Data(contentsOf: delivered.urls[0])) == content)
+        precondition((try? Data(contentsOf: delivered.urls[1])) == Data())
+        precondition((try? writer.finish()) == nil)
+        cache.discard(delivered)
+
+        let parent = root.appendingPathComponent(ClipboardContent.cacheName)
+        let fm = FileManager.default
+        let before = try fm.contentsOfDirectory(atPath: parent.path).sorted()
+        func partial(crash: Bool) throws {
+            let pending = try cache.begin(manifest: source.manifest)
+            try content.prefix(2).withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                try pending.append(index: 0, offset: 0, bytes: bytes)
+                precondition((try? pending.append(index: 0, offset: 0, bytes: bytes)) == nil)
+            }
+            precondition((try? pending.finish()) == nil)
+            if crash {
+                // Simulate a stale partial directory with a persisted ledger.
+                cache.cleanup(now: Date().addingTimeInterval(25 * 3600))
+                let after = try fm.contentsOfDirectory(atPath: parent.path).sorted()
+                precondition(before == after)
+            }
+        }
+        for crash in [false, true] {
+            try partial(crash: crash)
+            let after = try fm.contentsOfDirectory(atPath: parent.path).sorted()
+            precondition(before == after)
+        }
+
+        let edited = try ClipboardContent.Outgoing([report])
+        try Data(repeating: 0, count: content.count).write(to: report, options: .atomic)
+        precondition((try? edited.pack(limit: 1024)) == nil)
+        let sparse = root.appendingPathComponent("oversize.txt")
+        try Data().write(to: sparse)
+        let handle = try FileHandle(forWritingTo: sparse)
+        try handle.truncate(atOffset: UInt64(ClipboardContent.automaticLimit + 1))
+        try handle.close()
+        let large = try ClipboardContent.Outgoing([sparse, empty])
+        precondition(large.manifest.count < 64 && large.size == ClipboardContent.automaticLimit + 1)
+        precondition((try? large.pack(limit: ClipboardContent.automaticLimit)) == nil)
     }
 }

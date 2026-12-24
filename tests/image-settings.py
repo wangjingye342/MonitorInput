@@ -90,6 +90,8 @@ static void checkRows(int mask,int ready){
         assert(r->on==!!(mask&(1<<i)) && r->enabled==(r->on || ready));
     }
     assert(rows[4].id==SID_CLIP_LIMIT && !rows[5].enabled && rows[5].value[0]);
+    assert(wcsstr(rows[3].value,L"合计 50 MB 以内自动发送，超出需确认"));
+    assert(!wcscmp(rows[4].label,L"单张图片上限"));
 }
 static void restart(void){
     pauseClipboard();
@@ -147,9 +149,11 @@ int main(void){
     int before=hudResetCount;
     choice=2;click(SID_CLIP_LIMIT);assert(limit==50 && hudResetCount==before+1 && enabled==all);
     choice=1;click(SID_CLIP_LIMIT);assert(limit==30);
+    restart();checkRows(all,1);assert(clipLimitMB==30 && enabled==all);
     choice=0;click(SID_CLIP_LIMIT);assert(limit==10);
     choice=-1;click(SID_CLIP_LIMIT);assert(limit==10);
     restart();assert(clipLimitMB==10 && enabled==all);
+    checkRows(all,1); // Smaller image limits do not affect file prompts.
     limit=100;loadOptions();assert(limit==30);
 
     // Changing peer, replacing credentials and forgetting invalidate all grants.

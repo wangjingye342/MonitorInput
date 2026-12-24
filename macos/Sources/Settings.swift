@@ -613,7 +613,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let choicesByType: [(ClipboardKind, String, String)] = [
             (.image, "同步图片", "两端都需开启对应类型，仅同步新复制的内容。"),
             (.text, "同步文本", "纯文本最多 1 MB，可能包含密码和验证码。"),
-            (.files, "同步文件", "仅普通文件，接收后在本机暂存 24 小时。")
+            (.files, "同步文件", "合计 50 MB 以内自动发送，超出需确认。暂存 24 小时。")
         ]
         for (kind, title, subtitle) in choicesByType {
             let toggle = ClosureToggle(on: ClipboardSync.isEnabled(kind))
@@ -625,14 +625,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             clipboard.addRow(makeSettingRow(title: title, subtitle: subtitle, control: toggle))
         }
         let sizes = ClipboardPreferences.sizes
-        let limit = ClosurePopUp(items: sizes.map { "图片与文件 · \($0) MB" },
+        let limit = ClosurePopUp(items: sizes.map { "\($0) MB" },
                                  selected: sizes.firstIndex(of: ClipboardSync.limitMB) ?? 1)
         limit.onSelect = { [weak self] index in
             guard sizes.indices.contains(index) else { return }
             ClipboardSync.limitMB = sizes[index]
             self?.updateClipboardUI()
         }
-        clipboard.addRow(makeSettingRow(title: "单次大小上限", control: limit))
+        clipboard.addRow(makeSettingRow(title: "单张图片上限", control: limit))
         let summary = NSTextField(labelWithString: "")
         summary.font = NSFont.systemFont(ofSize: 12)
         summary.textColor = .secondaryLabelColor

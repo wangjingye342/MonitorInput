@@ -161,6 +161,11 @@ jobs:
           g++ -O2 -static -DMI_EPHEMERAL_CI tests/native-imageclip.cpp -o native-imageclip.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32 -lshell32
           ./native-imageclip.exe
           gcc -O2 -shared tests/clipboard.c shared/wire.c shared/monocypher/monocypher.c -lbcrypt -lws2_32 -o clipboard.dll
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/heads/release-')
+        with:
+          name: Windows-confirmation-preview
+          path: cliphud-confirm.png
       - name: Test Windows update channels
         run: |
           gcc -O2 -static tests/update.c -o update-test.exe -lwinhttp -lbcrypt -lshell32 -ladvapi32

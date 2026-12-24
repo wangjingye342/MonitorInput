@@ -12,7 +12,8 @@ import zlib
 HOST = "127.0.0.1"
 KEY = b"A0123456789BCDEF0123"
 (OFF, READY, SENT, RECEIVED, LIMIT, UNREACHABLE, PORT, SKIPPED, RECOVERED, REPLACED,
- SENT_TEXT, RECEIVED_TEXT, SENT_FILES, RECEIVED_FILES, UNSUPPORTED, DECLINED) = range(16)
+ SENT_TEXT, RECEIVED_TEXT, SENT_FILES, RECEIVED_FILES, UNSUPPORTED, DECLINED,
+ CANCELLED, NO_SPACE, UPDATE_REQUIRED, FILE_UNAVAILABLE, BATCH_LIMIT) = range(21)
 IMAGE, TEXT, FILES = 1, 2, 4
 PREPARING, SENDING, RECEIVING, APPLYING, WAITING, DONE, HIDE = range(1, 8)
 
@@ -64,19 +65,86 @@ def peer(lib, port, pipe):
     resume = threading.Event()
     resume.set()
 
+    prompts, staged, finished = [], [], []
+    offered, refuse, fail_after = None, False, None
+    streamed = 0
+    api.mi_clip_confirm.argtypes = [C.c_uint64, C.c_int]
+    api.mi_clip_confirm.restype = None
+
+    @C.CFUNCTYPE(None, C.c_uint64, C.c_uint, C.c_uint64)
+    def confirm(token, count, size):
+        prompts.append((token, count, size))
+
+    chunk_signature = (C.c_void_p, C.c_uint, C.c_uint64, C.c_void_p, C.c_size_t)
+
+    @C.CFUNCTYPE(C.c_int, *chunk_signature)
+    def read_chunk(ctx, index, offset, out, size):
+        nonlocal streamed
+        if fail_after is not None and streamed >= fail_after:
+            return 0
+        if not (0 < size <= 1024 * 1024):
+            return 0
+        C.memset(out, (index + offset // 1048576 + 3) % 256, size)
+        streamed += size
+        return 1
+
+    @C.CFUNCTYPE(C.c_void_p, C.c_uint64, C.c_void_p, C.c_size_t)
+    def begin(expected, buf, n):
+        if expected != seq or refuse or not api.mi_clip_can_write():
+            return None
+        staged.append([C.string_at(buf, n), {}, expected])
+        return len(staged)
+
+    @C.CFUNCTYPE(C.c_int, *chunk_signature)
+    def put_chunk(ctx, index, offset, data, n):
+        offsets = staged[ctx - 1][1]
+        if not (0 < n <= 1048576 and offsets.get(index, 0) == offset):
+            return 0
+        if C.string_at(data, n) != bytes([(index + offset // 1048576 + 3) % 256]) * n:
+            return 0
+        offsets[index] = offset + n
+        return 1
+
+    @C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_int)
+    def finish(ctx, commit):
+        nonlocal seq, writes, image, item_type
+        manifest, offsets, expected = staged[ctx - 1]
+        if commit:
+            writing.set()
+            resume.wait(4)
+        publish = bool(commit and seq == expected and api.mi_clip_can_write())
+        finished.append((publish, offsets))
+        if publish:
+            seq += 1
+            writes += 1
+            item_type, image = FILES, manifest
+            api.mi_clip_committed(seq)
+        return int(publish)
+
+    api.mi_clip_offer_files.argtypes = [C.c_uint64, C.c_char_p, C.c_size_t, C.c_void_p, type(read_chunk)]
+    api.mi_clip_confirm_handler.argtypes = [type(confirm)]
+    api.mi_clip_file_sink.argtypes = [type(begin), type(put_chunk), type(finish)]
+    api.mi_clip_confirm_handler.restype = api.mi_clip_file_sink.restype = None
+    api.mi_clip_confirm_handler(confirm)
+    api.mi_clip_file_sink(begin, put_chunk, finish)
+
     @C.CFUNCTYPE(C.c_uint64)
     def sequence():
         return seq
 
     @C.CFUNCTYPE(C.c_void_p, C.c_uint64, C.c_size_t, C.c_int, C.POINTER(C.c_int), C.POINTER(C.c_size_t))
     def read(expected, limit, enabled, kind, length):
-        nonlocal reads
+        nonlocal reads, offered
         reads += 1
         if expected != seq or not image:
             return None
         data = image
         kind[0] = item_type
         api.mi_clip_preparing(expected, item_type)
+        if offered == expected:
+            offered = None
+            if api.mi_clip_offer_files(expected, data, len(data), None, read_chunk):
+                return None
         length[0] = len(data)
         return api.test_copy(data, len(data)) if len(data) <= limit else None
 
@@ -112,6 +180,17 @@ def peer(lib, port, pipe):
                                            sequence, read, write)
         elif cmd == "disable":
             api.mi_clip_disable()
+        elif cmd == "offer":
+            seq += 1
+            item_type, offered, streamed = FILES, seq, 0
+            image, fail_after = args
+            api.mi_clip_changed(seq)
+        elif cmd == "confirm":
+            api.mi_clip_confirm(*args)
+        elif cmd == "refuse":
+            refuse = args[0]
+        elif cmd == "files":
+            value = (prompts.copy(), streamed, len(staged), finished.copy())
         elif cmd == "raw":
             seq += 1
             item_type, image = args
@@ -201,17 +280,18 @@ def check_identity():
     assert not binding(b"") and not binding(b"bad") and not binding(pin, b"wrong")
 
 
+def read_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        assert chunk
+        data.extend(chunk)
+    return data
+
+
 def verify_transport():
     # An isolated relay introduces a transmission error. The image must
     # not appear in clear on the wire and a failed transfer cannot be pasted.
-    def read_exact(sock, size):
-        data = bytearray()
-        while len(data) < size:
-            chunk = sock.recv(size - len(data))
-            assert chunk
-            data.extend(chunk)
-        return data
-
     with reserve() as relay:
         relay.listen()
         relay.settimeout(5)
@@ -434,14 +514,6 @@ def test_progress():
     a("events", True)
     b("events", True)
 
-    def exactly(sock, n):
-        data = bytearray()
-        while len(data) < n:
-            chunk = sock.recv(n - len(data))
-            assert chunk
-            data.extend(chunk)
-        return data
-
     b("hold")
     batch = files([("progress.bin", bytes(range(256))*4096)])
     with reserve() as relay:
@@ -451,9 +523,9 @@ def test_progress():
         a("raw", FILES, batch)
         with relay.accept()[0] as client, socket.create_connection((HOST, b.port), timeout=4) as server:
             client.settimeout(4)
-            server.sendall(exactly(client, 48))
-            client.sendall(exactly(server, 41))
-            data = exactly(client, 16 + len(batch))
+            server.sendall(read_exact(client, 48))
+            client.sendall(read_exact(server, 41))
+            data = read_exact(client, 16 + len(batch))
             server.sendall(data[:16+131072])
             time.sleep(.12)
             server.sendall(data[16+131072:16+524288])
@@ -463,7 +535,7 @@ def test_progress():
             assert a("events")[-1][1] == WAITING
             assert b("events")[-1][1] == APPLYING
             b("release")
-            ack = exactly(server, 17)
+            ack = read_exact(server, 17)
             assert b("events")[-1][1:5] == (DONE, FILES, -1, RECEIVED_FILES)
             assert a("events")[-1][1] == WAITING
             client.sendall(ack)
@@ -490,6 +562,140 @@ def test_progress():
     assert b("events") == []
 
 
+def test_file_offers():
+    a("disable")
+    b("disable")
+    a.enable(b, mb=10, kinds=7)
+    b.enable(a, mb=10, kinds=7)
+    mb = 1024 * 1024
+
+    def manifest(first, second):
+        items = [("报告.txt".encode(), first), (b"two.txt", second), (b"empty.txt", 0)]
+        return struct.pack(">I", 3) + b"".join(struct.pack(">HI", len(name), n) + name for name, n in items)
+
+    def request(device, data, fail_after=None):
+        count = len(device("files")[0])
+        device("offer", data, fail_after)
+        wait(lambda: len(device("files")[0]) > count)
+        return device("files")[0][-1]
+
+    def done(device, token, code):
+        wait(lambda: any(e[0] == token and e[1] == DONE and e[4] == code for e in device("events")))
+
+    before = b("state")[1]
+    large = manifest(25 * mb, 25 * mb + 1)
+    token, count, total = request(a, large)
+    assert (count, total) == (3, 50 * mb + 1)
+    assert a("files")[1] == b("files")[2] == 0
+    a("confirm", token, False)
+    a("confirm", token, True)
+    done(a, token, CANCELLED)
+    assert a("files")[1] == b("files")[2] == 0
+
+    # A later copy, disabling the session, stale replies or timeout never authorize another offer.
+    token2, *_ = request(a, large)
+    a("confirm", token, True)
+    a("copy")
+    done(a, token2, CANCELLED)
+    token3, *_ = request(a, large)
+    a("disable")
+    a("confirm", token3, True)
+    a.enable(b, mb=10, kinds=7)
+    token4, *_ = request(a, large)
+    done(a, token4, CANCELLED)
+    assert a("files")[1] == b("files")[2] == 0
+
+    # The receiver checks its available space before the first read of file data.
+    b("refuse", True)
+    token, *_ = request(a, large)
+    a("confirm", token, True)
+    done(a, token, NO_SPACE)
+    assert a("files")[1] == b("files")[2] == 0
+    b("refuse", False)
+    b.enable(a, kinds=IMAGE)
+    token, *_ = request(a, large)
+    a("confirm", token, True)
+    done(a, token, DECLINED)
+    assert a("files")[1] == b("files")[2] == 0
+    b.enable(a, mb=10, kinds=7)
+
+    # A disappearing source aborts the staged batch including already received chunks.
+    token, *_ = request(a, large, mb)
+    a("confirm", token, True)
+    done(a, token, FILE_UNAVAILABLE)
+    wait(lambda: len(b("files")[3]) == 1)
+    assert b("files")[3][0][0] is False and b("state")[1] == before
+
+    # 50 MiB of actual file data is automatic even with header overhead and lower image caps.
+    count = len(a("files")[0])
+    exact = manifest(30 * mb, 20 * mb)
+    a("offer", exact, None)
+    wait(lambda: a("state")[0] == SENT_FILES and b("same", FILES, exact))
+    assert len(a("files")[0]) == count
+    assert b("files")[3][-1] == (True, {0: 30 * mb, 1: 20 * mb})
+    assert b("state")[1] == before + 1
+    # Different permissions in the other direction. A positive choice is bound to this token only.
+    token, *_ = request(b, large)
+    b("confirm", token, True)
+    done(b, token, SENT_FILES)
+    assert a("files")[3] == [(True, {0: 25 * mb, 1: 25 * mb + 1})]
+    assert a("same", FILES, large)
+    b("hold")
+    token, *_ = request(a, large)
+    a("confirm", token, True)
+    wait(lambda: b("state")[3])
+    b("copy")
+    b("release")
+    done(a, token, SKIPPED)
+    assert not b("files")[3][-1][0] and b("matches")
+
+    # While the pill is pending there must not even be a connection. A
+    # legacy peer that closes after the hello must receive no file data.
+    with reserve() as relay:
+        relay.listen()
+        a("enable", relay.getsockname()[1], 10, KEY, FILES)
+        token, *_ = request(a, large)
+        relay.settimeout(.15)
+        try:
+            relay.accept()
+            raise AssertionError("contacted the peer before confirmation")
+        except socket.timeout:
+            pass
+        relay.settimeout(5)
+        a("confirm", token, True)
+        with relay.accept()[0] as client:
+            assert read_exact(client, 48)[:4] == b"MIF2"
+        done(a, token, UPDATE_REQUIRED)
+        assert a("files")[1] == 0
+
+        # Transport damage on the second chunk must discard the first
+        # chunk as well. The previous native clipboard remains untouched.
+        token, *_ = request(a, large)
+        a("confirm", token, True)
+        with relay.accept()[0] as client, socket.create_connection((HOST, b.port), timeout=4) as server:
+            client.settimeout(4)
+            server.sendall(read_exact(client, 48))
+            client.sendall(read_exact(server, 41))
+            names = read_exact(client, 16 + len(large))
+            assert b"two.txt" not in names
+            server.sendall(names)
+            client.sendall(read_exact(server, 17))
+            server.sendall(read_exact(client, 16 + mb))
+            buf = read_exact(client, 16 + mb)
+            buf[-1] ^= 1
+            server.sendall(buf)
+            wait(lambda: b("files")[3][-1] == (False, {0: mb}))
+            assert b("matches")
+        done(a, token, UNREACHABLE)
+
+    count = len(a("files")[0])
+    a("offer", manifest(2 * 1024 * mb, 1), None)
+    wait(lambda: a("state")[0] == BATCH_LIMIT)
+    a("offer", large[:-1], None)
+    wait(lambda: a("state")[0] == UNSUPPORTED)
+    assert len(a("files")[0]) == count
+
+
 if __name__ == "__main__":
     mp.set_start_method("spawn")
     check_identity()
@@ -501,7 +707,8 @@ if __name__ == "__main__":
         test_competing_writer()
         test_items()
         test_progress()
+        test_file_offers()
     finally:
         a.stop()
         b.stop()
-    print("Activity sequencing, real byte progress, bidirectional text, file and image transport, type consent, identity, limits, echo, reconnect and stale write tests passed.")
+    print("File approval, streaming, rollback, activity sequencing, real byte progress, bidirectional text, file and image transport, type consent, identity, limits, echo, reconnect and stale write tests passed.")
